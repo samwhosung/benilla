@@ -96,7 +96,7 @@ mod tests {
         use bevy::shader::{
             Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ShaderDefVal,
         };
-        let mut app = crate::game_plugins::schedule_tests::headless_client_unrun();
+        let app = crate::game_plugins::schedule_tests::headless_client_unrun();
         let server = app.world().resource::<AssetServer>();
         let source = server.get_source(AssetSourceId::from("embedded")).unwrap();
         let mut files = Vec::new();
