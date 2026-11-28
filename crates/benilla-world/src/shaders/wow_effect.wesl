@@ -11,9 +11,9 @@
 //   modulate-with-fade and ModelBlend::Mod at α = 1.
 // - BLEND_MOD2X:    (rgb, 1) under (Dst, Src) = `2·src·dst`, rain's state; reads no alpha.
 
-#import bevy_render::view::View
+import bevy_render::view::View;
 
-// Prefix of `lighting::global_light`'s buffer; keep in sync with wow_model.wgsl's copy.
+// Prefix of `lighting::global_light`'s buffer; keep in sync with wow_model.wesl's copy.
 struct WowLight {
     light_ambient: vec4<f32>,
     light_diffuse: vec4<f32>,
@@ -68,24 +68,24 @@ struct VertexOutput {
 @vertex
 fn vertex(v: Vertex) -> VertexOutput {
     var out: VertexOutput;
-#ifdef DECAL_WORLD_CLIP
-    // Decals (raster_bias ≠ 0) take absolute verts through the world meshes' `clip_from_world`:
-    // their depth must tie the ground within the raster bias, and the cam-relative route rounds
-    // differently by more than that at world-scale coordinates.
-    out.clip_position = view.clip_from_world * vec4<f32>(v.position, 1.0);
-    // Eye-Z via the full affine transform; its rounding is yard-scale and harmless.
-    out.view_z = -(view.view_from_world * vec4<f32>(v.position, 1.0)).z;
-#else
-    // Cam-relative verts: view_from_world is [R | −R·cam] and the rebase already subtracted cam,
-    // so only the rotation applies.
-    let view_pos = mat3x3<f32>(
-        view.view_from_world[0].xyz,
-        view.view_from_world[1].xyz,
-        view.view_from_world[2].xyz,
-    ) * v.position;
-    out.clip_position = view.clip_from_view * vec4<f32>(view_pos, 1.0);
-    out.view_z = -view_pos.z;
-#endif
+    @if(DECAL_WORLD_CLIP) {
+        // Decals (raster_bias ≠ 0) take absolute verts through the world meshes' `clip_from_world`:
+        // their depth must tie the ground within the raster bias, and the cam-relative route rounds
+        // differently by more than that at world-scale coordinates.
+        out.clip_position = view.clip_from_world * vec4<f32>(v.position, 1.0);
+        // Eye-Z via the full affine transform; its rounding is yard-scale and harmless.
+        out.view_z = -(view.view_from_world * vec4<f32>(v.position, 1.0)).z;
+    } @else {
+        // Cam-relative verts: view_from_world is [R | −R·cam] and the rebase already subtracted cam,
+        // so only the rotation applies.
+        let view_pos = mat3x3<f32>(
+            view.view_from_world[0].xyz,
+            view.view_from_world[1].xyz,
+            view.view_from_world[2].xyz,
+        ) * v.position;
+        out.clip_position = view.clip_from_view * vec4<f32>(view_pos, 1.0);
+        out.view_z = -view_pos.z;
+    }
     out.uv = v.uv;
     out.color = v.color;
     return out;
@@ -102,81 +102,71 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         }
     }
     // `$WOW_PARTICLE_FLAT` debug instrument: solid magenta, no inputs.
-#ifdef WOW_PARTICLE_FLAT
-    return vec4<f32>(1.0, 0.0, 1.0, 1.0);
-#else
-    // The hard farclip wall (the live `farclip`, 177 to 777 yd): the reference's far plane clips
-    // effects and ours is farther, so every world shader discards. The fog ends by the farclip, so
-    // this cuts only fog.
-    if (wow_light.fog_params.w > 0.0 && in.view_z > wow_light.fog_params.w) {
-        discard;
+    @if(WOW_PARTICLE_FLAT) {
+        return vec4<f32>(1.0, 0.0, 1.0, 1.0);
+    } @else {
+        // The hard farclip wall (the live `farclip`, 177 to 777 yd): the reference's far plane clips
+        // effects and ours is farther, so every world shader discards. The fog ends by the farclip, so
+        // this cuts only fog.
+        if (wow_light.fog_params.w > 0.0 && in.view_z > wow_light.fog_params.w) {
+            discard;
+        }
+        // Texture bytes × authored vertex colour in gamma space; `view.mip_bias` is the render-scale
+        // LOD compensation, 0.0 at native and above.
+        let c = textureSampleBias(effect_texture, effect_sampler, in.uv, view.mip_bias) * in.color;
+        // The fixed-function alpha test (EGxRs id 0x08, `glAlphaFunc(GL_GEQUAL, ref/255)`): `0x70c256`
+        // sets ref = round(instanceAlpha × 224), 224 at full alpha, and `c.a` is the reference's
+        // fragment alpha (texture α × track α, GL_MODULATE). GEQUAL passes at the ref.
+        @if(BLEND_ALPHAKEY)
+        if (c.a < 224.0 / 255.0) {
+            discard;
+        }
+        var rgb = c.rgb;
+        @if(EFFECT_LIT) {
+            // Scene lighting (EGxRs id 0x0e, `0x70d8b0`) when the emitter clears the unlit flag 0x1 and
+            // its blend is not Mod or Mod2x (`0x70bb00`): the fixed-function matte with N = world up for
+            // the whole draw, as `0x7b3fd0` takes the normal from view row 2 and `0x71bce0` moves the
+            // light into that frame, so N·L holds as the camera orbits. Bevy +Y is WoW +Z.
+            let L = -normalize(wow_light.light_sun.xyz);
+            let N = vec3<f32>(0.0, 1.0, 0.0);
+            let lit = clamp(
+                wow_light.light_ambient.rgb + wow_light.light_diffuse.rgb * max(dot(N, L), 0.0),
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
+            rgb = rgb * lit;
+        }
+        // Scene fog: the world's linear fog (same start and end, planar eye-Z) in gamma space before
+        // the blend; only its colour follows the per-blend policy in `wow_params.fog.x`.
+        if (wow_light.fog_color.w > 0.5 && wow_params.fog.x > 0.5) {
+            let denom = max(wow_light.fog_params.y - wow_light.fog_params.x, 0.001);
+            let factor = clamp((wow_light.fog_params.y - in.view_z) / denom, 0.0, 1.0);
+            var fog_rgb = wow_light.fog_color.xyz;
+            if (wow_params.fog.x > 1.5 && wow_params.fog.x < 2.5) { fog_rgb = vec3<f32>(0.0); }
+            else if (wow_params.fog.x > 2.5 && wow_params.fog.x < 3.5) { fog_rgb = vec3<f32>(1.0); }
+            else if (wow_params.fog.x > 3.5) { fog_rgb = RAIN_FOG_GREY; }
+            rgb = mix(fog_rgb, rgb, factor);
+        }
+        // Rain's forced fog: grey over the draw's own start/end, whatever the scene fog; grey is
+        // neutral under Mod2x, so this is the streaks' distance fade.
+        if (wow_params.fog.y > 0.5) {
+            let denom = max(wow_params.fog.w - wow_params.fog.z, 0.001);
+            let factor = clamp((wow_params.fog.w - in.view_z) / denom, 0.0, 1.0);
+            rgb = mix(RAIN_FOG_GREY, rgb, factor);
+        }
+        // Premultiplied in gamma, so stacked quads sum like the reference's bytes.
+        @if(BLEND_ADD)
+        return vec4<f32>(rgb * c.a, 0.0);
+        @elif(BLEND_OPAQUE)
+        return vec4<f32>(rgb, 1.0);
+        // Blending is off (EGxBlend 1 → `glDisable(GL_BLEND)`); the surviving fragments are solid.
+        @elif(BLEND_ALPHAKEY)
+        return vec4<f32>(rgb, 1.0);
+        @elif(BLEND_MULTIPLY)
+        return vec4<f32>(rgb * c.a, c.a);
+        @elif(BLEND_MOD2X)
+        return vec4<f32>(rgb, 1.0);
+        @else
+        return vec4<f32>(rgb, c.a);
     }
-    // Texture bytes × authored vertex colour in gamma space; `view.mip_bias` is the render-scale
-    // LOD compensation, 0.0 at native and above.
-    let c = textureSampleBias(effect_texture, effect_sampler, in.uv, view.mip_bias) * in.color;
-#ifdef BLEND_ALPHAKEY
-    // The fixed-function alpha test (EGxRs id 0x08, `glAlphaFunc(GL_GEQUAL, ref/255)`): `0x70c256`
-    // sets ref = round(instanceAlpha × 224), 224 at full alpha, and `c.a` is the reference's
-    // fragment alpha (texture α × track α, GL_MODULATE). GEQUAL passes at the ref.
-    if (c.a < 224.0 / 255.0) {
-        discard;
-    }
-#endif
-    var rgb = c.rgb;
-#ifdef EFFECT_LIT
-    // Scene lighting (EGxRs id 0x0e, `0x70d8b0`) when the emitter clears the unlit flag 0x1 and
-    // its blend is not Mod or Mod2x (`0x70bb00`): the fixed-function matte with N = world up for
-    // the whole draw, as `0x7b3fd0` takes the normal from view row 2 and `0x71bce0` moves the
-    // light into that frame, so N·L holds as the camera orbits. Bevy +Y is WoW +Z.
-    let L = -normalize(wow_light.light_sun.xyz);
-    let N = vec3<f32>(0.0, 1.0, 0.0);
-    let lit = clamp(
-        wow_light.light_ambient.rgb + wow_light.light_diffuse.rgb * max(dot(N, L), 0.0),
-        vec3<f32>(0.0),
-        vec3<f32>(1.0),
-    );
-    rgb = rgb * lit;
-#endif
-    // Scene fog: the world's linear fog (same start and end, planar eye-Z) in gamma space before
-    // the blend; only its colour follows the per-blend policy in `wow_params.fog.x`.
-    if (wow_light.fog_color.w > 0.5 && wow_params.fog.x > 0.5) {
-        let denom = max(wow_light.fog_params.y - wow_light.fog_params.x, 0.001);
-        let factor = clamp((wow_light.fog_params.y - in.view_z) / denom, 0.0, 1.0);
-        var fog_rgb = wow_light.fog_color.xyz;
-        if (wow_params.fog.x > 1.5 && wow_params.fog.x < 2.5) { fog_rgb = vec3<f32>(0.0); }
-        else if (wow_params.fog.x > 2.5 && wow_params.fog.x < 3.5) { fog_rgb = vec3<f32>(1.0); }
-        else if (wow_params.fog.x > 3.5) { fog_rgb = RAIN_FOG_GREY; }
-        rgb = mix(fog_rgb, rgb, factor);
-    }
-    // Rain's forced fog: grey over the draw's own start/end, whatever the scene fog; grey is
-    // neutral under Mod2x, so this is the streaks' distance fade.
-    if (wow_params.fog.y > 0.5) {
-        let denom = max(wow_params.fog.w - wow_params.fog.z, 0.001);
-        let factor = clamp((wow_params.fog.w - in.view_z) / denom, 0.0, 1.0);
-        rgb = mix(RAIN_FOG_GREY, rgb, factor);
-    }
-#ifdef BLEND_ADD
-    // Premultiplied in gamma, so stacked quads sum like the reference's bytes.
-    return vec4<f32>(rgb * c.a, 0.0);
-#else
-#ifdef BLEND_OPAQUE
-    return vec4<f32>(rgb, 1.0);
-#else
-#ifdef BLEND_ALPHAKEY
-    // Blending is off (EGxBlend 1 → `glDisable(GL_BLEND)`); the surviving fragments are solid.
-    return vec4<f32>(rgb, 1.0);
-#else
-#ifdef BLEND_MULTIPLY
-    return vec4<f32>(rgb * c.a, c.a);
-#else
-#ifdef BLEND_MOD2X
-    return vec4<f32>(rgb, 1.0);
-#else
-    return vec4<f32>(rgb, c.a);
-#endif
-#endif
-#endif
-#endif
-#endif
-#endif
 }
