@@ -5,7 +5,10 @@
 //! beside state of its own pairs them in a [`Pair`].
 
 use bevy::ecs::change_detection::Tick;
-use bevy::ecs::system::{SystemAccess, SystemMeta, SystemParam, SystemParamItem};
+use bevy::ecs::component::ComponentId;
+use bevy::ecs::system::{
+    SystemAccess, SystemMeta, SystemParam, SystemParamItem, SystemParamValidationError,
+};
 use bevy::ecs::world::unsafe_world_cell::UnsafeWorldCell;
 use bevy::ecs::world::{DeferredWorld, World};
 
@@ -29,6 +32,120 @@ pub(crate) fn gather<P: SystemParam>(
         outside.get_conflicts(&alone),
     );
     gathered.extend(alone);
+}
+
+/// A set's verdict on whether its members can be fetched, kept between runs. A member's fetch
+/// fails only when a resource or non-send value it declares is absent (no member is a
+/// `Single`, `Populated`, `If` or `When`), so the verdict is a function of which declared ones
+/// exist: each run tests their existence, an O(1) lookup apiece, and fetches every member again
+/// only when that changed. Bevy 0.20 has no cheap `validate_param`; fetching each member every
+/// run cost the main thread about 4 ms a frame in motion across the call host's sets.
+/// The resources and non-send values a set's members declare, each as `(id, is non-send)`.
+type Declared = Box<[(ComponentId, bool)]>;
+
+#[doc(hidden)]
+#[derive(Default)]
+pub(crate) struct Validity {
+    /// What the members declare, as `(id, is non-send)`, gathered once; `None` for an access
+    /// unbounded by name, which fetches every run.
+    declared: std::sync::OnceLock<Option<Declared>>,
+    /// Which of `declared` existed when `verdict` was taken.
+    present: Vec<bool>,
+    verdict: Option<Result<(), SystemParamValidationError>>,
+}
+
+impl Validity {
+    /// Record what the members declare, from the access gathered for them.
+    pub(crate) fn declare(&self, gathered: &SystemAccess, world: &World) {
+        let declared = match gathered {
+            SystemAccess::Exclusive => None,
+            SystemAccess::None => Some(Box::default()),
+            SystemAccess::Shared(set) => {
+                let access = crate::resource_access::of_set(world, set);
+                match (
+                    access.reads().as_finite_set(),
+                    access.writes().as_finite_set(),
+                ) {
+                    (Some(reads), Some(writes)) => {
+                        let mut ids: Vec<ComponentId> = reads.iter().chain(writes.iter()).collect();
+                        ids.sort_unstable();
+                        ids.dedup();
+                        Some(
+                            ids.into_iter()
+                                .map(|id| {
+                                    let non_send = world
+                                        .components()
+                                        .get_info(id)
+                                        .is_some_and(|info| !info.is_send_and_sync());
+                                    (id, non_send)
+                                })
+                                .collect(),
+                        )
+                    }
+                    _ => None,
+                }
+            }
+        };
+        let _ = self.declared.set(declared);
+    }
+
+    /// The verdict, from the last one while the declared resources' existence is unchanged,
+    /// else from `fetch_all`, which fetches every member.
+    ///
+    /// # Safety
+    /// `world` may read the existence of every resource the members declare.
+    pub(crate) unsafe fn check(
+        &mut self,
+        world: UnsafeWorldCell,
+        mut fetch_all: impl FnMut() -> Result<(), SystemParamValidationError>,
+    ) -> Result<(), SystemParamValidationError> {
+        let Some(Some(declared)) = self.declared.get() else {
+            return fetch_all();
+        };
+        self.present.resize(declared.len(), false);
+        let mut changed = self.verdict.is_none();
+        for ((id, non_send), was) in declared.iter().zip(self.present.iter_mut()) {
+            // SAFETY: existence only, of a resource the caller may read.
+            let now = unsafe { exists(world, *id, *non_send) };
+            changed |= now != *was;
+            *was = now;
+        }
+        if changed {
+            self.verdict = Some(fetch_all());
+        }
+        let verdict = self.verdict.clone().expect("taken above");
+        // The tests hold the kept verdict to a fresh fetch, so a member that can fail on more than
+        // a declared resource's existence is caught where it is added.
+        #[cfg(test)]
+        if !changed {
+            assert_eq!(
+                verdict.is_ok(),
+                fetch_all().is_ok(),
+                "a set's kept verdict differs from fetching its members"
+            );
+        }
+        verdict
+    }
+}
+
+/// Whether the resource or non-send value `id` exists, as a fetch of it would find it.
+///
+/// # Safety
+/// `world` may read whether `id` exists.
+unsafe fn exists(world: UnsafeWorldCell, id: ComponentId, non_send: bool) -> bool {
+    if non_send {
+        // SAFETY: the existence of a value the caller may read.
+        unsafe { world.storages() }
+            .non_sends
+            .get(id)
+            .is_some_and(|data| data.is_present())
+    } else {
+        // SAFETY: as above.
+        unsafe { world.resource_entities() }
+            .get(id)
+            .and_then(|entity| world.get_entity(entity).ok())
+            .is_some_and(|entity| entity.contains_id(id))
+    }
 }
 
 /// A set of named members that may conflict with one another, lent one at a time through a
@@ -56,6 +173,7 @@ macro_rules! disjoint_set {
         #[doc(hidden)]
         $vis struct $state {
             $($(#[cfg($cfg)])? $field: crate::script_calls::disjoint::Lent<<$ty as bevy::ecs::system::SystemParam>::State>,)*
+            validity: crate::script_calls::disjoint::Validity,
         }
 
         // SAFETY: the set registers every member's access, each checked against what the system
@@ -75,6 +193,7 @@ macro_rules! disjoint_set {
                             lent: false,
                         },
                     )*
+                    validity: Default::default(),
                 })
             }
 
@@ -96,6 +215,7 @@ macro_rules! disjoint_set {
                         stringify!($field),
                     );
                 )*
+                state.validity.declare(&gathered, world);
                 access.extend(gathered);
             }
 
@@ -132,20 +252,26 @@ macro_rules! disjoint_set {
                 world: bevy::ecs::world::unsafe_world_cell::UnsafeWorldCell<'w>,
                 change_tick: bevy::ecs::change_detection::Tick,
             ) -> Result<Self::Item<'w, 's>, bevy::ecs::system::SystemParamValidationError> {
-                // Every member validated up front, as Bevy's `ParamSet` does, so an unavailable
-                // member skips the system rather than failing its lend: each is fetched and dropped.
-                $(
-                    $(#[cfg($cfg)])?
-                    // SAFETY: upheld by the caller, for every member's access as for the set's.
-                    let _ = unsafe {
-                        <$ty as bevy::ecs::system::SystemParam>::get_param(
-                            &mut state.$field.state,
-                            meta,
-                            world,
-                            change_tick,
-                        )
-                    }?;
-                )*
+                // Every member validated up front, so an unavailable member skips the system
+                // rather than failing its lend: fetched and dropped when the declared resources'
+                // existence changed, the kept verdict otherwise
+                // ([`crate::script_calls::disjoint::Validity`]).
+                let $state { validity, $($(#[cfg($cfg)])? $field,)* } = &mut **state;
+                // SAFETY: upheld by the caller, for every member's access as for the set's.
+                unsafe {
+                    validity.check(world, || {
+                        $(
+                            $(#[cfg($cfg)])?
+                            let _ = <$ty as bevy::ecs::system::SystemParam>::get_param(
+                                &mut $field.state,
+                                meta,
+                                world,
+                                change_tick,
+                            )?;
+                        )*
+                        Ok(())
+                    })
+                }?;
                 Ok($name {
                     states: &mut **state,
                     meta: meta.clone(),
@@ -241,6 +367,7 @@ pub(crate) struct PairState<A, B> {
     first: A,
     second: B,
     second_lent: bool,
+    validity: Validity,
 }
 
 // SAFETY: as [`disjoint_set!`]'s: both members' access registered and checked against what the
@@ -254,6 +381,7 @@ unsafe impl<A: SystemParam, B: SystemParam> SystemParam for Pair<'_, '_, A, B> {
             first: A::init_state(world),
             second: B::init_state(world),
             second_lent: false,
+            validity: Validity::default(),
         }
     }
 
@@ -266,6 +394,7 @@ unsafe impl<A: SystemParam, B: SystemParam> SystemParam for Pair<'_, '_, A, B> {
         let mut gathered = SystemAccess::default();
         gather::<A>(&state.first, meta, access, &mut gathered, world, "p0");
         gather::<B>(&state.second, meta, access, &mut gathered, world, "p1");
+        state.validity.declare(&gathered, world);
         access.extend(gathered);
     }
 
@@ -290,11 +419,20 @@ unsafe impl<A: SystemParam, B: SystemParam> SystemParam for Pair<'_, '_, A, B> {
         change_tick: Tick,
     ) -> Result<Self::Item<'w, 's>, bevy::ecs::system::SystemParamValidationError> {
         // Both members validated up front, as the set's are ([`disjoint_set!`]).
+        let PairState {
+            first,
+            second,
+            validity,
+            ..
+        } = &mut *state;
         // SAFETY: upheld by the caller, for each member's access as for the pair's.
         unsafe {
-            let _ = A::get_param(&mut state.first, meta, world, change_tick)?;
-            let _ = B::get_param(&mut state.second, meta, world, change_tick)?;
-        }
+            validity.check(world, || {
+                let _ = A::get_param(first, meta, world, change_tick)?;
+                let _ = B::get_param(second, meta, world, change_tick)?;
+                Ok(())
+            })
+        }?;
         Ok(Pair {
             states: state,
             meta: meta.clone(),
@@ -449,6 +587,119 @@ mod tests {
     use bevy::prelude::*;
 
     use super::Pair;
+
+    #[derive(Resource, Default)]
+    struct Gate;
+
+    #[derive(Resource, Default)]
+    struct Spare;
+
+    /// Non-send data a set may require.
+    #[derive(Default)]
+    struct Local;
+
+    #[derive(Resource, Default)]
+    struct Runs(u32);
+
+    disjoint_set! {
+        /// A set that requires `Gate` and the non-send `Local`, and takes `Spare` if present.
+        struct Gated, GatedState {
+            gate: Res<'static, Gate>,
+            local: NonSend<'static, Local>,
+            spare: Option<Res<'static, Spare>>,
+            runs: ResMut<'static, Runs>,
+        }
+    }
+
+    fn count_set(mut set: Gated) {
+        let _ = set.gate();
+        let _ = set.local();
+        let _ = set.spare();
+        set.runs().0 += 1;
+    }
+
+    fn count_pair(mut pair: Pair<Res<'static, Gate>, ResMut<'static, Runs>>) {
+        let _ = pair.p0();
+        pair.p1().0 += 1;
+    }
+
+    /// Lets a failed validation skip its system, as the client's error handler does, and fails
+    /// the test on anything else: a lend that fails after validating is a panic Bevy reports
+    /// through the same handler.
+    fn skip_only(error: bevy::ecs::error::BevyError, _: bevy::ecs::error::ErrorContext) {
+        let error = error.to_string();
+        assert!(
+            error.contains("failed validation"),
+            "a system failed other than by skipping: {error}"
+        );
+    }
+
+    /// A world where a member's fetch failing skips its system, with one counting system.
+    fn gated(system: fn(&mut App)) -> App {
+        let mut app = App::new();
+        app.set_error_handler(skip_only)
+            .init_resource::<Runs>()
+            .insert_non_send(Local);
+        system(&mut app);
+        app
+    }
+
+    fn runs(app: &App) -> u32 {
+        app.world().resource::<Runs>().0
+    }
+
+    /// A set skips while a member's resource is missing and runs while every one exists, whatever
+    /// its verdict was the run before: a removal after a run and a re-insert are each seen on the
+    /// next run. An optional member's absence skips nothing.
+    #[test]
+    fn a_set_skips_while_a_member_resource_is_missing_and_runs_once_it_exists() {
+        for system in [
+            |app: &mut App| {
+                app.add_systems(Update, count_set);
+            },
+            |app: &mut App| {
+                app.add_systems(Update, count_pair);
+            },
+        ] {
+            let mut app = gated(system);
+            app.update();
+            assert_eq!(runs(&app), 0, "no Gate: skipped");
+            app.init_resource::<Gate>();
+            app.update();
+            app.update();
+            assert_eq!(runs(&app), 2, "Gate present, Spare absent: runs");
+            // Removed by a system after it in the same frame, as a teardown would.
+            app.add_systems(Last, |mut commands: Commands, runs: Res<Runs>| {
+                if runs.0 == 3 {
+                    commands.remove_resource::<Gate>();
+                }
+            });
+            app.update();
+            assert_eq!(runs(&app), 3, "the run before the removal");
+            app.update();
+            app.update();
+            assert_eq!(runs(&app), 3, "Gate removed: skipped on the next runs");
+            app.init_resource::<Gate>();
+            app.update();
+            assert_eq!(runs(&app), 4, "Gate back: runs again");
+        }
+    }
+
+    /// The same for a member's non-send value.
+    #[test]
+    fn a_set_skips_while_a_member_non_send_value_is_missing() {
+        let mut app = gated(|app: &mut App| {
+            app.init_resource::<Gate>().add_systems(Update, count_set);
+        });
+        app.update();
+        assert_eq!(runs(&app), 1);
+        app.world_mut().remove_non_send::<Local>();
+        app.update();
+        assert_eq!(runs(&app), 1, "Local removed: skipped");
+        app.insert_non_send(Local);
+        app.update();
+        assert_eq!(runs(&app), 2, "Local back: runs");
+    }
 
     /// A system holds the host's state inline from the moment it is added.
     #[test]
