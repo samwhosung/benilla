@@ -267,6 +267,21 @@ pub struct WmoInstance {
     pub doodad_set: u16,
     /// MODF name-set index, the placement's `WMOAreaTable.NameSetID`.
     pub name_set: u16,
+    /// The world box `(min, max)` the reference gives the placement from MODF's extents
+    /// (`0x695650`), the box a world query tests it by (`0x6aaab0`); `None` for a WDT's one
+    /// building, which stands for its whole map.
+    pub bounds: Option<[[f32; 3]; 2]>,
+}
+
+/// A MODF entry's world box `(min, max)` from its file-axis extents, as `0x695650` builds it: min
+/// `(o − hi.z, o − hi.x, lo.y)`, max `(o − lo.z, o − lo.x, hi.y)`, `o` the map's centre; the axis
+/// remap negates x and y, so each takes the other corner's value.
+fn modf_world_box([lo, hi]: [[f32; 3]; 2]) -> [[f32; 3]; 2] {
+    const MAP_CENTER: f32 = 32.0 * TILE_SIZE;
+    [
+        [MAP_CENTER - hi[2], MAP_CENTER - hi[0], lo[1]],
+        [MAP_CENTER - lo[2], MAP_CENTER - lo[0], hi[1]],
+    ]
 }
 
 /// One ADT tile: its chunk meshes, placed doodads and buildings.
@@ -502,6 +517,7 @@ pub fn adt_to_tile_mesh(adt_bytes: &[u8]) -> Result<TileMesh> {
                 unique_id: w.unique_id,
                 doodad_set: w.doodad_set,
                 name_set: w.name_set,
+                bounds: Some(modf_world_box(w.extents)),
             })
         })
         .collect();
@@ -652,6 +668,17 @@ pub fn load_tiles_around(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The box comes out ordered on every axis, each world axis from its file axis as the
+    /// placement's position is (`0x695650`).
+    #[test]
+    fn a_modf_box_maps_its_corners_into_world_axes() {
+        let o = 32.0 * TILE_SIZE;
+        let [min, max] = modf_world_box([[10.0, -5.0, 20.0], [30.0, 15.0, 50.0]]);
+        assert_eq!(min, [o - 50.0, o - 30.0, -5.0]);
+        assert_eq!(max, [o - 20.0, o - 10.0, 15.0]);
+        assert!((0..3).all(|i| min[i] <= max[i]));
+    }
 
     /// A chunk with only `positions` and `indices` set.
     fn chunk(positions: Vec<[f32; 3]>, indices: Vec<u32>) -> ChunkMesh {

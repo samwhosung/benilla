@@ -151,6 +151,16 @@ impl WorldCollision<'_, '_> {
             .is_none_or(|r| r.box_resident(min, max))
     }
 
+    /// Whether the mover's world query over the WoW-space box `min..max` would complete on the
+    /// legs benilla builds: the map objects in the box loaded (`0x6aaab0`) and, unless the map is
+    /// one object, the terrain under it ([`Self::terrain_resident`]); the doodad leg is not built
+    /// ([`crate::terrain_stream::TerrainResidency`]). An app with no streamer gates nothing.
+    pub fn gather_ready(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        self.residency.as_deref().is_none_or(|r| {
+            r.map_objects_ready(min, max) && r.box_resident([min[0], min[1]], [max[0], max[1]])
+        })
+    }
+
     /// What a walking body collides with: the default layer and the WMO walking colliders. Public
     /// for the lanes that hand a filter elsewhere (the mouse pick's occlusion trace, the mount-tilt
     /// probe); the casts below apply it themselves.

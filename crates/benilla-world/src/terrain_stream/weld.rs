@@ -97,6 +97,11 @@ impl HullWelds {
         self.tiles.len() + self.props.len()
     }
 
+    /// Whether a WMO placement's prop hulls are still accumulating, not yet a collider.
+    pub(super) fn welding_prop(&self, uid: u32) -> bool {
+        self.props.contains_key(&uid)
+    }
+
     pub(super) fn clear(&mut self) {
         self.tiles.clear();
         self.props.clear();
@@ -200,6 +205,7 @@ mod tests {
             portal_instance: None,
             refs: 1,
             owner: (0, 0),
+            map_box: None,
         }
     }
 

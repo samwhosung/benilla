@@ -1,20 +1,23 @@
-//! Which terrain the mover may resolve against. The reference's world triangle query `0x6aa8b0`
+//! Which world the mover may resolve against. The reference's world triangle query `0x6aa8b0`
 //! fails, and the mover's substep is skipped, on any of three legs: a map object not ready
 //! (`0x6aa90c` → `0x6aaab0`, which `0x6aa913` tests before the one-object branch), a terrain
 //! chunk under the swept box not loaded (`0x6aadc0`), or a doodad in a gathered chunk not ready
-//! (`0x6ab4a1` → `0x6abc40`, 0 at `0x6abcda`). [`publish_terrain_residency`] writes the tiles that
-//! pass the terrain leg each frame, after the attaches, and [`TerrainResidency::box_resident`]
-//! answers for a box.
+//! (`0x6ab4a1` → `0x6abc40`, 0 at `0x6abcda`). [`publish_terrain_residency`] writes each frame,
+//! after the attaches, the tiles that pass the terrain leg and the boxes of the map objects that
+//! fail theirs; [`TerrainResidency::box_resident`] answers the terrain leg for a box and
+//! [`TerrainResidency::map_objects_ready`] the map-object leg.
 //!
-//! Deviation: benilla gates on terrain alone, which is more permissive; the settle hold covers a
-//! building or doodad arriving after a teleport. And an authored tile whose ADT failed to load
-//! counts as resident, where the reference would have loaded it, because a permanent wall over a
-//! bad file is worse for a player than walking on without its ground.
+//! Deviation: the doodad leg is not built, which is more permissive; the settle hold covers a
+//! doodad arriving after a teleport. The player's mover gates on terrain alone. And an authored
+//! tile whose ADT failed to load counts as resident, where the reference would have loaded it,
+//! because a permanent wall over a bad file is worse for a player than walking on without its
+//! ground.
 
 use bevy::prelude::*;
 
 use super::collider::PendingCollider;
-use super::TerrainStreamer;
+use super::weld::HullWelds;
+use super::{Placements, TerrainStreamer};
 
 /// The tile grid's half extent, `0x7ffab4`: a world coordinate maps to `17066.666 − c`.
 const GRID_ORIGIN: f32 = 17066.666;
@@ -24,7 +27,7 @@ const GRID_SPAN: f32 = 34133.332;
 const CELLS_PER_YARD: f32 = 0.24;
 
 /// The tiles whose terrain the mover's world query may gather, as of the last stream stage.
-#[derive(Resource, Clone, PartialEq, Eq, Debug)]
+#[derive(Resource, Clone, PartialEq, Debug)]
 pub struct TerrainResidency {
     /// Bit `tile_x` of row `tile_y` (the [`benilla_formats::world_to_tile`] key): the tile is
     /// spawned and its terrain and fence colliders are attached, or its ADT failed to load.
@@ -32,6 +35,9 @@ pub struct TerrainResidency {
     /// The map is one object (WDT `MPHD` bit 0, `[0xc9e384]`): after the map-object leg its query
     /// returns 1 without testing terrain (`0x6aa919`), so terrain gates nothing there.
     one_object: bool,
+    /// The world boxes `(min, max)` of the registered map objects not yet collidable: the root
+    /// and its props not all spawned, or a collider of theirs still building.
+    unready_map_objects: Vec<[[f32; 3]; 2]>,
 }
 
 impl Default for TerrainResidency {
@@ -40,6 +46,7 @@ impl Default for TerrainResidency {
         Self {
             rows: [0; 64],
             one_object: false,
+            unready_map_objects: Vec::new(),
         }
     }
 }
@@ -71,6 +78,24 @@ impl TerrainResidency {
     /// Whether the tile `(tile_x, tile_y)` is resident.
     pub fn tile(&self, tx: i32, ty: i32) -> bool {
         (0..64).contains(&tx) && (0..64).contains(&ty) && self.rows[ty as usize] & (1 << tx) != 0
+    }
+
+    /// A residency with every tile resident and the map objects in `boxes` not ready, for tests
+    /// and tools.
+    pub fn with_unready_map_objects(boxes: impl IntoIterator<Item = [[f32; 3]; 2]>) -> Self {
+        let mut r = Self::with_tiles((0..64).flat_map(|tx| (0..64).map(move |ty| (tx, ty))));
+        r.unready_map_objects = boxes.into_iter().collect();
+        r
+    }
+
+    /// The map-object leg of `0x6aa8b0` for the WoW-space box `min..max`: `0x6aaab0` fails while a
+    /// map object whose box overlaps it is not loaded, the overlap `0x6acb40` and `0x699330` on
+    /// all three axes, a NaN failing it.
+    pub fn map_objects_ready(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        !self
+            .unready_map_objects
+            .iter()
+            .any(|[lo, hi]| (0..3).all(|i| lo[i] <= max[i] && hi[i] >= min[i]))
     }
 
     /// The terrain leg of `0x6aa8b0` for the WoW-space box `min..max` (x, y; z is not read): every
@@ -109,8 +134,14 @@ impl TerrainResidency {
 /// neither its terrain nor its fence collider is still building, or once its ADT's load failed
 /// (the module's `Deviation:`). A tile the WDT does not author is never requested, so never
 /// resident.
+///
+/// A registered map object is ready once its root and every prop have spawned (or failed to load,
+/// with nothing to collide), no prop hull is still welding, and none of its colliders is building,
+/// as `0x6aaab0` needs the root loaded (`+0x1d4`) with its groups and their doodads.
 pub(super) fn publish_terrain_residency(
     state: Res<TerrainStreamer>,
+    placements: Res<Placements>,
+    welds: Res<HullWelds>,
     pending: Query<(), With<PendingCollider>>,
     asset_server: Res<AssetServer>,
     mut residency: ResMut<TerrainResidency>,
@@ -119,6 +150,18 @@ pub(super) fn publish_terrain_residency(
         one_object: state.one_object,
         ..TerrainResidency::default()
     };
+    for (uid, p) in &placements.by_id {
+        let Some(map_box) = p.map_box else {
+            continue; // an M2: the doodad leg, not built
+        };
+        let ready = p.spawned
+            && p.doodads.iter().all(|d| d.spawned)
+            && !welds.welding_prop(*uid)
+            && !p.entities.iter().any(|&e| pending.contains(e));
+        if !ready {
+            next.unready_map_objects.push(map_box);
+        }
+    }
     for (&(tx, ty), t) in &state.tiles {
         let Some(root) = t.entity else {
             if matches!(
@@ -236,6 +279,8 @@ mod tests {
         app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
             .init_asset::<benilla_assets::AdtTile>()
             .init_resource::<TerrainResidency>()
+            .init_resource::<Placements>()
+            .init_resource::<HullWelds>()
             .add_systems(Update, publish_terrain_residency);
         app
     }
@@ -298,6 +343,83 @@ mod tests {
         assert!(tile_done(&failed, &server), "a failed read is done");
         let reading = TileState::requested(server.load::<benilla_assets::AdtTile>("x/y.adt"));
         assert!(!tile_done(&reading, &server), "a read in flight is not");
+    }
+
+    /// A registered map object fails the query over its box until its root has spawned and its
+    /// colliders are built (`0x6aaab0`); a box beside or above it passes.
+    #[test]
+    fn a_map_object_holds_the_query_over_its_box_until_it_can_collide() {
+        use super::super::{ModelHandle, Placement};
+        let mut app = test_app();
+        app.init_resource::<TerrainStreamer>();
+        let building = [[0.0, 0.0, 0.0], [10.0, 10.0, 5.0]];
+        let placement = |spawned: bool, entities: Vec<Entity>| Placement {
+            model: ModelHandle::Wmo(Default::default()),
+            transform: Transform::IDENTITY,
+            entities,
+            spawned,
+            doodad_set: 0,
+            name_set: 0,
+            doodads: Vec::new(),
+            portal_instance: None,
+            refs: 1,
+            owner: (0, 0),
+            map_box: Some(building),
+        };
+        let set = |app: &mut App, p: Placement| {
+            app.world_mut()
+                .resource_mut::<Placements>()
+                .by_id
+                .insert(7, p);
+        };
+        let ready = |app: &App, lo: [f32; 3], hi: [f32; 3]| {
+            app.world()
+                .resource::<TerrainResidency>()
+                .map_objects_ready(lo, hi)
+        };
+        let (inside, beside) = (
+            ([4.0, 4.0, 1.0], [5.0, 5.0, 3.0]),
+            ([20.0, 4.0, 1.0], [21.0, 5.0, 3.0]),
+        );
+
+        set(&mut app, placement(false, Vec::new()));
+        app.update();
+        assert!(
+            !ready(&app, inside.0, inside.1),
+            "its model is still loading"
+        );
+        assert!(
+            ready(&app, beside.0, beside.1),
+            "a box beside it is no business of it"
+        );
+
+        let collider = app
+            .world_mut()
+            .spawn(PendingCollider::ready(
+                avian3d::prelude::Collider::sphere(1.0),
+                None,
+                true,
+            ))
+            .id();
+        set(&mut app, placement(true, vec![collider]));
+        app.update();
+        assert!(
+            !ready(&app, inside.0, inside.1),
+            "spawned, its collider still building"
+        );
+
+        app.world_mut()
+            .entity_mut(collider)
+            .remove::<PendingCollider>();
+        app.update();
+        assert!(ready(&app, inside.0, inside.1), "spawned and collidable");
+        // Above the box on z: the overlap is three-dimensional.
+        set(&mut app, placement(false, Vec::new()));
+        app.update();
+        assert!(
+            ready(&app, [4.0, 4.0, 6.0], [5.0, 5.0, 8.0]),
+            "above it on z"
+        );
     }
 
     #[test]

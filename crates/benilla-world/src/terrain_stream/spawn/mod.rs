@@ -944,6 +944,7 @@ mod retire_tests {
             portal_instance: None,
             refs: 1,
             owner: (0, 0),
+            map_box: None,
         }
     }
 

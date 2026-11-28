@@ -255,6 +255,9 @@ struct Placement {
     /// The tile owning an M2 doodad's hull weld and merged blobs, first the registering tile;
     /// WMOs never read it.
     owner: (i32, i32),
+    /// A WMO's world box `(min, max)`, by which a world query tests whether it must be loaded
+    /// (`0x6aaab0`); every point for a map-global building, `None` for an M2.
+    map_box: Option<[[f32; 3]; 2]>,
 }
 
 /// How much of the world wanted around the view focus is there, read by the loading bar and by
@@ -694,6 +697,7 @@ fn stream_terrain(
                     unique_id: GLOBAL_WMO_UID,
                     doodad_set: g.doodad_set,
                     name_set: g.name_set,
+                    bounds: None,
                 },
             );
             state.global_wmo = true;
@@ -1227,6 +1231,7 @@ fn register_doodad(
             portal_instance: None,
             refs: 1,
             owner: tile,
+            map_box: None,
         },
     );
     placements.pending_spawns += 1;
@@ -1256,6 +1261,7 @@ fn register_wmo(placements: &mut Placements, asset_server: &AssetServer, w: &Wmo
             portal_instance: None,
             refs: 1,
             owner: (0, 0), // unread for WMOs: their prop hulls weld per placement
+            map_box: Some(w.bounds.unwrap_or([[f32::MIN; 3], [f32::MAX; 3]])),
         },
     );
     placements.pending_spawns += 1;
@@ -1704,6 +1710,7 @@ mod straddler_tests {
             portal_instance: None,
             refs: 1,
             owner,
+            map_box: None,
         }
     }
 
