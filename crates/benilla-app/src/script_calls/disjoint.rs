@@ -5,8 +5,7 @@
 //! beside state of its own pairs them in a [`Pair`].
 
 use bevy::ecs::change_detection::Tick;
-use bevy::ecs::query::FilteredAccessSet;
-use bevy::ecs::system::{SystemMeta, SystemParam, SystemParamItem, SystemParamValidationError};
+use bevy::ecs::system::{SystemAccess, SystemMeta, SystemParam, SystemParamItem};
 use bevy::ecs::world::unsafe_world_cell::UnsafeWorldCell;
 use bevy::ecs::world::{DeferredWorld, World};
 
@@ -16,12 +15,12 @@ use bevy::ecs::world::{DeferredWorld, World};
 pub(crate) fn gather<P: SystemParam>(
     state: &P::State,
     meta: &mut SystemMeta,
-    outside: &FilteredAccessSet,
-    gathered: &mut FilteredAccessSet,
+    outside: &SystemAccess,
+    gathered: &mut SystemAccess,
     world: &mut World,
     member: &str,
 ) {
-    let mut alone = FilteredAccessSet::new();
+    let mut alone = SystemAccess::default();
     P::init_access(state, meta, &mut alone, world);
     assert!(
         outside.is_compatible(&alone),
@@ -82,10 +81,10 @@ macro_rules! disjoint_set {
             fn init_access(
                 state: &Self::State,
                 meta: &mut bevy::ecs::system::SystemMeta,
-                access: &mut bevy::ecs::query::FilteredAccessSet,
+                access: &mut bevy::ecs::system::SystemAccess,
                 world: &mut bevy::ecs::world::World,
             ) {
-                let mut gathered = bevy::ecs::query::FilteredAccessSet::new();
+                let mut gathered = bevy::ecs::system::SystemAccess::default();
                 $(
                     $(#[cfg($cfg)])?
                     crate::script_calls::disjoint::gather::<$ty>(
@@ -127,36 +126,34 @@ macro_rules! disjoint_set {
                 })*
             }
 
-            unsafe fn validate_param(
-                state: &mut Self::State,
-                meta: &bevy::ecs::system::SystemMeta,
-                world: bevy::ecs::world::unsafe_world_cell::UnsafeWorldCell,
-            ) -> Result<(), bevy::ecs::system::SystemParamValidationError> {
-                // SAFETY: upheld by the caller, for every member's access as for the set's.
-                unsafe {
-                    $($(#[cfg($cfg)])? <$ty as bevy::ecs::system::SystemParam>::validate_param(
-                        &mut state.$field.state,
-                        meta,
-                        world,
-                    )?;)*
-                }
-                Ok(())
-            }
-
             unsafe fn get_param<'w, 's>(
                 state: &'s mut Self::State,
                 meta: &bevy::ecs::system::SystemMeta,
                 world: bevy::ecs::world::unsafe_world_cell::UnsafeWorldCell<'w>,
                 change_tick: bevy::ecs::change_detection::Tick,
-            ) -> Self::Item<'w, 's> {
-                $name {
+            ) -> Result<Self::Item<'w, 's>, bevy::ecs::system::SystemParamValidationError> {
+                // Every member validated up front, as Bevy's `ParamSet` does, so an unavailable
+                // member skips the system rather than failing its lend: each is fetched and dropped.
+                $(
+                    $(#[cfg($cfg)])?
+                    // SAFETY: upheld by the caller, for every member's access as for the set's.
+                    let _ = unsafe {
+                        <$ty as bevy::ecs::system::SystemParam>::get_param(
+                            &mut state.$field.state,
+                            meta,
+                            world,
+                            change_tick,
+                        )
+                    }?;
+                )*
+                Ok($name {
                     states: &mut **state,
                     meta: meta.clone(),
                     world,
                     change_tick,
                     #[cfg(debug_assertions)]
                     lend: None,
-                }
+                })
             }
         }
 
@@ -205,6 +202,9 @@ macro_rules! disjoint_set {
                             change_tick,
                         )
                     }
+                    .unwrap_or_else(|err| {
+                        panic!("{} validated at fetch, then failed: {err}", stringify!($field))
+                    })
                 }
             )*
         }
@@ -260,10 +260,10 @@ unsafe impl<A: SystemParam, B: SystemParam> SystemParam for Pair<'_, '_, A, B> {
     fn init_access(
         state: &Self::State,
         meta: &mut SystemMeta,
-        access: &mut FilteredAccessSet,
+        access: &mut SystemAccess,
         world: &mut World,
     ) {
-        let mut gathered = FilteredAccessSet::new();
+        let mut gathered = SystemAccess::default();
         gather::<A>(&state.first, meta, access, &mut gathered, world, "p0");
         gather::<B>(&state.second, meta, access, &mut gathered, world, "p1");
         access.extend(gathered);
@@ -283,25 +283,19 @@ unsafe impl<A: SystemParam, B: SystemParam> SystemParam for Pair<'_, '_, A, B> {
         }
     }
 
-    unsafe fn validate_param(
-        state: &mut Self::State,
-        meta: &SystemMeta,
-        world: UnsafeWorldCell,
-    ) -> Result<(), SystemParamValidationError> {
-        // SAFETY: upheld by the caller, for each member's access as for the pair's.
-        unsafe {
-            A::validate_param(&mut state.first, meta, world)?;
-            B::validate_param(&mut state.second, meta, world)
-        }
-    }
-
     unsafe fn get_param<'w, 's>(
         state: &'s mut Self::State,
         meta: &SystemMeta,
         world: UnsafeWorldCell<'w>,
         change_tick: Tick,
-    ) -> Self::Item<'w, 's> {
-        Pair {
+    ) -> Result<Self::Item<'w, 's>, bevy::ecs::system::SystemParamValidationError> {
+        // Both members validated up front, as the set's are ([`disjoint_set!`]).
+        // SAFETY: upheld by the caller, for each member's access as for the pair's.
+        unsafe {
+            let _ = A::get_param(&mut state.first, meta, world, change_tick)?;
+            let _ = B::get_param(&mut state.second, meta, world, change_tick)?;
+        }
+        Ok(Pair {
             states: state,
             meta: meta.clone(),
             world,
@@ -309,7 +303,7 @@ unsafe impl<A: SystemParam, B: SystemParam> SystemParam for Pair<'_, '_, A, B> {
             valid: None,
             #[cfg(debug_assertions)]
             lend: None,
-        }
+        })
     }
 }
 
@@ -322,6 +316,7 @@ impl<A: SystemParam, B: SystemParam> Pair<'_, '_, A, B> {
         let change_tick = self.change_tick;
         // SAFETY: the pair registered `A`'s access, and `&mut self` keeps `B` unlent.
         unsafe { A::get_param(&mut self.states.first, &self.meta, self.world, change_tick) }
+            .unwrap_or_else(|err| panic!("p0 validated at fetch, then failed: {err}"))
     }
 
     /// The first member's lend has ended, for the census ([`end_lend`]): its item has dropped.
@@ -342,6 +337,7 @@ impl<A: SystemParam, B: SystemParam> Pair<'_, '_, A, B> {
                 self.change_tick,
             )
         }
+        .unwrap_or_else(|err| panic!("p1 validated at fetch, then failed: {err}"))
     }
 }
 
@@ -349,14 +345,23 @@ impl<A: SystemParam, T: SystemParam> Pair<'_, '_, A, Option<T>> {
     /// The second member as `p1` lends it, validated once a run: nothing adds or removes a resource
     /// or an entity mid-run.
     pub(crate) fn p1_valid(&mut self) -> Option<SystemParamItem<'_, '_, T>> {
-        let (states, meta, world) = (&mut self.states.second, &self.meta, self.world);
-        // SAFETY: the pair registered `T`'s access, and `&mut self` keeps `A` unlent.
+        let (states, meta, world, tick) = (
+            &mut self.states.second,
+            &self.meta,
+            self.world,
+            self.change_tick,
+        );
+        // SAFETY: the pair registered `T`'s access, and `&mut self` keeps `A` unlent. The fetch
+        // is the validation, as Bevy has no separate one; its item drops at once.
         let valid = *self
             .valid
-            .get_or_insert_with(|| unsafe { T::validate_param(states, meta, world) }.is_ok());
+            .get_or_insert_with(|| unsafe { T::get_param(states, meta, world, tick) }.is_ok());
         self.states.second_lent |= valid;
+        if !valid {
+            return None;
+        }
         // SAFETY: as above, and `T` validated in this run.
-        valid.then(|| unsafe { T::get_param(states, meta, world, self.change_tick) })
+        unsafe { T::get_param(states, meta, world, tick) }.ok()
     }
 }
 
@@ -402,8 +407,8 @@ pub(crate) fn end_lend(world: UnsafeWorldCell, lend: &mut Option<(Tick, &'static
     }
 }
 
-/// Whether anything in the world carries `tick` as its change tick: a resource, or a table
-/// component of any entity. A write through a `ResMut` or a `Mut` stamps the tick its lend was
+/// Whether anything in the world carries `tick` as its change tick: a resource, non-send data, or
+/// a table component of any entity. A write through a `ResMut` or a `Mut` stamps the tick its lend was
 /// given, so a lend with a tick of its own wrote exactly if something carries it. Commands
 /// queued by the lend and sparse-set components are not seen.
 #[cfg(debug_assertions)]
@@ -411,16 +416,14 @@ fn written_at(world: UnsafeWorldCell, tick: Tick) -> bool {
     // SAFETY: only the change ticks are read, as plain values, with no member of the set lent
     // (the caller's contract above) and no other thread running.
     let storages = unsafe { world.storages() };
-    let resources = storages
-        .resources
+    // A resource is a sparse-set component on an entity of its own, found through the world's
+    // resource-entity map; non-send data keeps its own storage.
+    // SAFETY: as above: the map is read, no resource it names is lent.
+    let resource_entities = unsafe { world.resource_entities() };
+    let resources = resource_entities
         .iter()
-        .filter_map(|(_, r)| r.get_ticks())
-        .chain(
-            storages
-                .non_send_resources
-                .iter()
-                .filter_map(|(_, r)| r.get_ticks()),
-        );
+        .filter_map(|(id, entity)| storages.sparse_sets.get(id)?.get_ticks(entity))
+        .chain(storages.non_sends.iter().filter_map(|(_, r)| r.get_ticks()));
     for ticks in resources {
         if ticks.changed.get() == tick.get() {
             return true;
@@ -428,9 +431,9 @@ fn written_at(world: UnsafeWorldCell, tick: Tick) -> bool {
     }
     let components = world.components();
     storages.tables.iter().any(|table| {
-        components.iter_registered().any(|info| {
+        components.iter_registered().any(|(id, _)| {
             table
-                .get_changed_ticks_slice_for(info.id())
+                .get_changed_ticks_slice_for(id)
                 // SAFETY: as above.
                 .is_some_and(|ticks| {
                     ticks
@@ -496,6 +499,8 @@ mod tests {
         fn apply(&mut self, _: &bevy::ecs::system::SystemMeta, _: &mut World) {
             APPLIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        fn queue(&mut self, _: &bevy::ecs::system::SystemMeta, _: bevy::ecs::world::DeferredWorld) {
+        }
     }
 
     /// The second member's deferred work goes out after a run that lent it, and not after one that
@@ -530,6 +535,8 @@ mod tests {
     impl bevy::ecs::system::SystemBuffer for SetApplies {
         fn apply(&mut self, _: &bevy::ecs::system::SystemMeta, _: &mut World) {
             SET_APPLIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn queue(&mut self, _: &bevy::ecs::system::SystemMeta, _: bevy::ecs::world::DeferredWorld) {
         }
     }
 
