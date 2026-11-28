@@ -158,8 +158,6 @@ mod tests {
                     with(2, &["VERTEX_POSITIONS", "VERTEX_NORMALS", "VERTEX_UVS"]),
                 ],
             ),
-            // No material draws with it, so no plugin loads its `bevy_ui_render` import.
-            ("benilla_app/shaders/ui_add.wesl", vec![]),
             ("benilla_app/shaders/ui_gamma.wesl", vec![plain(&[])]),
             (
                 "benilla_app/shaders/ui_node_gamma.wesl",
