@@ -7,16 +7,11 @@
 //! theirs and the chunks whose doodads fail theirs; [`TerrainResidency::gather_ready`] answers all
 //! three for a box and a query's class word.
 //!
-//! Deviation: the doodad leg takes the map's own doodads (the class word's 0xf), not a game
-//! object's (0xf00000, defs with an owner pair `+0x180`), which is more permissive, because a
-//! game object's model is not linked into the chunks here. A model whose file failed to load counts
-//! as ready with nothing to collide, where the reference's def would stay unloaded and fail every
-//! query over it (`0x6a3230` never returns null; `0x6aabaa` fails on a zero `+0x1d4`), because a
-//! missing file would otherwise hold every body over it in the air for good. The player's mover
-//! gates on terrain alone, which is more permissive, because its settle hold already covers a
-//! building or doodad arriving after a teleport. And an authored tile whose ADT failed to load
-//! counts as resident, where the reference would have loaded it, because a permanent wall over a
-//! bad file is worse for a player than walking on without its ground.
+//! Deviation: a model whose file failed to load counts as ready with nothing to collide, and an
+//! authored tile whose ADT failed to load counts as resident, where the reference never runs on
+//! without them: its WMO root and ADT opens go through `CMap::SafeOpen` (`0x6c38b5`, `0x6c1e85`),
+//! which retries ten times and then ends the process (`0x694130`, `0x64d0e0` at `0x694162`); its
+//! M2 open's failure is not traced. It differs because a client must not exit over one bad file.
 
 use bevy::platform::collections::HashSet;
 use bevy::prelude::*;
@@ -32,10 +27,11 @@ const GRID_SPAN: f32 = 34133.332;
 /// Cells per yard, `0x810ae4`: eight cells to a chunk, sixteen chunks to a tile.
 const CELLS_PER_YARD: f32 = 0.24;
 
-/// The class-word bits under which a query takes doodads: a map object's group doodads
-/// (`0x6aad37`) and a chunk's (`0x6ab48f`) are walked only with one of them set, a game object's
-/// under 0xf00000 and the rest under 0xf (`0x6abcc5`).
-pub const QUERY_DOODADS: u32 = 0xf0000f;
+/// The class-word bits under which a query takes a map's own doodads: the doodad walks, a map
+/// object's group doodads (`0x6aad37`) and a chunk's (`0x6abc4c`), run under 0xf0000f, and take a
+/// def with no owner pair `+0x180` under 0xf (`0x6abccf`), a game object's under 0xf00000
+/// (`0x6abcc7`). benilla's chunk and group lists hold the map's own doodads alone.
+pub const MAP_DOODADS: u32 = 0xf;
 
 /// The cell a world coordinate falls in on one axis, as `0x6aa9b4` forms it: `17066.666 − v`
 /// times 0.24, stored as a float, less 0.5 on the x87 stack and `fistp`'d to nearest-even.
@@ -139,24 +135,21 @@ impl TerrainResidency {
 
     /// The map-object leg, `0x6aaab0`: the gather fails while a map object whose box overlaps the
     /// query's ([`overlaps`]) has no loaded root (`+0x1d4`, `0x6aabaa`) or no def-group list
-    /// (`+0x138` tagged or null, `0x6aabb8`-`0x6aabc8`), and, under [`QUERY_DOODADS`]
-    /// (`0x6aad37`), while one of its groups' doodads is not loaded. benilla builds a building's
-    /// groups and their defs with its root, so a spawned root has both.
-    ///
-    /// Deviation: a building's props gate as one set over the building's box, where the reference
-    /// tests those of each overlapping group (`0x6aad0c`, `0x6aad1b`), which is stricter, because
-    /// a placement keeps no world box per group.
+    /// (`+0x138` tagged or null, `0x6aabb8`-`0x6aabc8`), and, under [`MAP_DOODADS`], while a
+    /// doodad of one of its groups the query's box meets (`0x6aad0c`, `0x6aad1b`) is not loaded.
+    /// benilla builds a building's groups and their defs with its root, so a spawned root has
+    /// both, and gates its props as one set over the building's box.
     pub fn map_objects_ready(&self, min: [f32; 3], max: [f32; 3], mask: u32) -> bool {
         !self.unready_roots.iter().any(|b| overlaps(b, min, max))
-            && (mask & QUERY_DOODADS == 0
+            && (mask & MAP_DOODADS == 0
                 || !self.unready_props.iter().any(|b| overlaps(b, min, max)))
     }
 
-    /// The doodad leg of every chunk under the box (`0x6ab48f` → `0x6abc40`): with
-    /// [`QUERY_DOODADS`] in the class word, a chunk fails at the first doodad of its list that is
+    /// The doodad leg of every chunk under the box (`0x6ab4a1` → `0x6abc40`): with
+    /// [`MAP_DOODADS`] in the class word, a chunk fails at the first doodad of its list that is
     /// not loaded (bit 0x80 of `+0xc`, `0x6abcda`), whether or not its box meets the query's.
     pub fn doodads_ready(&self, min: [f32; 3], max: [f32; 3], mask: u32) -> bool {
-        if mask & QUERY_DOODADS == 0 || self.unready_doodad_chunks.is_empty() {
+        if mask & MAP_DOODADS == 0 || self.unready_doodad_chunks.is_empty() {
             return true;
         }
         let (col0, row0) = chunk_key(max[0], max[1]);
@@ -413,6 +406,34 @@ mod tests {
             app.world().resource::<TerrainResidency>().tile(32, 48),
             "a failed read keeps the old walk-on behaviour"
         );
+        // A doodad standing on it shades as on a null tile, so it spawns and stops holding the
+        // chunks that list it; on a tile still being read it waits.
+        let (x, y) = tile_to_world(32, 48);
+        let on_it = benilla_assets::coords::wow_to_bevy([x - 10.0, y - 10.0, 0.0]);
+        let world = app.world();
+        let shade = |state: &TerrainStreamer| {
+            super::super::doodad_ground_shade(
+                state,
+                world.resource::<Assets<benilla_assets::AdtTile>>(),
+                world.resource::<AssetServer>(),
+                on_it,
+            )
+        };
+        assert!(matches!(
+            shade(world.resource::<TerrainStreamer>()),
+            super::super::ShadeResolve::Ready(false)
+        ));
+        let mut reading = TerrainStreamer::default();
+        let in_flight = world
+            .resource::<AssetServer>()
+            .load::<benilla_assets::AdtTile>("x/y.adt");
+        reading
+            .tiles
+            .insert((32, 48), TileState::requested(in_flight));
+        assert!(matches!(
+            shade(&reading),
+            super::super::ShadeResolve::Pending
+        ));
     }
 
     /// The load's wait completes on a failed read (`0x443d30`): the tile counts as in, so a hold
@@ -444,6 +465,8 @@ mod tests {
     const MOVER: u32 = crate::collision::WorldCollision::UNIT_MOVER_CLASS;
     /// The liquid-only word, with no doodad bit (`0x633e90`).
     const LIQUID: u32 = 0x30000;
+    /// A word that takes only a game object's doodads (0xf00000, `0x6abcc7`), not the map's.
+    const GAME_OBJECTS: u32 = 0x100000;
 
     fn wmo(spawned: bool, entities: Vec<Entity>, doodads: Vec<WmoDoodadInst>) -> Placement {
         Placement {
@@ -553,6 +576,10 @@ mod tests {
             residency(&app).map_objects_ready(lo, hi, LIQUID),
             "no doodad bit"
         );
+        assert!(
+            residency(&app).map_objects_ready(lo, hi, GAME_OBJECTS),
+            "a static prop is taken under 0xf alone (`0x6abccf`)"
+        );
 
         app.world_mut().resource_mut::<HullWelds>().add_prop(
             7,
@@ -571,6 +598,39 @@ mod tests {
         app.world_mut().resource_mut::<HullWelds>().clear();
         app.update();
         assert!(residency(&app).map_objects_ready(lo, hi, MOVER), "all in");
+    }
+
+    /// A building's root and its props gate apart: a prop's collider still building holds only a
+    /// query that takes doodads, the root's every query.
+    #[test]
+    fn a_map_objects_root_and_props_gate_apart() {
+        let mut app = test_app();
+        let (lo, hi) = INSIDE;
+        let root = app.world_mut().spawn_empty().id();
+        let prop_weld = pending_collider(&mut app);
+        let p = Placement {
+            root_entities: 1,
+            ..wmo(true, vec![root, prop_weld], vec![prop(true)])
+        };
+        publish(&mut app, p);
+        assert!(
+            residency(&app).map_objects_ready(lo, hi, LIQUID),
+            "the root can collide"
+        );
+        assert!(
+            !residency(&app).map_objects_ready(lo, hi, MOVER),
+            "a prop's collider builds"
+        );
+        let root_pending = pending_collider(&mut app);
+        let p = Placement {
+            root_entities: 1,
+            ..wmo(true, vec![root_pending, root], vec![prop(true)])
+        };
+        publish(&mut app, p);
+        assert!(
+            !residency(&app).map_objects_ready(lo, hi, LIQUID),
+            "the root's collider builds"
+        );
     }
 
     /// A chunk fails a doodad-taking query while a doodad its list names has not loaded
@@ -601,6 +661,10 @@ mod tests {
         assert!(
             gather(&app, lo, hi, LIQUID),
             "the liquid word takes no doodads"
+        );
+        assert!(
+            gather(&app, lo, hi, GAME_OBJECTS),
+            "a map doodad is taken under 0xf alone (`0x6abccf`)"
         );
         assert!(
             gather(&app, [-40.0, 1.0, 0.0], [-39.0, 2.0, 1.0], MOVER),

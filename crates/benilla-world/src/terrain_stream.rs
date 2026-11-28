@@ -1060,22 +1060,7 @@ fn spawn_streamed_tiles(
             register_wmo(placements, &asset_server, w);
             tile.placements.push(w.unique_id);
         }
-        // Each chunk's doodad list (MCRF, `+0xdc`), which a world query's doodad leg walks
-        // (`0x6abc40`): the chunk keyed by its centre, its first vertex its north-west corner.
-        for c in &adt.chunks {
-            let Some(nw) = c.positions.first() else {
-                continue;
-            };
-            let half = benilla_formats::CHUNK_SIZE * 0.5;
-            let key = residency::chunk_key(nw[0] - half, nw[1] - half);
-            for uid in &c.doodad_uids {
-                if let Some(p) = placements.by_id.get_mut(uid) {
-                    if !p.chunks.contains(&key) {
-                        p.chunks.push(key);
-                    }
-                }
-            }
-        }
+        link_chunk_doodads(placements, &adt.chunks);
 
         let mut liquid_ents = Vec::new();
         spawn_liquids(
@@ -1225,6 +1210,26 @@ fn global_wmo_instance(g: &benilla_formats::GlobalWmo) -> WmoInstance {
         doodad_set: g.doodad_set,
         name_set: g.name_set,
         bounds: benilla_formats::modf_world_box(g.extents, 0.0),
+    }
+}
+
+/// Files each chunk's doodad list (MCRF, `+0xdc`), which a world query's doodad leg walks
+/// (`0x6abc40`), on the doodads it names: the chunk keyed by its centre, half a chunk in from its
+/// first vertex, the north-west corner (WoW's greatest x and y).
+fn link_chunk_doodads(placements: &mut Placements, chunks: &[benilla_formats::ChunkMesh]) {
+    for c in chunks {
+        let Some(nw) = c.positions.first() else {
+            continue;
+        };
+        let half = benilla_formats::CHUNK_SIZE * 0.5;
+        let key = residency::chunk_key(nw[0] - half, nw[1] - half);
+        for uid in &c.doodad_uids {
+            if let Some(p) = placements.by_id.get_mut(uid) {
+                if !p.chunks.contains(&key) {
+                    p.chunks.push(key);
+                }
+            }
+        }
     }
 }
 
@@ -1847,6 +1852,95 @@ mod straddler_tests {
         assert!(!p8.spawned);
         assert!(world.get_entity(e1).is_ok());
         assert!(world.get_entity(e2).is_err());
+    }
+
+    /// A handed-off straddler respawns, so it holds the world query again until it can collide.
+    #[test]
+    fn a_handed_off_straddler_is_unsettled_again() {
+        let mut world = World::new();
+        let e = world.spawn_empty().id();
+        let mut streamer = TerrainStreamer::default();
+        streamer.tiles.insert((3, 5), tile_listing(&[7]));
+        let mut placements = Placements::default();
+        placements.by_id.insert(7, straddler((3, 4), vec![e]));
+        world.insert_resource(streamer);
+        world.insert_resource(placements);
+        run_handoff(&mut world, (3, 4), vec![7], true);
+        assert!(world.resource::<Placements>().unsettled.contains(&7));
+    }
+
+    /// A newly registered doodad or building is unsettled until it can collide; a second referrer
+    /// only adds a ref.
+    #[test]
+    fn a_registered_placement_is_unsettled() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<M2Model>()
+            .init_asset::<WmoModel>();
+        let server = app.world().resource::<AssetServer>().clone();
+        let mut placements = Placements::default();
+        let d = Doodad {
+            model: "d.mdx".into(),
+            position: [1.0, 2.0, 3.0],
+            rotation: [0.0; 3],
+            scale: 1.0,
+            unique_id: 7,
+        };
+        register_doodad(&mut placements, &server, &d, (3, 4));
+        let w = WmoInstance {
+            model: "w.wmo".into(),
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            unique_id: 9,
+            doodad_set: 0,
+            name_set: 0,
+            bounds: [[0.0; 3], [1.0; 3]],
+        };
+        register_wmo(&mut placements, &server, &w);
+        assert!(placements.unsettled.contains(&7), "the doodad");
+        assert!(placements.unsettled.contains(&9), "the building");
+        placements.unsettled.clear();
+        register_doodad(&mut placements, &server, &d, (3, 5));
+        assert!(placements.unsettled.is_empty(), "a second referrer");
+        assert_eq!(placements.by_id[&7].refs, 2);
+    }
+
+    /// A chunk's MCRF files its doodads under the chunk its vertices cover: the key of a point
+    /// inside it, half a chunk in from its first vertex, not of a neighbour.
+    #[test]
+    fn a_chunks_doodads_are_filed_under_its_own_key() {
+        let mut placements = Placements::default();
+        placements.by_id.insert(7, straddler((3, 4), Vec::new()));
+        // The chunk at (500, 300)..(500 − size, 300 − size): first vertex its greatest x and y.
+        let size = benilla_formats::CHUNK_SIZE;
+        let (x, y) = (500.0, 300.0);
+        let mut positions = vec![[x, y, 0.0]; 145];
+        positions[144] = [x - size, y - size, 0.0];
+        let chunk = benilla_formats::ChunkMesh {
+            positions,
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            indices: Vec::new(),
+            holes: 0,
+            base_texture: None,
+            layer_textures: Vec::new(),
+            layer_effect_ids: Vec::new(),
+            alpha_map: None,
+            shadow: None,
+            pred_tex: [0; 64],
+            no_effect_doodad: [false; 64],
+            index_x: 0,
+            index_y: 0,
+            area_id: 0,
+            impassable: false,
+            liquids: Vec::new(),
+            doodad_uids: vec![7],
+        };
+        link_chunk_doodads(&mut placements, &[chunk]);
+        let inside = residency::chunk_key(x - 1.0, y - 1.0);
+        assert_eq!(placements.by_id[&7].chunks, vec![inside]);
+        assert_ne!(inside, residency::chunk_key(x + 1.0, y + 1.0));
+        assert_ne!(inside, residency::chunk_key(x - size - 1.0, y - size - 1.0));
     }
 }
 
