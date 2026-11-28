@@ -1200,6 +1200,11 @@ fn object_create(
             if let Some(seed) = elevator_seed {
                 entity.insert(seed);
             }
+            // A transport's doodad def, owned by its GUID, holds the world query where it stands
+            // until its model is built (`0x5f4970` registers one for types 11 and 15 alone).
+            if matches!(go_type, Some(11 | 15)) {
+                entity.insert(benilla_world::terrain_stream::UnloadedObjectDef);
+            }
             if let Some(r) = rider {
                 entity.insert(r);
             }

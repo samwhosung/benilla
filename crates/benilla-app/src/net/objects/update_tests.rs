@@ -1357,6 +1357,32 @@ fn a_transport_create_anchors_its_clock_at_the_packets_arrival() {
     assert_eq!(anchor.at, arrived);
 }
 
+/// A transport's doodad def is registered at its create, unloaded, and only a transport's
+/// (`0x5f4970` registers one for types 11 and 15 alone).
+#[test]
+fn a_transport_create_registers_an_unloaded_def() {
+    const LIFT: u64 = 0xF120_0000_0000_0011;
+    const DOOR: u64 = 0xF120_0000_0000_0012;
+    let mut app = client();
+    let world = app.world_mut();
+    send(
+        world,
+        [
+            created(LIFT, EntityKind::GameObject, [0.0; 3], &[(21, 11)]),
+            created(DOOR, EntityKind::GameObject, [0.0; 3], &[(21, 0)]),
+        ],
+    );
+    world.flush();
+    let def = |world: &World, g: u64| {
+        let e = world.resource::<GuidIndex>().0[&g];
+        world
+            .get::<benilla_world::terrain_stream::UnloadedObjectDef>(e)
+            .is_some()
+    };
+    assert!(def(world, LIFT), "a lift");
+    assert!(!def(world, DOOR), "a door");
+}
+
 /// A type-15 ship's create block with this clock.
 fn ship_create(guid: u64, progress_ms: u32, arrived: std::time::Instant) -> SessionEvent {
     let SessionEvent::ObjectCreate {

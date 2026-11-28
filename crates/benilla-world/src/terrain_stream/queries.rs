@@ -33,8 +33,9 @@ pub enum ShadeResolve {
 
 /// A doodad's ground shade by a global position → tile → chunk MCSH lookup at its origin (the
 /// reference's `0x69b350`), not a sample of the tile that registered it. A tile outside the loaded
-/// set reads lit, as the reference's null tile does, and so does one whose ADT failed to load,
-/// which the residency counts as walked on without its ground.
+/// set reads lit, as the reference's null tile does. A tile whose ADT failed to load reads lit too,
+/// which is benilla's: the reference ends the process on that open, and benilla walks on without
+/// the tile (the residency module's `Deviation:`).
 pub fn doodad_ground_shade(
     streamer: &TerrainStreamer,
     adt_tiles: &Assets<AdtTile>,

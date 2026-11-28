@@ -152,10 +152,10 @@ impl WorldCollision<'_, '_> {
             .is_none_or(|r| r.box_resident(min, max))
     }
 
-    /// The class word `0x6315f0` gives a mover whose unit `0x5fa550` does not count as driven by
-    /// a player (a player-type unit with no charmer, or, under flag 0x1000000, the unit it
-    /// answers for), which is 0x100111. The 0x2000 between them has no reader, so the two gather
-    /// alike. 0x8000 joins it for a ghost player.
+    /// The class word `0x6315f0` gives a unit's mover: 0x102111 when `0x5fa550` says no player
+    /// drives the unit, 0x100111 when one does (a player-type unit with no charmer, or, under flag
+    /// 0x1000000, the unit it answers for). The 0x2000 that separates the two has no reader, so
+    /// they gather alike. 0x8000 joins the word for a ghost player.
     pub const UNIT_MOVER_CLASS: u32 = 0x102111;
     /// What [`Self::UNIT_MOVER_CLASS`] gains under water walking, off the swim and pitched above
     /// −37° (`0x631610`-`0x63162e`).

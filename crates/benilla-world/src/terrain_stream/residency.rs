@@ -29,9 +29,21 @@ const CELLS_PER_YARD: f32 = 0.24;
 
 /// The class-word bits under which a query takes a map's own doodads: the doodad walks, a map
 /// object's group doodads (`0x6aad37`) and a chunk's (`0x6abc4c`), run under 0xf0000f, and take a
-/// def with no owner pair `+0x180` under 0xf (`0x6abccf`), a game object's under 0xf00000
-/// (`0x6abcc7`). benilla's chunk and group lists hold the map's own doodads alone.
+/// def with no owner pair `+0x180` under 0xf (`0x6abccf`).
 pub const MAP_DOODADS: u32 = 0xf;
+/// The class-word bits under which a query takes a game object's doodad def, one with an owner
+/// pair `+0x180` (`0x6abcc7`): [`UnloadedObjectDef`].
+pub const OBJECT_DOODADS: u32 = 0xf00000;
+
+/// A transport game object's doodad def whose model has not loaded. The reference registers a
+/// def only for types 11 and 15 (`0x5f4970` → `0x5f8030`), with the object's GUID as its owner
+/// pair (`0x6708ba`, `0x6708c6`), and the transport tick places it (`0x6709a0` → `0x698e20`):
+/// until its model loads it has no flag 0x80 and is boxed at its position with radius 0
+/// (`0x698ec1`), so it is filed in the chunk it stands in (`0x6a86d0`) and fails a query that
+/// takes game objects there (`0x6abcda`). The bearer's `Transform` is its position; the app
+/// removes the marker when the model is built.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct UnloadedObjectDef;
 
 /// The cell a world coordinate falls in on one axis, as `0x6aa9b4` forms it: `17066.666 − v`
 /// times 0.24, stored as a float, less 0.5 on the x87 stack and `fistp`'d to nearest-even.
@@ -63,6 +75,8 @@ pub struct TerrainResidency {
     unready_props: Vec<[[f32; 3]; 2]>,
     /// The [`chunk_key`]s of the chunks that list a map doodad not yet collidable.
     unready_doodad_chunks: HashSet<(i32, i32)>,
+    /// The [`chunk_key`]s of the chunks an [`UnloadedObjectDef`] stands in.
+    unready_object_chunks: HashSet<(i32, i32)>,
 }
 
 impl Default for TerrainResidency {
@@ -74,6 +88,7 @@ impl Default for TerrainResidency {
             unready_roots: Vec::new(),
             unready_props: Vec::new(),
             unready_doodad_chunks: HashSet::default(),
+            unready_object_chunks: HashSet::default(),
         }
     }
 }
@@ -145,17 +160,22 @@ impl TerrainResidency {
                 || !self.unready_props.iter().any(|b| overlaps(b, min, max)))
     }
 
-    /// The doodad leg of every chunk under the box (`0x6ab4a1` → `0x6abc40`): with
-    /// [`MAP_DOODADS`] in the class word, a chunk fails at the first doodad of its list that is
-    /// not loaded (bit 0x80 of `+0xc`, `0x6abcda`), whether or not its box meets the query's.
+    /// The doodad leg of every chunk under the box (`0x6ab4a1` → `0x6abc40`): a chunk fails at
+    /// the first doodad of its list that is not loaded (bit 0x80 of `+0xc`, `0x6abcda`), whether
+    /// or not its box meets the query's, a map doodad under [`MAP_DOODADS`] and a game object's
+    /// under [`OBJECT_DOODADS`].
     pub fn doodads_ready(&self, min: [f32; 3], max: [f32; 3], mask: u32) -> bool {
-        if mask & MAP_DOODADS == 0 || self.unready_doodad_chunks.is_empty() {
-            return true;
-        }
+        let sets = [
+            (MAP_DOODADS, &self.unready_doodad_chunks),
+            (OBJECT_DOODADS, &self.unready_object_chunks),
+        ];
         let (col0, row0) = chunk_key(max[0], max[1]);
         let (col1, row1) = chunk_key(min[0], min[1]);
-        !(row0..=row1)
-            .any(|row| (col0..=col1).any(|col| self.unready_doodad_chunks.contains(&(col, row))))
+        sets.into_iter()
+            .filter(|(bits, set)| mask & bits != 0 && !set.is_empty())
+            .all(|(_, set)| {
+                !(row0..=row1).any(|row| (col0..=col1).any(|col| set.contains(&(col, row))))
+            })
     }
 
     /// The terrain leg of `0x6aa8b0` for the WoW-space box `min..max` (x, y; z is not read): every
@@ -202,6 +222,7 @@ pub(super) fn publish_terrain_residency(
     placements: ResMut<Placements>,
     welds: Res<HullWelds>,
     pending: Query<(), With<PendingCollider>>,
+    unloaded_objects: Query<&Transform, With<UnloadedObjectDef>>,
     asset_server: Res<AssetServer>,
     mut residency: ResMut<TerrainResidency>,
 ) {
@@ -247,6 +268,10 @@ pub(super) fn publish_terrain_residency(
             }
         }
     });
+    for t in &unloaded_objects {
+        let [x, y, _] = benilla_assets::coords::bevy_to_wow(t.translation);
+        next.unready_object_chunks.insert(chunk_key(x, y));
+    }
     for (&(tx, ty), t) in &state.tiles {
         let Some(root) = t.entity else {
             if matches!(
@@ -436,8 +461,9 @@ mod tests {
         ));
     }
 
-    /// The load's wait completes on a failed read (`0x443d30`): the tile counts as in, so a hold
-    /// on the destination ends; one still being read does not.
+    /// A failed read counts as done for the load, as benilla walks on without the tile (the
+    /// module's `Deviation:`; the reference's open ends the process, `0x694130`), so a hold on the
+    /// destination ends; one still being read does not.
     #[test]
     fn a_failed_read_counts_as_done_for_the_load() {
         use super::super::{tile_done, TileState};
@@ -682,6 +708,39 @@ mod tests {
         app.world_mut().resource_mut::<HullWelds>().clear();
         app.update();
         assert!(gather(&app, lo, hi, MOVER), "in");
+    }
+
+    /// A transport's def fails a query that takes game objects over the chunk it stands in until
+    /// its model loads (`0x6abcc7`, `0x6abcda`); a word with only the map's bits passes it.
+    #[test]
+    fn an_unloaded_transport_def_holds_the_chunk_it_stands_in() {
+        let mut app = test_app();
+        let at = benilla_assets::coords::wow_to_bevy([4.0, 4.0, 0.0]);
+        let lift = app
+            .world_mut()
+            .spawn((UnloadedObjectDef, Transform::from_translation(at)))
+            .id();
+        app.update();
+        let every =
+            TerrainResidency::with_tiles((0..64).flat_map(|x| (0..64).map(move |y| (x, y))));
+        let gather = |app: &App, lo: [f32; 3], hi: [f32; 3], mask: u32| {
+            let mut r = residency(app).clone();
+            r.rows = every.rows;
+            r.gather_ready(lo, hi, mask)
+        };
+        let (lo, hi) = ([1.0, 1.0, -50.0], [2.0, 2.0, 50.0]);
+        assert!(!gather(&app, lo, hi, MOVER), "the lift's chunk");
+        assert!(!gather(&app, lo, hi, GAME_OBJECTS), "under 0xf00000 alone");
+        assert!(gather(&app, lo, hi, MAP_DOODADS), "not under the map's 0xf");
+        assert!(
+            gather(&app, [-40.0, 1.0, 0.0], [-39.0, 2.0, 1.0], MOVER),
+            "another chunk"
+        );
+        app.world_mut()
+            .entity_mut(lift)
+            .remove::<UnloadedObjectDef>();
+        app.update();
+        assert!(gather(&app, lo, hi, MOVER), "its model loaded");
     }
 
     /// `gather_ready` is the three legs: a map object fails it on a one-object map too, and terrain

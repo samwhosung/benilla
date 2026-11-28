@@ -58,7 +58,7 @@ pub use queries::{
     terrain_height_under_cached, AreaAuthoritySet, CurrentArea, ShadeResolve,
 };
 use residency::publish_terrain_residency;
-pub use residency::TerrainResidency;
+pub use residency::{TerrainResidency, UnloadedObjectDef};
 
 /// Wall-clock per frame for spawning streamed tiles and placements before the rest waits a frame;
 /// uncapped, a cold start spawns the whole ring at once and blocks the main thread for seconds.
@@ -181,8 +181,10 @@ fn rearm_load(p: &mut WorldLoadProgress, was_paced: bool, focus: &ViewFocus, rel
     }
 }
 
-/// Whether the load counts the tile as in: furnished, or its ADT read failed, as the reference's
-/// wait-all completes on a failed read (`0x443d30`) and loads on without the tile.
+/// Whether the load counts the tile as in: furnished, or its ADT read failed. The reference's
+/// wait-all (`0x443d30`) waits for its reader to go idle, and a failed ADT open never reaches it:
+/// `CMap::SafeOpen` ends the process (`0x6c1e85` → `0x694130`). benilla walks on without the tile
+/// instead (the residency module's `Deviation:`), so the wait counts it done.
 fn tile_done(t: &TileState, server: &AssetServer) -> bool {
     t.furnished
         || (t.entity.is_none()
@@ -1911,9 +1913,10 @@ mod straddler_tests {
     fn a_chunks_doodads_are_filed_under_its_own_key() {
         let mut placements = Placements::default();
         placements.by_id.insert(7, straddler((3, 4), Vec::new()));
-        // The chunk at (500, 300)..(500 − size, 300 − size): first vertex its greatest x and y.
+        // A chunk whose first vertex, its greatest x and y, lies a hair north-west of its grid line,
+        // as a float position can: its own key is half a chunk in, not at the vertex.
         let size = benilla_formats::CHUNK_SIZE;
-        let (x, y) = (500.0, 300.0);
+        let (x, y) = (500.01, 300.01);
         let mut positions = vec![[x, y, 0.0]; 145];
         positions[144] = [x - size, y - size, 0.0];
         let chunk = benilla_formats::ChunkMesh {
@@ -1939,6 +1942,11 @@ mod straddler_tests {
         link_chunk_doodads(&mut placements, &[chunk]);
         let inside = residency::chunk_key(x - 1.0, y - 1.0);
         assert_eq!(placements.by_id[&7].chunks, vec![inside]);
+        assert_ne!(
+            inside,
+            residency::chunk_key(x, y),
+            "the vertex's own key is the neighbour's"
+        );
         assert_ne!(inside, residency::chunk_key(x + 1.0, y + 1.0));
         assert_ne!(inside, residency::chunk_key(x - size - 1.0, y - size - 1.0));
     }

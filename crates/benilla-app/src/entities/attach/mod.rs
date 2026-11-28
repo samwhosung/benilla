@@ -916,6 +916,8 @@ pub(super) fn attach_entity_visuals(
         commands
             .entity(entity)
             .insert(VisualAttached)
+            // A transport's def is loaded with its model (flag 0x80, `0x698ec1`).
+            .remove::<benilla_world::terrain_stream::UnloadedObjectDef>()
             // The display the visual was built with, for `refresh_live_display` to diff.
             .insert(super::live_display::AppliedDisplay(net.display_id))
             .remove::<(
@@ -1089,6 +1091,53 @@ mod tests {
             world.entity(live).contains::<VisualAttached>(),
             "a live unit still builds"
         );
+    }
+
+    /// A transport's def is loaded with its model: the build clears its [`UnloadedObjectDef`]
+    /// (flag 0x80, `0x698ec1`).
+    ///
+    /// [`UnloadedObjectDef`]: benilla_world::terrain_stream::UnloadedObjectDef
+    #[test]
+    fn a_built_transport_loads_its_def() {
+        use benilla_world::terrain_stream::UnloadedObjectDef;
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<benilla_assets::materials::WowModelMaterial>()
+            .init_resource::<benilla_world::model_render::ModelMaterials>()
+            .init_resource::<super::super::corpse::BonesModels>()
+            .init_resource::<SkinComposites>()
+            .init_resource::<merge::MergedFormsCache>()
+            .init_resource::<benilla_world::doodad_anim::UvAnimMaterials>()
+            .init_resource::<benilla_world::doodad_anim::TintAnimMaterials>()
+            .init_resource::<benilla_world::mat_anim_table::MatAnimTable>()
+            .init_resource::<benilla_world::rig_palette::RigPalettes>()
+            .init_resource::<benilla_world::collision::ColliderEpoch>()
+            .insert_resource(CubeAssets {
+                mesh: Handle::default(),
+                player_mesh: Handle::default(),
+                player_mat: Handle::default(),
+                npc_mat: Handle::default(),
+            });
+        let lift = app
+            .world_mut()
+            .spawn((
+                NetEntity {
+                    kind: EntityKind::GameObject,
+                    display_id: None,
+                    scale: 1.0,
+                },
+                UnloadedObjectDef,
+            ))
+            .id();
+        app.world_mut()
+            .run_system_once(attach_entity_visuals)
+            .expect("the build system runs");
+        let lift = app.world().entity(lift);
+        assert!(lift.contains::<VisualAttached>());
+        assert!(!lift.contains::<UnloadedObjectDef>());
     }
 
     /// A rider that drops its still-pending mount child, dismounted or mounted on another display,
