@@ -114,8 +114,8 @@ impl Validity {
             self.verdict = Some(fetch_all());
         }
         let verdict = self.verdict.clone().expect("taken above");
-        // The tests hold the kept verdict to a fresh fetch, so a member that can fail on more than
-        // a declared resource's existence is caught where it is added.
+        // The tests hold the kept verdict to a fresh fetch, so a member that fails on more than a
+        // declared resource's existence is caught by a test that exercises that failure.
         #[cfg(test)]
         if !changed {
             assert_eq!(
