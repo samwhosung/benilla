@@ -35,9 +35,10 @@ pub const MAP_DOODADS: u32 = 0xf;
 /// pair `+0x180` (`0x6abcc7`): [`UnloadedObjectDef`].
 pub const OBJECT_DOODADS: u32 = 0xf00000;
 
-/// A transport game object's doodad def whose model has not loaded. The reference registers a
-/// def only for types 11 and 15 (`0x5f4970` → `0x5f8030`), with the object's GUID as its owner
-/// pair (`0x6708ba`, `0x6708c6`), and the transport tick places it (`0x6709a0` → `0x698e20`):
+/// A transport game object's doodad def whose model has not loaded. The reference builds a def
+/// only for types 11 and 15 (`0x5f4970` → `0x5f8030`), a doodad def with the object's GUID as its
+/// owner pair only for a model that is not a `.wmo` (`0x6707c0`, `0x6708ba`, `0x6708c6`; a `.wmo`
+/// becomes a map object def), and the transport tick places it (`0x6709a0` → `0x698e20`):
 /// until its model loads it has no flag 0x80 and is boxed at its position with radius 0
 /// (`0x698ec1`), so it is filed in the chunk it stands in (`0x6a86d0`) and fails a query that
 /// takes game objects there (`0x6abcda`). The bearer's `Transform` is its position; the app
