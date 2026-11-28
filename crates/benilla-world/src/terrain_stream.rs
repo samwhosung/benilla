@@ -222,6 +222,9 @@ pub(crate) struct Placements {
     /// Placements awaiting their model plus WMO props awaiting their M2s; at zero the spawner skips
     /// its [`Self::by_id`] walk. Every register, handoff, release and spawn site keeps it.
     pending_spawns: usize,
+    /// The placements not yet latched collidable, which the residency publish looks at each frame
+    /// and drops once ready; every register and respawn site adds to it.
+    unsettled: bevy::platform::collections::HashSet<u32>,
 }
 
 impl Placements {
@@ -256,8 +259,13 @@ struct Placement {
     /// WMOs never read it.
     owner: (i32, i32),
     /// A WMO's world box `(min, max)`, by which a world query tests whether it must be loaded
-    /// (`0x6aaab0`); every point for a map-global building, `None` for an M2.
+    /// (`0x6aaab0`); `None` for an M2.
     map_box: Option<[[f32; 3]; 2]>,
+    /// An M2's chunks, the [`residency::chunk_key`]s of every loaded chunk whose MCRF lists it: the
+    /// doodad lists a world query's doodad leg walks (`0x6abc40`).
+    chunks: Vec<(i32, i32)>,
+    /// How many of [`Self::entities`] the root's own spawn made; the props' and their welds follow.
+    root_entities: usize,
 }
 
 /// How much of the world wanted around the view focus is there, read by the loading bar and by
@@ -687,19 +695,7 @@ fn stream_terrain(
                 "terrain: map {dir} has no tiles — its world is one WMO ({})",
                 g.model
             );
-            register_wmo(
-                placements,
-                &asset_server,
-                &WmoInstance {
-                    model: g.model.clone(),
-                    position: g.position,
-                    rotation: g.rotation,
-                    unique_id: GLOBAL_WMO_UID,
-                    doodad_set: g.doodad_set,
-                    name_set: g.name_set,
-                    bounds: None,
-                },
-            );
+            register_wmo(placements, &asset_server, &global_wmo_instance(g));
             state.global_wmo = true;
         }
     }
@@ -1064,6 +1060,22 @@ fn spawn_streamed_tiles(
             register_wmo(placements, &asset_server, w);
             tile.placements.push(w.unique_id);
         }
+        // Each chunk's doodad list (MCRF, `+0xdc`), which a world query's doodad leg walks
+        // (`0x6abc40`): the chunk keyed by its centre, its first vertex its north-west corner.
+        for c in &adt.chunks {
+            let Some(nw) = c.positions.first() else {
+                continue;
+            };
+            let half = benilla_formats::CHUNK_SIZE * 0.5;
+            let key = residency::chunk_key(nw[0] - half, nw[1] - half);
+            for uid in &c.doodad_uids {
+                if let Some(p) = placements.by_id.get_mut(uid) {
+                    if !p.chunks.contains(&key) {
+                        p.chunks.push(key);
+                    }
+                }
+            }
+        }
 
         let mut liquid_ents = Vec::new();
         spawn_liquids(
@@ -1202,6 +1214,20 @@ fn tile_drop_disabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("WOW_NO_TILE_DROP").is_some())
 }
 
+/// A WMO-only map's one building as a placement: its WDT entry's def is made about origin 0
+/// (`0x6948a6`-`0x6948c5` → `0x695650`), its box from the entry's extents like any other.
+fn global_wmo_instance(g: &benilla_formats::GlobalWmo) -> WmoInstance {
+    WmoInstance {
+        model: g.model.clone(),
+        position: g.position,
+        rotation: g.rotation,
+        unique_id: GLOBAL_WMO_UID,
+        doodad_set: g.doodad_set,
+        name_set: g.name_set,
+        bounds: benilla_formats::modf_world_box(g.extents, 0.0),
+    }
+}
+
 /// Register one M2 doodad placement, or bump its refcount if already known.
 fn register_doodad(
     placements: &mut Placements,
@@ -1232,9 +1258,12 @@ fn register_doodad(
             refs: 1,
             owner: tile,
             map_box: None,
+            chunks: Vec::new(),
+            root_entities: 0,
         },
     );
     placements.pending_spawns += 1;
+    placements.unsettled.insert(d.unique_id);
 }
 
 /// Register one WMO placement, or bump its refcount; a 1.12 WMO placement has no scale.
@@ -1261,10 +1290,13 @@ fn register_wmo(placements: &mut Placements, asset_server: &AssetServer, w: &Wmo
             portal_instance: None,
             refs: 1,
             owner: (0, 0), // unread for WMOs: their prop hulls weld per placement
-            map_box: Some(w.bounds.unwrap_or([[f32::MIN; 3], [f32::MAX; 3]])),
+            map_box: Some(w.bounds),
+            chunks: Vec::new(),
+            root_entities: 0,
         },
     );
     placements.pending_spawns += 1;
+    placements.unsettled.insert(w.unique_id);
 }
 
 /// Drop every streamed tile and the placements they reference, on a cross-map teleport or on
@@ -1511,6 +1543,7 @@ fn handoff_straddlers(
             }
             p.spawned = false;
             placements.pending_spawns += 1;
+            placements.unsettled.insert(uid);
         }
         handed += 1;
     }
@@ -1698,6 +1731,24 @@ mod straddler_tests {
         }
     }
 
+    /// A WMO-only map's building is boxed by its WDT entry's extents about origin 0
+    /// (`0x6948a6`-`0x6948c5`), not the map centre an ADT's placements take.
+    #[test]
+    fn the_global_wmo_takes_its_entrys_box_about_origin_zero() {
+        let g = benilla_formats::GlobalWmo {
+            model: "w.wmo".into(),
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            doodad_set: 0,
+            name_set: 0,
+            extents: [[-4.0, -1.0, -6.0], [8.0, 3.0, 9.0]],
+        };
+        assert_eq!(
+            super::global_wmo_instance(&g).bounds,
+            [[-9.0, -8.0, -1.0], [6.0, 4.0, 3.0]]
+        );
+    }
+
     fn straddler(owner: (i32, i32), entities: Vec<Entity>) -> Placement {
         Placement {
             model: ModelHandle::M2(Default::default()),
@@ -1711,6 +1762,8 @@ mod straddler_tests {
             refs: 1,
             owner,
             map_box: None,
+            chunks: Vec::new(),
+            root_entities: 0,
         }
     }
 
@@ -1999,6 +2052,7 @@ mod inner_hold_tests {
             area_id: 0,
             impassable: false,
             liquids: Vec::new(),
+            doodad_uids: Vec::new(),
         }
     }
 

@@ -151,14 +151,20 @@ impl WorldCollision<'_, '_> {
             .is_none_or(|r| r.box_resident(min, max))
     }
 
-    /// Whether the mover's world query over the WoW-space box `min..max` would complete on the
-    /// legs benilla builds: the map objects in the box loaded (`0x6aaab0`) and, unless the map is
-    /// one object, the terrain under it ([`Self::terrain_resident`]); the doodad leg is not built
-    /// ([`crate::terrain_stream::TerrainResidency`]). An app with no streamer gates nothing.
-    pub fn gather_ready(&self, min: [f32; 3], max: [f32; 3]) -> bool {
-        self.residency.as_deref().is_none_or(|r| {
-            r.map_objects_ready(min, max) && r.box_resident([min[0], min[1]], [max[0], max[1]])
-        })
+    /// The class word a unit's mover queries the world with, `0x6315f0` for a unit that is not an
+    /// uncharmed player (`0x5fa550` false): 0x30000 joins it under water walking off the swim
+    /// (`0x63162e`), 0x8000 for a ghost.
+    pub const UNIT_MOVER_CLASS: u32 = 0x102111;
+    /// What [`Self::UNIT_MOVER_CLASS`] gains under water walking (`0x63162e`).
+    pub const WATER_WALK_CLASS: u32 = 0x30000;
+
+    /// Whether the world query `0x6721b0` over the WoW-space box `min..max` with the class word
+    /// `mask` would complete ([`crate::terrain_stream::TerrainResidency::gather_ready`]). An app
+    /// with no streamer gates nothing.
+    pub fn gather_ready(&self, min: [f32; 3], max: [f32; 3], mask: u32) -> bool {
+        self.residency
+            .as_deref()
+            .is_none_or(|r| r.gather_ready(min, max, mask))
     }
 
     /// What a walking body collides with: the default layer and the WMO walking colliders. Public

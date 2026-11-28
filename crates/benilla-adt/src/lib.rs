@@ -185,6 +185,10 @@ pub struct McnkChunk {
     /// MCRF's first part: indices into the tile's MDDF, the doodads that overlap this chunk. The
     /// count is the header's `+0x10`, not the record's size (`0x6af68e`).
     pub doodad_refs: Vec<u32>,
+    /// The unique ids of [`Self::doodad_refs`]' MDDF entries, an index out of range naming none:
+    /// the chunk's doodad list (`+0xdc`, `0x6b00f0`), which the world query's doodad leg walks
+    /// (`0x6ab4a1` → `0x6abc40`).
+    pub doodad_uids: Vec<u32>,
     /// MCRF's second part, after the doodad refs: indices into MODF, the count the header's
     /// `+0x38`.
     pub object_refs: Vec<u32>,
@@ -329,6 +333,14 @@ pub fn parse_adt(cursor: &mut Cursor<&[u8]>) -> Result<ParsedAdt> {
         if let Some(chunk) = b.get(record + 8..).and_then(|d| read_mcnk(d).ok()) {
             mcnk_chunks.push(chunk);
         }
+    }
+
+    for c in &mut mcnk_chunks {
+        c.doodad_uids = c
+            .doodad_refs
+            .iter()
+            .filter_map(|&i| doodad_entries.get(i as usize).map(|e| e.unique_id))
+            .collect();
     }
 
     // MDDF/MODF `name_id` indexes the MMID/MWID offset tables.
@@ -499,6 +511,7 @@ fn read_mcnk(data: &[u8]) -> Result<McnkChunk> {
         shadow: None,
         liquids: Vec::new(),
         doodad_refs: Vec::new(),
+        doodad_uids: Vec::new(),
         object_refs: Vec::new(),
     };
 
@@ -903,6 +916,12 @@ mod tests {
         let ParsedAdt::Root(root) = parse(&b).expect("parses");
 
         assert_eq!(root.mcnk_chunks[0].doodad_refs, [0]);
+        assert_eq!(root.mcnk_chunks[0].doodad_uids, [7]);
+        assert_eq!(
+            root.mcnk_chunks[1].doodad_uids,
+            [7, 9],
+            "each ref names its entry's unique id; one out of range names none"
+        );
         assert_eq!(
             root.mcnk_chunks[0].object_refs,
             [1],

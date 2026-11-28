@@ -143,6 +143,7 @@ pub(super) fn spawn_loaded_placements(
         by_id,
         materials: mat_cache,
         pending_spawns,
+        ..
     } = placements;
 
     // At most `SPAWN_BUDGET` per frame, resumed next frame through the `spawned` flags; the check
@@ -530,6 +531,7 @@ pub(super) fn spawn_loaded_placements(
             };
             p.spawned = true;
             p.entities = entities;
+            p.root_entities = p.entities.len();
             // The model landed; a WMO's just-resolved props join the pending count.
             *pending_spawns += p.doodads.iter().filter(|d| !d.spawned).count();
             *pending_spawns -= 1;
@@ -945,6 +947,8 @@ mod retire_tests {
             refs: 1,
             owner: (0, 0),
             map_box: None,
+            chunks: Vec::new(),
+            root_entities: 0,
         }
     }
 

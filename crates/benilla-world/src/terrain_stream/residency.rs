@@ -3,16 +3,22 @@
 //! (`0x6aa90c` → `0x6aaab0`, which `0x6aa913` tests before the one-object branch), a terrain
 //! chunk under the swept box not loaded (`0x6aadc0`), or a doodad in a gathered chunk not ready
 //! (`0x6ab4a1` → `0x6abc40`, 0 at `0x6abcda`). [`publish_terrain_residency`] writes each frame,
-//! after the attaches, the tiles that pass the terrain leg and the boxes of the map objects that
-//! fail theirs; [`TerrainResidency::box_resident`] answers the terrain leg for a box and
-//! [`TerrainResidency::map_objects_ready`] the map-object leg.
+//! after the attaches, the tiles that pass the terrain leg, the boxes of the map objects that fail
+//! theirs and the chunks whose doodads fail theirs; [`TerrainResidency::gather_ready`] answers all
+//! three for a box and a query's class word.
 //!
-//! Deviation: the doodad leg is not built, which is more permissive; the settle hold covers a
-//! doodad arriving after a teleport. The player's mover gates on terrain alone. And an authored
-//! tile whose ADT failed to load counts as resident, where the reference would have loaded it,
-//! because a permanent wall over a bad file is worse for a player than walking on without its
-//! ground.
+//! Deviation: the doodad leg takes the map's own doodads (the class word's 0xf), not a game
+//! object's (0xf00000, defs with an owner pair `+0x180`), which is more permissive, because a
+//! game object's model is not linked into the chunks here. A model whose file failed to load counts
+//! as ready with nothing to collide, where the reference's def would stay unloaded and fail every
+//! query over it (`0x6a3230` never returns null; `0x6aabaa` fails on a zero `+0x1d4`), because a
+//! missing file would otherwise hold every body over it in the air for good. The player's mover
+//! gates on terrain alone, which is more permissive, because its settle hold already covers a
+//! building or doodad arriving after a teleport. And an authored tile whose ADT failed to load
+//! counts as resident, where the reference would have loaded it, because a permanent wall over a
+//! bad file is worse for a player than walking on without its ground.
 
+use bevy::platform::collections::HashSet;
 use bevy::prelude::*;
 
 use super::collider::PendingCollider;
@@ -26,6 +32,24 @@ const GRID_SPAN: f32 = 34133.332;
 /// Cells per yard, `0x810ae4`: eight cells to a chunk, sixteen chunks to a tile.
 const CELLS_PER_YARD: f32 = 0.24;
 
+/// The class-word bits under which a query takes doodads: a map object's group doodads
+/// (`0x6aad37`) and a chunk's (`0x6ab48f`) are walked only with one of them set, a game object's
+/// under 0xf00000 and the rest under 0xf (`0x6abcc5`).
+pub const QUERY_DOODADS: u32 = 0xf0000f;
+
+/// The cell a world coordinate falls in on one axis, as `0x6aa9b4` forms it: `17066.666 − v`
+/// times 0.24, stored as a float, less 0.5 on the x87 stack and `fistp`'d to nearest-even.
+fn cell_of(v: f32) -> i32 {
+    let mapped = -(v - GRID_ORIGIN);
+    (f64::from(mapped * CELLS_PER_YARD) - 0.5).round_ties_even() as i32
+}
+
+/// A chunk's `(column, row)` key on the 1024-chunk grid (`>> 3`, `0x6aaa23`), from the WoW-space
+/// `(x, y)` of a point in it: columns run along y and rows along x, as the tile key does.
+pub(crate) fn chunk_key(x: f32, y: f32) -> (i32, i32) {
+    (cell_of(y) >> 3, cell_of(x) >> 3)
+}
+
 /// The tiles whose terrain the mover's world query may gather, as of the last stream stage.
 #[derive(Resource, Clone, PartialEq, Debug)]
 pub struct TerrainResidency {
@@ -35,9 +59,14 @@ pub struct TerrainResidency {
     /// The map is one object (WDT `MPHD` bit 0, `[0xc9e384]`): after the map-object leg its query
     /// returns 1 without testing terrain (`0x6aa919`), so terrain gates nothing there.
     one_object: bool,
-    /// The world boxes `(min, max)` of the registered map objects not yet collidable: the root
-    /// and its props not all spawned, or a collider of theirs still building.
-    unready_map_objects: Vec<[[f32; 3]; 2]>,
+    /// The world boxes `(min, max)` of the registered map objects whose root is not yet
+    /// collidable: not spawned, or a collider of its own still building.
+    unready_roots: Vec<[[f32; 3]; 2]>,
+    /// The world boxes of the map objects whose props are not yet collidable: not all spawned, a
+    /// prop hull still welding, or its weld still building.
+    unready_props: Vec<[[f32; 3]; 2]>,
+    /// The [`chunk_key`]s of the chunks that list a map doodad not yet collidable.
+    unready_doodad_chunks: HashSet<(i32, i32)>,
 }
 
 impl Default for TerrainResidency {
@@ -46,9 +75,17 @@ impl Default for TerrainResidency {
         Self {
             rows: [0; 64],
             one_object: false,
-            unready_map_objects: Vec::new(),
+            unready_roots: Vec::new(),
+            unready_props: Vec::new(),
+            unready_doodad_chunks: HashSet::default(),
         }
     }
+}
+
+/// Whether two WoW-space boxes overlap: `0x6acb40` (every min of `a` at most `b`'s max) and
+/// `0x699330` (every max at least `b`'s min) on all three axes, a NaN failing it.
+fn overlaps([lo, hi]: &[[f32; 3]; 2], min: [f32; 3], max: [f32; 3]) -> bool {
+    (0..3).all(|i| lo[i] <= max[i] && hi[i] >= min[i])
 }
 
 impl TerrainResidency {
@@ -69,6 +106,15 @@ impl TerrainResidency {
         }
     }
 
+    /// A residency with every tile resident and the map objects in `boxes` not ready, root and
+    /// props, for tests and tools.
+    pub fn with_unready_map_objects(boxes: impl IntoIterator<Item = [[f32; 3]; 2]>) -> Self {
+        let mut r = Self::with_tiles((0..64).flat_map(|tx| (0..64).map(move |ty| (tx, ty))));
+        r.unready_roots = boxes.into_iter().collect();
+        r.unready_props = r.unready_roots.clone();
+        r
+    }
+
     fn insert(&mut self, tx: i32, ty: i32) {
         if (0..64).contains(&tx) && (0..64).contains(&ty) {
             self.rows[ty as usize] |= 1 << tx;
@@ -80,22 +126,43 @@ impl TerrainResidency {
         (0..64).contains(&tx) && (0..64).contains(&ty) && self.rows[ty as usize] & (1 << tx) != 0
     }
 
-    /// A residency with every tile resident and the map objects in `boxes` not ready, for tests
-    /// and tools.
-    pub fn with_unready_map_objects(boxes: impl IntoIterator<Item = [[f32; 3]; 2]>) -> Self {
-        let mut r = Self::with_tiles((0..64).flat_map(|tx| (0..64).map(move |ty| (tx, ty))));
-        r.unready_map_objects = boxes.into_iter().collect();
-        r
+    /// Whether the world query `0x6aa8b0` over the WoW-space box `min..max` with the class word
+    /// `mask` completes: its map-object leg ([`Self::map_objects_ready`]) and, unless the map is
+    /// one object, every chunk under the box loaded ([`Self::box_resident`]) with its doodads
+    /// ([`Self::doodads_ready`]).
+    pub fn gather_ready(&self, min: [f32; 3], max: [f32; 3], mask: u32) -> bool {
+        self.map_objects_ready(min, max, mask)
+            && (self.one_object
+                || (self.box_resident([min[0], min[1]], [max[0], max[1]])
+                    && self.doodads_ready(min, max, mask)))
     }
 
-    /// The map-object leg of `0x6aa8b0` for the WoW-space box `min..max`: `0x6aaab0` fails while a
-    /// map object whose box overlaps it is not loaded, the overlap `0x6acb40` and `0x699330` on
-    /// all three axes, a NaN failing it.
-    pub fn map_objects_ready(&self, min: [f32; 3], max: [f32; 3]) -> bool {
-        !self
-            .unready_map_objects
-            .iter()
-            .any(|[lo, hi]| (0..3).all(|i| lo[i] <= max[i] && hi[i] >= min[i]))
+    /// The map-object leg, `0x6aaab0`: the gather fails while a map object whose box overlaps the
+    /// query's ([`overlaps`]) has no loaded root (`+0x1d4`, `0x6aabaa`) or no def-group list
+    /// (`+0x138` tagged or null, `0x6aabb8`-`0x6aabc8`), and, under [`QUERY_DOODADS`]
+    /// (`0x6aad37`), while one of its groups' doodads is not loaded. benilla builds a building's
+    /// groups and their defs with its root, so a spawned root has both.
+    ///
+    /// Deviation: a building's props gate as one set over the building's box, where the reference
+    /// tests those of each overlapping group (`0x6aad0c`, `0x6aad1b`), which is stricter, because
+    /// a placement keeps no world box per group.
+    pub fn map_objects_ready(&self, min: [f32; 3], max: [f32; 3], mask: u32) -> bool {
+        !self.unready_roots.iter().any(|b| overlaps(b, min, max))
+            && (mask & QUERY_DOODADS == 0
+                || !self.unready_props.iter().any(|b| overlaps(b, min, max)))
+    }
+
+    /// The doodad leg of every chunk under the box (`0x6ab48f` → `0x6abc40`): with
+    /// [`QUERY_DOODADS`] in the class word, a chunk fails at the first doodad of its list that is
+    /// not loaded (bit 0x80 of `+0xc`, `0x6abcda`), whether or not its box meets the query's.
+    pub fn doodads_ready(&self, min: [f32; 3], max: [f32; 3], mask: u32) -> bool {
+        if mask & QUERY_DOODADS == 0 || self.unready_doodad_chunks.is_empty() {
+            return true;
+        }
+        let (col0, row0) = chunk_key(max[0], max[1]);
+        let (col1, row1) = chunk_key(min[0], min[1]);
+        !(row0..=row1)
+            .any(|row| (col0..=col1).any(|col| self.unready_doodad_chunks.contains(&(col, row))))
     }
 
     /// The terrain leg of `0x6aa8b0` for the WoW-space box `min..max` (x, y; z is not read): every
@@ -118,13 +185,11 @@ impl TerrainResidency {
         if !(hi[0] < GRID_SPAN && hi[1] < GRID_SPAN) {
             return false;
         }
-        // `0x6aa9b4`: the product stored as a float, less 0.5 on the x87 stack and `fistp`'d to
-        // nearest-even, then `>> 3` to the chunk (`0x6aaa23`) and `>> 4` to the tile (`0x6aaddc`).
-        let cell = |v: f32| (f64::from(v * CELLS_PER_YARD) - 0.5).round_ties_even() as i32;
-        let tile = |v: f32| (cell(v) >> 3) >> 4;
+        // `>> 3` to the chunk (`0x6aaa23`) and `>> 4` to the tile (`0x6aaddc`).
+        let tile = |v: f32| (cell_of(v) >> 3) >> 4;
         // Rows run along x and columns along y; the tile key is (column, row).
-        let (row0, row1) = (tile(lo[0]), tile(hi[0]));
-        let (col0, col1) = (tile(lo[1]), tile(hi[1]));
+        let (row0, row1) = (tile(max[0]), tile(min[0]));
+        let (col0, col1) = (tile(max[1]), tile(min[1]));
         (row0..=row1).all(|row| (col0..=col1).all(|col| self.tile(col, row)))
     }
 }
@@ -135,12 +200,13 @@ impl TerrainResidency {
 /// (the module's `Deviation:`). A tile the WDT does not author is never requested, so never
 /// resident.
 ///
-/// A registered map object is ready once its root and every prop have spawned (or failed to load,
-/// with nothing to collide), no prop hull is still welding, and none of its colliders is building,
-/// as `0x6aaab0` needs the root loaded (`+0x1d4`) with its groups and their doodads.
+/// A placement counts as loaded once it can collide: a building's root once spawned with its own
+/// colliders built, its props once all spawned with their welded hulls built; a map doodad once
+/// spawned with its tile's hull welds built. Only placements not yet latched ready are looked at
+/// ([`Placements::unsettled`]), each leaving the set once ready.
 pub(super) fn publish_terrain_residency(
     state: Res<TerrainStreamer>,
-    placements: Res<Placements>,
+    placements: ResMut<Placements>,
     welds: Res<HullWelds>,
     pending: Query<(), With<PendingCollider>>,
     asset_server: Res<AssetServer>,
@@ -150,18 +216,44 @@ pub(super) fn publish_terrain_residency(
         one_object: state.one_object,
         ..TerrainResidency::default()
     };
-    for (uid, p) in &placements.by_id {
-        let Some(map_box) = p.map_box else {
-            continue; // an M2: the doodad leg, not built
+    let placements = placements.into_inner();
+    let (by_id, unsettled) = (&placements.by_id, &mut placements.unsettled);
+    let building = |es: &[Entity]| es.iter().any(|&e| pending.contains(e));
+    unsettled.retain(|uid| {
+        let Some(p) = by_id.get(uid) else {
+            return false; // released
         };
-        let ready = p.spawned
-            && p.doodads.iter().all(|d| d.spawned)
-            && !welds.welding_prop(*uid)
-            && !p.entities.iter().any(|&e| pending.contains(e));
-        if !ready {
-            next.unready_map_objects.push(map_box);
+        match p.map_box {
+            Some(b) => {
+                let root_n = p.root_entities.min(p.entities.len());
+                let root = p.spawned && !building(&p.entities[..root_n]);
+                let props = p.spawned
+                    && p.doodads.iter().all(|d| d.spawned)
+                    && !welds.welding_prop(*uid)
+                    && !building(&p.entities[root_n..]);
+                if !root {
+                    next.unready_roots.push(b);
+                }
+                if !props {
+                    next.unready_props.push(b);
+                }
+                !(root && props)
+            }
+            None => {
+                let ready = p.spawned
+                    && !welds.welding_tile(p.owner)
+                    && state
+                        .tiles
+                        .get(&p.owner)
+                        .is_none_or(|t| !building(&t.welds))
+                    && !building(&p.entities);
+                if !ready {
+                    next.unready_doodad_chunks.extend(p.chunks.iter().copied());
+                }
+                !ready
+            }
         }
-    }
+    });
     for (&(tx, ty), t) in &state.tiles {
         let Some(root) = t.entity else {
             if matches!(
@@ -184,6 +276,8 @@ pub(super) fn publish_terrain_residency(
 
 #[cfg(test)]
 mod tests {
+    use super::super::spawn::prop_light::{PropLight, WmoDoodadInst};
+    use super::super::{ModelHandle, Placement};
     use super::*;
     use benilla_formats::{tile_to_world, world_to_tile, TILE_SIZE};
 
@@ -281,6 +375,7 @@ mod tests {
             .init_resource::<TerrainResidency>()
             .init_resource::<Placements>()
             .init_resource::<HullWelds>()
+            .init_resource::<TerrainStreamer>()
             .add_systems(Update, publish_terrain_residency);
         app
     }
@@ -345,81 +440,219 @@ mod tests {
         assert!(!tile_done(&reading, &server), "a read in flight is not");
     }
 
-    /// A registered map object fails the query over its box until its root has spawned and its
-    /// colliders are built (`0x6aaab0`); a box beside or above it passes.
-    #[test]
-    fn a_map_object_holds_the_query_over_its_box_until_it_can_collide() {
-        use super::super::{ModelHandle, Placement};
-        let mut app = test_app();
-        app.init_resource::<TerrainStreamer>();
-        let building = [[0.0, 0.0, 0.0], [10.0, 10.0, 5.0]];
-        let placement = |spawned: bool, entities: Vec<Entity>| Placement {
+    /// The mover's class word: the doodad legs run under it (`0x6315f0`, 0x1 of 0xf0000f).
+    const MOVER: u32 = crate::collision::WorldCollision::UNIT_MOVER_CLASS;
+    /// The liquid-only word, with no doodad bit (`0x633e90`).
+    const LIQUID: u32 = 0x30000;
+
+    fn wmo(spawned: bool, entities: Vec<Entity>, doodads: Vec<WmoDoodadInst>) -> Placement {
+        Placement {
             model: ModelHandle::Wmo(Default::default()),
             transform: Transform::IDENTITY,
+            root_entities: entities.len(),
             entities,
             spawned,
             doodad_set: 0,
             name_set: 0,
-            doodads: Vec::new(),
+            doodads,
             portal_instance: None,
             refs: 1,
             owner: (0, 0),
-            map_box: Some(building),
-        };
-        let set = |app: &mut App, p: Placement| {
-            app.world_mut()
-                .resource_mut::<Placements>()
-                .by_id
-                .insert(7, p);
-        };
-        let ready = |app: &App, lo: [f32; 3], hi: [f32; 3]| {
-            app.world()
-                .resource::<TerrainResidency>()
-                .map_objects_ready(lo, hi)
-        };
-        let (inside, beside) = (
-            ([4.0, 4.0, 1.0], [5.0, 5.0, 3.0]),
-            ([20.0, 4.0, 1.0], [21.0, 5.0, 3.0]),
-        );
+            map_box: Some([[0.0, 0.0, 0.0], [10.0, 10.0, 5.0]]),
+            chunks: Vec::new(),
+        }
+    }
 
-        set(&mut app, placement(false, Vec::new()));
+    fn prop(spawned: bool) -> WmoDoodadInst {
+        WmoDoodadInst {
+            handle: Default::default(),
+            transform: Transform::IDENTITY,
+            groups: std::sync::Arc::from([0u16].as_slice()),
+            light: PropLight::Exterior,
+            spawned,
+        }
+    }
+
+    /// Registers `p` as placement 7, unsettled, and publishes.
+    fn publish(app: &mut App, p: Placement) {
+        let mut pl = app.world_mut().resource_mut::<Placements>();
+        pl.by_id.insert(7, p);
+        pl.unsettled.insert(7);
         app.update();
-        assert!(
-            !ready(&app, inside.0, inside.1),
-            "its model is still loading"
-        );
-        assert!(
-            ready(&app, beside.0, beside.1),
-            "a box beside it is no business of it"
-        );
+    }
 
-        let collider = app
-            .world_mut()
+    fn residency(app: &App) -> &TerrainResidency {
+        app.world().resource::<TerrainResidency>()
+    }
+
+    fn pending_collider(app: &mut App) -> Entity {
+        app.world_mut()
             .spawn(PendingCollider::ready(
                 avian3d::prelude::Collider::sphere(1.0),
                 None,
                 true,
             ))
-            .id();
-        set(&mut app, placement(true, vec![collider]));
-        app.update();
+            .id()
+    }
+
+    const INSIDE: ([f32; 3], [f32; 3]) = ([4.0, 4.0, 1.0], [5.0, 5.0, 3.0]);
+
+    /// A building's root fails every query over its box until it has spawned with its colliders
+    /// built (`0x6aabaa`); a box beside or above it passes, the overlap being three-axis
+    /// (`0x6acb40`, `0x699330`).
+    #[test]
+    fn a_map_object_holds_the_query_over_its_box_until_it_can_collide() {
+        let mut app = test_app();
+        let (lo, hi) = INSIDE;
+        publish(&mut app, wmo(false, Vec::new(), Vec::new()));
         assert!(
-            !ready(&app, inside.0, inside.1),
-            "spawned, its collider still building"
+            !residency(&app).map_objects_ready(lo, hi, LIQUID),
+            "loading"
+        );
+        let beside = residency(&app).map_objects_ready([20.0, 4.0, 1.0], [21.0, 5.0, 3.0], MOVER);
+        assert!(beside, "a box beside it");
+        let above = residency(&app).map_objects_ready([4.0, 4.0, 6.0], [5.0, 5.0, 8.0], MOVER);
+        assert!(above, "a box above it on z");
+
+        let collider = pending_collider(&mut app);
+        publish(&mut app, wmo(true, vec![collider], Vec::new()));
+        assert!(
+            !residency(&app).map_objects_ready(lo, hi, LIQUID),
+            "its collider builds"
         );
 
         app.world_mut()
             .entity_mut(collider)
             .remove::<PendingCollider>();
         app.update();
-        assert!(ready(&app, inside.0, inside.1), "spawned and collidable");
-        // Above the box on z: the overlap is three-dimensional.
-        set(&mut app, placement(false, Vec::new()));
-        app.update();
         assert!(
-            ready(&app, [4.0, 4.0, 6.0], [5.0, 5.0, 8.0]),
-            "above it on z"
+            residency(&app).map_objects_ready(lo, hi, MOVER),
+            "collidable"
         );
+        assert!(
+            app.world().resource::<Placements>().unsettled.is_empty(),
+            "a ready placement leaves the set"
+        );
+    }
+
+    /// Its props gate only a query that takes doodads (`0x6aad37`): until all have spawned, and
+    /// while their hulls weld.
+    #[test]
+    fn a_map_objects_props_hold_only_a_query_that_takes_doodads() {
+        let mut app = test_app();
+        let (lo, hi) = INSIDE;
+        publish(
+            &mut app,
+            wmo(true, Vec::new(), vec![prop(true), prop(false)]),
+        );
+        assert!(
+            !residency(&app).map_objects_ready(lo, hi, MOVER),
+            "a prop loading"
+        );
+        assert!(
+            residency(&app).map_objects_ready(lo, hi, LIQUID),
+            "no doodad bit"
+        );
+
+        app.world_mut().resource_mut::<HullWelds>().add_prop(
+            7,
+            vec![Vec3::ZERO; 3],
+            vec![[0, 1, 2]],
+        );
+        publish(
+            &mut app,
+            wmo(true, Vec::new(), vec![prop(true), prop(true)]),
+        );
+        assert!(
+            !residency(&app).map_objects_ready(lo, hi, MOVER),
+            "its hulls weld"
+        );
+
+        app.world_mut().resource_mut::<HullWelds>().clear();
+        app.update();
+        assert!(residency(&app).map_objects_ready(lo, hi, MOVER), "all in");
+    }
+
+    /// A chunk fails a doodad-taking query while a doodad its list names has not loaded
+    /// (`0x6abc40`), wherever the doodad stands in it; its tile's hull welds count.
+    #[test]
+    fn a_doodad_holds_the_query_over_the_chunks_that_list_it() {
+        let mut app = test_app();
+        let key = chunk_key(4.0, 4.0);
+        let doodad = |spawned: bool| Placement {
+            model: ModelHandle::M2(Default::default()),
+            map_box: None,
+            chunks: vec![key],
+            ..wmo(spawned, Vec::new(), Vec::new())
+        };
+        let every =
+            TerrainResidency::with_tiles((0..64).flat_map(|x| (0..64).map(move |y| (x, y))));
+        let gather = |app: &App, lo: [f32; 3], hi: [f32; 3], mask: u32| {
+            let mut r = residency(app).clone();
+            r.rows = every.rows;
+            r.gather_ready(lo, hi, mask)
+        };
+        let (lo, hi) = ([1.0, 1.0, -50.0], [2.0, 2.0, 50.0]);
+        publish(&mut app, doodad(false));
+        assert!(
+            !gather(&app, lo, hi, MOVER),
+            "a doodad loading in the chunk"
+        );
+        assert!(
+            gather(&app, lo, hi, LIQUID),
+            "the liquid word takes no doodads"
+        );
+        assert!(
+            gather(&app, [-40.0, 1.0, 0.0], [-39.0, 2.0, 1.0], MOVER),
+            "another chunk"
+        );
+
+        app.world_mut().resource_mut::<HullWelds>().add_tile(
+            (0, 0),
+            vec![Vec3::ZERO; 3],
+            vec![[0, 1, 2]],
+        );
+        publish(&mut app, doodad(true));
+        assert!(!gather(&app, lo, hi, MOVER), "its tile's hulls weld");
+
+        app.world_mut().resource_mut::<HullWelds>().clear();
+        app.update();
+        assert!(gather(&app, lo, hi, MOVER), "in");
+    }
+
+    /// `gather_ready` is the three legs: a map object fails it on a one-object map too, and terrain
+    /// fails it off a resident tile.
+    #[test]
+    fn gather_ready_takes_every_leg() {
+        let pier = [[0.0, 0.0, 0.0], [10.0, 10.0, 5.0]];
+        let r = TerrainResidency::with_unready_map_objects([pier]);
+        let (lo, hi) = INSIDE;
+        assert!(!r.gather_ready(lo, hi, MOVER), "the map object");
+        assert!(r.gather_ready([20.0, 20.0, 0.0], [21.0, 21.0, 1.0], MOVER));
+        let one = TerrainResidency {
+            unready_roots: vec![pier],
+            ..TerrainResidency::one_object()
+        };
+        assert!(
+            !one.gather_ready(lo, hi, LIQUID),
+            "a one-object map still tests its object"
+        );
+        assert!(one.gather_ready([20.0, 20.0, 0.0], [21.0, 21.0, 1.0], MOVER));
+        assert!(
+            !TerrainResidency::default().gather_ready(lo, hi, MOVER),
+            "no terrain resident"
+        );
+    }
+
+    /// A chunk's key is the streaming grid's chunk (`0x672730`'s axes): columns along y, rows
+    /// along x, so a chunk listed by its centre is the chunk the box test finds (off a chunk edge,
+    /// where `0x6aa9b4`'s rounding and the grid's truncation may part).
+    #[test]
+    fn a_chunk_key_is_the_streaming_grids_chunk() {
+        for (x, y) in [(10.0, -20.0), (-1234.5, 678.9), (4010.0, 3990.0)] {
+            let (cx, cy) = benilla_formats::world_to_chunk(x, y);
+            assert_eq!(chunk_key(x, y), (cx as i32, cy as i32), "at ({x}, {y})");
+        }
     }
 
     #[test]
