@@ -391,6 +391,9 @@ struct CaptureCtx {
     frames: u32,
     /// The deadline already fired; `AppExit` is written and no phase advances again.
     bailed: bool,
+    /// The settled image was all black: the shot is still written, to look at, and the run exits
+    /// nonzero, since a lane that renders nothing raises no other error.
+    empty: bool,
 }
 
 /// `$WOW_RESIZE=WxH`: resize the window (logical px) once the image first settles, then settle
@@ -688,6 +691,7 @@ impl Plugin for CapturePlugin {
                 deadline: capture_deadline(),
                 frames: 0,
                 bailed: false,
+                empty: false,
             })
             .add_systems(Update, pin_scene.in_set(WorldStage::Present))
             // Before `UnitFeed`: the seed stands in for wire data live play delivers on earlier
@@ -884,6 +888,7 @@ fn drive_capture(
                             "capture: settled image is EMPTY — every color channel is zero; the \
                              scene rendered nothing"
                         );
+                        ctx.empty = true;
                     }
                 }
             }
@@ -1060,7 +1065,13 @@ fn drive_capture(
             if n + 1 >= EXIT_GRACE_FRAMES {
                 // Exit on what is on disk: a save that timed out without a file is a failed
                 // capture, so `scripts/visual.sh`'s `set -e` stops the sweep at it.
-                if Path::new(&ctx.out).is_file() {
+                if ctx.empty {
+                    error!(
+                        "capture: FAILED — the image is empty (saved {}); exiting nonzero",
+                        ctx.out
+                    );
+                    exit.write(AppExit::error());
+                } else if Path::new(&ctx.out).is_file() {
                     info!("capture: saved {}, exiting", ctx.out);
                     exit.write(AppExit::Success);
                 } else {

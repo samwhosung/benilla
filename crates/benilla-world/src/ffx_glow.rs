@@ -364,8 +364,8 @@ struct FfxGlowPipelines {
     combine: FfxCombinePipeline,
 }
 
-/// The combine, specialised on the format it renders in: a `Skip` camera's output texture, a
-/// `Write` view's HDR main texture ([`crate::final_pass`]), or a backdrop camera's UI target.
+/// The combine, specialised on the format it renders in: a `Write` view's HDR main texture
+/// ([`crate::final_pass`]), or a backdrop camera's UI target.
 struct FfxCombinePipeline {
     layout: BindGroupLayoutDescriptor,
     shader: Handle<Shader>,
@@ -834,8 +834,8 @@ fn ffx_glow_pass(
         ) else {
             return; // pipelines still compiling: the frame draws un-glowed
         };
-        // A `Skip` camera's combine lands in its output texture, a `Write` camera's in the
-        // ping-pong bevy's blit copies out ([`crate::final_pass`]); a claimed view has none here.
+        // The combine lands in the ping-pong bevy's blit copies out ([`crate::final_pass`]); a
+        // claimed view, and a `Skip` one, has none here.
         let out = match textures.combine.as_ref() {
             None => None,
             Some(pair) => {
@@ -938,7 +938,6 @@ fn ffx_glow_pass(
                 &pipelines.wave_sampler,
             )),
         );
-        let scissor = out.scissor_rect();
         let mut pass = render_context
             .command_encoder()
             .begin_render_pass(&RenderPassDescriptor {
@@ -949,9 +948,6 @@ fn ffx_glow_pass(
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-        if let Some((x, y, w, h)) = scissor {
-            pass.set_scissor_rect(x, y, w, h);
-        }
         let span = diagnostics.pass_span(&mut pass, "ffx_glow_combine");
         pass.set_pipeline(combine);
         pass.set_bind_group(0, &bind, &[]);
