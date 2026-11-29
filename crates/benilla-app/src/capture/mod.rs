@@ -668,6 +668,16 @@ impl Plugin for CapturePlugin {
                 std::process::exit(2);
             }
         }
+        // `Phase::Done` judges the save by the file being there, so an earlier run's file at
+        // the same path goes first, or a save that never lands would pass on it.
+        match std::fs::remove_file(&out) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("capture: cannot remove the previous {out}: {e}");
+                std::process::exit(2);
+            }
+        }
         let probe_frames = std::env::var("WOW_FPS_PROBE")
             .ok()
             .and_then(|v| v.parse().ok())
