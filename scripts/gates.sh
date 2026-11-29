@@ -222,7 +222,7 @@ fi
 run enforcer-no-install env WOW_DATA= WOW_WORLDVIEW_CHECK=5 cargo run -q -p benilla-worldview
 
 # frame: the dev client renders a real frame, the UI-only glue lane (glue-login) and the world
-# under the UI (water-night), each a capture into target/frame-gate/; a capture exits nonzero on
+# camera (water-night), each a capture into target/frame-gate/; a capture exits nonzero on
 # an all-black settled image or a missing file. Needs the install, so it skips where the enforcer
 # does, unless data is required.
 frame_captures() {
