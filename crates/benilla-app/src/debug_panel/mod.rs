@@ -229,7 +229,7 @@ fn spawn_egui_camera(mut commands: Commands) {
             // An overlay composites only its own pixels: egui paints a cleared transparent canvas
             // in premultiplied colour, so the blit over the swapchain blends premultiplied
             // (`SrcAlpha` would weight it twice). Loading the shared main texture instead would
-            // blend the player-UI camera's frame over itself. It never touches the world
+            // re-present the player-UI camera's un-decoded frame. It never touches the world
             // image, so writeback is off.
             output_mode: CameraOutputMode::Write {
                 blend_state: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),

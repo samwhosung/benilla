@@ -3,7 +3,7 @@
 //!
 //! [`PlayerUiCamera`] (order 1) sits over the offscreen world camera (0) and under the egui dev
 //! overlay (2). Its main pass draws the world first ([`crate::world_backdrop`]), then the quads,
-//! and [`crate::ui_gamma`]'s decode, which bevy's blit copies to the swapchain.
+//! and [`crate::ui_gamma`]'s decode writes the swapchain with no blit.
 //!
 //! The reference draws its UI through the fixed-function device into an 8-bit backbuffer, so every
 //! UI multiply and blend is gamma-byte arithmetic, clamped at each write. So is this pass, decoded
@@ -444,13 +444,8 @@ fn spawn_ui_camera(mut commands: Commands) {
         ui_render_layers(),
         Camera {
             order: UI_CAMERA_ORDER,
-            // The one camera that writes the window: bevy acquires a window's swapchain texture
-            // only for a `Write` camera, so a `Skip` one here presents nothing. The blit copies
-            // the decoded image as is ([`benilla_world::final_pass`]); the clear is the cheap load.
-            output_mode: CameraOutputMode::Write {
-                blend_state: None,
-                clear_color: ClearColorConfig::Custom(Color::NONE),
-            },
+            // No output blit ([`benilla_world::final_pass`]): the decode writes the swapchain.
+            output_mode: CameraOutputMode::Skip,
             // Clear to transparent, writeback off: `MsaaWriteback::Auto` would re-emit an earlier
             // camera's output through this one, a re-encode round trip that tints the world.
             clear_color: ClearColorConfig::Custom(Color::NONE),

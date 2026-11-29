@@ -2,9 +2,8 @@
 //! UI in gamma bytes, as the reference's fixed-function device does into its 8-bit backbuffer:
 //! blends are gamma arithmetic clamped at each write, and `alphaMode="ADD"` is `dst + texel·α`
 //! (EGxBlend 3, `glBlendFunc(GL_SRC_ALPHA, GL_ONE)`; factor tables `0x85c1f8`/`0x85c224`). This
-//! pass decodes the finished image to linear once, into the camera's sRGB ping-pong, whose write
-//! re-encodes the client's byte; bevy's blit copies it to the swapchain unchanged, an 8-bit sRGB
-//! byte surviving the decode and re-encode exactly. Without it the UI presents
+//! pass decodes the finished image to linear once, straight into the swapchain (output mode
+//! `Skip`, no blit), whose sRGB write re-encodes the client's byte. Without it the UI presents
 //! about 2.2 times too bright. [`UiGammaLane`] gates it off every other `Camera2d` on `Core2d`.
 //!
 //! Bevy UI (the glue and loading screens) converts in its own shaders ([`use_gamma_ui_shaders`])
@@ -208,8 +207,8 @@ fn ui_gamma_pass(
             0,
             bytemuck::cast_slice(&[lane.gamma, 0.0, 0.0, 0.0]),
         );
-        // The ping-pong target bevy's blit copies to the swapchain. No output this frame: no
-        // decode (`FinalPassTarget::resolve`).
+        // The swapchain for the `Skip` player-UI camera, the ping-pong target for a `Write` one.
+        // No output this frame: no decode (`FinalPassTarget::resolve`).
         let Some(out) = FinalPassTarget::resolve(camera, view_target) else {
             return;
         };
@@ -226,6 +225,7 @@ fn ui_gamma_pass(
         // The perf journal buckets this span's name into `gpu_ui`.
         let diagnostics = render_context.diagnostic_recorder();
         let diagnostics = diagnostics.as_deref();
+        let scissor = out.scissor_rect();
         let mut pass = render_context
             .command_encoder()
             .begin_render_pass(&RenderPassDescriptor {
@@ -236,6 +236,9 @@ fn ui_gamma_pass(
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+        if let Some((x, y, w, h)) = scissor {
+            pass.set_scissor_rect(x, y, w, h);
+        }
         let span = diagnostics.pass_span(&mut pass, "ui_gamma_decode");
         pass.set_pipeline(decode);
         pass.set_bind_group(0, &bind, &[]);
@@ -292,8 +295,8 @@ impl Plugin for UiGammaPlugin {
                     .after(init_ui_texture_slice_pipeline),
             )
             // After the quads and after Bevy UI, which writes gamma into the same target (upstream
-            // orders `ui_pass` after the 2D post-processing), and before the output blit, which
-            // copies the decoded image to the swapchain.
+            // orders `ui_pass` after the 2D post-processing), and before the output blit, which a
+            // `Skip` camera skips: the decode is the output write.
             .add_systems(Core2d, ui_gamma_pass.after(ui_pass).before(upscaling));
     }
 }

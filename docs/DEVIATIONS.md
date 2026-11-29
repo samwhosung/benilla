@@ -340,8 +340,8 @@ Each entry is the first sentence of a `Deviation:` comment, linking to where it 
 
 #### ui_gamma
 
-- The same curve applies in the compositor, where the slider can move pixels, because the reference skips that upload when windowed (`byte[dev+0x20b]` is `gxWindow`) and every benilla mode is windowed: `ui_gamma_pass` raises the gamma byte the RAMDAC would have read to `gamma` before its decode, the continuous form of the 256-entry ramp. ([`src/ui_gamma.rs:53`](../crates/benilla-app/src/ui_gamma.rs#L53))
-- The reference never clamps (`SetGamma` `0x4891f0` writes `-4.000000` for 5), but here the consumers clamp because its ramp is a fullscreen OS call and ours is the image, where an extreme exponent blacks out the panel that would undo it. The range spans the stock slider's `[0.5, 1.5]` four times over; the CVar keeps the value written and only its consumers clamp. ([`src/ui_gamma.rs:63`](../crates/benilla-app/src/ui_gamma.rs#L63))
+- The same curve applies in the compositor, where the slider can move pixels, because the reference skips that upload when windowed (`byte[dev+0x20b]` is `gxWindow`) and every benilla mode is windowed: `ui_gamma_pass` raises the gamma byte the RAMDAC would have read to `gamma` before its decode, the continuous form of the 256-entry ramp. ([`src/ui_gamma.rs:52`](../crates/benilla-app/src/ui_gamma.rs#L52))
+- The reference never clamps (`SetGamma` `0x4891f0` writes `-4.000000` for 5), but here the consumers clamp because its ramp is a fullscreen OS call and ours is the image, where an extreme exponent blacks out the panel that would undo it. The range spans the stock slider's `[0.5, 1.5]` four times over; the CVar keeps the value written and only its consumers clamp. ([`src/ui_gamma.rs:62`](../crates/benilla-app/src/ui_gamma.rs#L62))
 
 #### ui_gm_ticket
 

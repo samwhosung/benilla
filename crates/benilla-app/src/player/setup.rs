@@ -20,17 +20,12 @@ use super::{
 /// The stock run speed, `MOVE_RUN` 7.0 yd/s, until the server's speeds stream in.
 const DEFAULT_MOVE_SPEED: f32 = 7.0;
 
-/// The world camera's `Camera`. The player-UI camera's first draw, the FFXGlow combine, reads this
-/// view's main texture; the target only carries the size ([`crate::world_backdrop`]). Output mode
-/// `Write`, not `Skip`: bevy drops the `ViewTarget` of a clearing camera with no output, and a
-/// `Skip` camera has none, so the world would never render. The blit into the one-byte carrier is
-/// the price; as is, with the clear as the cheap load.
+/// The world camera's `Camera`, output mode `Skip` ([`benilla_world::final_pass`]): no upscaling
+/// blit, as the player-UI camera's first draw, the FFXGlow combine, reads this view's main texture.
+/// The target only carries the size ([`crate::world_backdrop`]).
 fn world_camera_output() -> Camera {
     Camera {
-        output_mode: CameraOutputMode::Write {
-            blend_state: None,
-            clear_color: ClearColorConfig::Custom(Color::NONE),
-        },
+        output_mode: CameraOutputMode::Skip,
         ..default()
     }
 }
