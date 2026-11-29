@@ -133,7 +133,6 @@
 
 ## WGSL shaders (`crates/*/src/shaders/`, embedded)
 
-- `embedded://benilla_app/shaders/ui_add.wgsl`
 - `embedded://benilla_app/shaders/ui_gamma.wgsl`
 - `embedded://benilla_app/shaders/ui_node_gamma.wgsl`
 - `embedded://benilla_app/shaders/ui_quad.wgsl`
