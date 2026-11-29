@@ -1,6 +1,7 @@
 //! Deterministic capture mode: with `$WOW_CAPTURE=<scenario>` the app boots server-less, pins the
 //! game clock and the camera to a named viewpoint, waits for the rendered image to stop changing,
-//! writes one PNG of the primary window to `$WOW_CAPTURE_OUT` and exits. `scripts/visual.sh`
+//! writes one PNG of the frame to `$WOW_CAPTURE_OUT` and exits. The frame renders into an
+//! image, not the window ([`offscreen`]), so a covered window captures too. `scripts/visual.sh`
 //! drives it and `benilla-visual` diffs the shots against baselines.
 //!
 //! Captures are rendered game art: they live under the gitignored `target/visual/`.
@@ -50,6 +51,7 @@ mod depth_probe;
 mod fixtures;
 mod glue_press;
 mod live_shot;
+mod offscreen;
 mod phase_probe;
 mod pick_probe;
 mod probe_auction;
@@ -674,6 +676,9 @@ impl Plugin for CapturePlugin {
         // sample, or it would measure a constant 16.67 ms ([`CaptureCtx::frozen_clock`]).
         app.insert_resource(TimeUpdateStrategy::ManualDuration(CAPTURE_FRAME_DT))
             .add_systems(Startup, hold_clock);
+        if probe_frames == 0 {
+            app.add_plugins(offscreen::OffscreenFramePlugin);
+        }
         app.insert_resource(CaptureMode)
             .init_resource::<FrameWatch>()
             .insert_resource(CaptureCtx {
