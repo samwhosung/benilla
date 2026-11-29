@@ -9,8 +9,8 @@
 //! chat tab, black at α 102/255, must leave the scene at 60 %; a linear blend leaves 77.5 %).
 //!
 //! The world camera's own target is a size-carrier: a one-byte image at the world's render size
-//! that nothing writes, kept because Bevy sizes a view's main texture from its target and the
-//! camera's logical viewport rides it ([`retarget_world_camera`]).
+//! that only bevy's output blit writes and nothing reads, kept because Bevy sizes a view's main
+//! texture from its target and the camera's logical viewport rides it ([`retarget_world_camera`]).
 //!
 //! [`RenderScale`] renders the world at `window × scale` while the UI stays native. At exactly 2.0
 //! the combine's bilinear read is a 2×2 box average, so supersampling needs no filter of its own.
