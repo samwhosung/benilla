@@ -9,8 +9,8 @@
 //! chat tab, black at α 102/255, must leave the scene at 60 %; a linear blend leaves 77.5 %).
 //!
 //! The world camera's own target is a size-carrier: a one-byte image at the world's render size
-//! that only bevy's output blit writes and nothing reads, kept because Bevy sizes a view's main
-//! texture from its target and the camera's logical viewport rides it ([`retarget_world_camera`]).
+//! that nothing writes, kept because Bevy sizes a view's main texture from its target and the
+//! camera's logical viewport rides it ([`retarget_world_camera`]).
 //!
 //! [`RenderScale`] renders the world at `window × scale` while the UI stays native. At exactly 2.0
 //! the combine's bilinear read is a 2×2 box average, so supersampling needs no filter of its own.
@@ -82,8 +82,8 @@ fn render_target_for(px: UVec2, window_factor: f32, scale: f32) -> (UVec2, f32) 
 /// clamped at 0 so supersampling keeps its sharper mips.
 ///
 /// WebGPU samplers carry no LOD bias, so it rides [`MipBias`] into the view uniform, which the PBR
-/// lane applies and our own shaders must too (`terrain.wesl`, `static_gx.wesl`, `liquid.wesl`, the
-/// coverage re-sample in `wow_model.wesl`).
+/// lane applies and our own shaders must too (`terrain.wgsl`, `static_gx.wgsl`, `liquid.wgsl`, the
+/// coverage re-sample in `wow_model.wgsl`).
 fn mip_bias(effective: f32) -> f32 {
     effective.log2().min(0.0)
 }

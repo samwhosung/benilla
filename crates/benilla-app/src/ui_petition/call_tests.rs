@@ -47,7 +47,7 @@ fn client() -> Charter {
             end)"#,
         )
         .expect("the recorder installs");
-    app.world_mut().insert_non_send(script);
+    app.world_mut().insert_non_send_resource(script);
     Charter { app, rx }
 }
 

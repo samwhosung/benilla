@@ -1,10 +1,10 @@
 //! Startup: spawns the world camera and seeds the avatar resources [`super::control`] drives.
 
 use avian3d::prelude::*;
-use bevy::camera::Hdr;
 use bevy::camera::{CameraOutputMode, PerspectiveProjection, Projection};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::prelude::*;
+use bevy::render::view::Hdr;
 
 use benilla_assets::coords::wow_to_bevy;
 
@@ -20,17 +20,12 @@ use super::{
 /// The stock run speed, `MOVE_RUN` 7.0 yd/s, until the server's speeds stream in.
 const DEFAULT_MOVE_SPEED: f32 = 7.0;
 
-/// The world camera's `Camera`. The player-UI camera's first draw, the FFXGlow combine, reads this
-/// view's main texture; the target only carries the size ([`crate::world_backdrop`]). Output mode
-/// `Write`, not `Skip`: bevy drops the `ViewTarget` of a clearing camera with no output, and a
-/// `Skip` camera has none, so the world would never render. The blit into the one-byte carrier is
-/// the price; as is, with the clear as the cheap load.
+/// The world camera's `Camera`, output mode `Skip` ([`benilla_world::final_pass`]): no upscaling
+/// blit, as the player-UI camera's first draw, the FFXGlow combine, reads this view's main texture.
+/// The target only carries the size ([`crate::world_backdrop`]).
 fn world_camera_output() -> Camera {
     Camera {
-        output_mode: CameraOutputMode::Write {
-            blend_state: None,
-            clear_color: ClearColorConfig::Custom(Color::NONE),
-        },
+        output_mode: CameraOutputMode::Skip,
         ..default()
     }
 }
@@ -43,9 +38,6 @@ fn spawn_fallback_camera(commands: &mut Commands, msaa: Msaa) {
         msaa,
         Hdr,
         Tonemapping::None,
-        // `None` passes the target through, so a dither would do nothing; `Camera3d` requires
-        // `Enabled`, which Bevy warns about beside `None`.
-        bevy::core_pipeline::tonemapping::DebandDither::Disabled,
         benilla_world::ffx_glow::FfxGlow::WORLD,
         world_camera_output(),
         Transform::from_xyz(0.0, 50.0, 100.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -118,9 +110,6 @@ pub(super) fn setup_player(
         // space, so the output matches an 8-bit target.
         Hdr,
         Tonemapping::None,
-        // `None` passes the target through, so a dither would do nothing; `Camera3d` requires
-        // `Enabled`, which Bevy warns about beside `None`.
-        bevy::core_pipeline::tonemapping::DebandDither::Disabled,
         // FFXGlow, `scene + glow·blur²`: the blur here, the combine in the UI camera's ground pass.
         benilla_world::ffx_glow::FfxGlow::WORLD,
         world_camera_output(),

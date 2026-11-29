@@ -485,7 +485,6 @@ mod tests {
                     x: 0.0,
                     y: 1.0,
                     window: Entity::PLACEHOLDER,
-                    phase: bevy::input::touch::TouchPhase::Moved,
                 });
             }),
             touched,
@@ -500,7 +499,6 @@ mod tests {
                     x,
                     y,
                     window: Entity::PLACEHOLDER,
-                    phase: bevy::input::touch::TouchPhase::Moved,
                 });
             })
         };
@@ -575,7 +573,7 @@ mod tests {
                  button.\"",
             )
             .unwrap();
-        app.insert_non_send(script);
+        app.insert_non_send_resource(script);
         (app, rx)
     }
 
@@ -596,14 +594,14 @@ mod tests {
         let (mut scratch, _) = world(idle_ms, &[]);
         let script = scratch
             .world_mut()
-            .remove_non_send::<benilla_ui::script::UiScript>()
+            .remove_non_send_resource::<benilla_ui::script::UiScript>()
             .expect("the scratch world's VM");
         app.world_mut()
             .resource_mut::<Time<Real>>()
             .advance_by(Duration::from_millis(idle_ms));
         app.world_mut()
             .spawn((SelfPlayer, ObjectStore(ObjectFields::from_pairs(&[]))));
-        app.insert_non_send(script);
+        app.insert_non_send_resource(script);
         (app, rx)
     }
 

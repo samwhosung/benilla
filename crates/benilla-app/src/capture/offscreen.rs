@@ -105,7 +105,7 @@ fn track_frame(
 /// Point a new screenshot of the primary window at the frame the UI camera renders, so every
 /// shot in a capture run (the shutter's, a probe's, Print Screen) reads what was drawn.
 fn redirect_window_shot(
-    add: On<Add<Screenshot>>,
+    add: On<Add, Screenshot>,
     frame: Res<OffscreenFrame>,
     primary: Query<(), With<PrimaryWindow>>,
     mut shots: Query<&mut Screenshot>,

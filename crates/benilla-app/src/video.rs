@@ -951,7 +951,7 @@ mod tests {
             "the vendored wgpu-hal is not the version the lock resolves"
         );
 
-        let swapchain = read("third_party/wgpu-hal/src/vulkan/swapchain/native.rs");
+        let instance = read("third_party/wgpu-hal/src/vulkan/instance.rs");
         for hunk in [
             "const STALL_BUDGET",
             "Err(vk::Result::TIMEOUT) if retry_stall(stall_start, timeout_ns)",
@@ -959,16 +959,16 @@ mod tests {
             "waiting for the previous submission timed out",
         ] {
             assert!(
-                swapchain.contains(hunk),
-                "the vendored `NativeSwapchain::acquire` lost `{hunk}`"
+                instance.contains(hunk),
+                "the vendored acquire_texture lost `{hunk}`"
             );
         }
         assert!(
-            swapchain
+            instance
                 .matches("retry_stall(stall_start, timeout_ns)")
                 .count()
                 == 3,
-            "`NativeSwapchain::acquire` retries the previous-submission wait, the acquire and the post-acquire fence wait"
+            "acquire_texture retries the previous-submission wait, the acquire and the post-acquire fence wait"
         );
     }
 

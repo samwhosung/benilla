@@ -1826,7 +1826,7 @@ mod tests {
                 .collect();
             let refused = app
                 .world()
-                .non_send::<UiScript>()
+                .non_send_resource::<UiScript>()
                 .eval::<Vec<String>>("return REFUSED")
                 .expect("the tap reads");
             (sent, refused)

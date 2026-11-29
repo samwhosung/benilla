@@ -1,8 +1,3 @@
-#![expect(
-    missing_debug_implementations,
-    reason = "TODO: someone developing on Windows add Debug impls where possible"
-)]
-
 use alloc::{borrow::ToOwned as _, ffi::CString, string::String, sync::Arc, vec::Vec};
 use core::{
     ffi::{c_int, c_void, CStr},
@@ -46,8 +41,8 @@ pub struct AdapterContext {
     inner: Arc<Mutex<Inner>>,
 }
 
-#[cfg(send_sync)]
-static_assertions::assert_impl_all!(AdapterContext: Send, Sync);
+unsafe impl Sync for AdapterContext {}
+unsafe impl Send for AdapterContext {}
 
 impl AdapterContext {
     pub fn is_owned(&self) -> bool {
@@ -133,7 +128,7 @@ impl WglContext {
         if unsafe { OpenGL::wglGetCurrentContext() }.is_invalid() {
             return Ok(());
         }
-        unsafe { OpenGL::wglMakeCurrent(Default::default(), Default::default()) }
+        unsafe { OpenGL::wglMakeCurrent(None, None) }
     }
 }
 
@@ -187,8 +182,8 @@ pub struct Instance {
     inner: Arc<Mutex<Inner>>,
 }
 
-#[cfg(send_sync)]
-static_assertions::assert_impl_all!(Instance: Send, Sync);
+unsafe impl Send for Instance {}
+unsafe impl Sync for Instance {}
 
 fn load_gl_func(name: &str, module: Option<Foundation::HMODULE>) -> *const c_void {
     let addr = CString::new(name.as_bytes()).unwrap();
@@ -231,7 +226,7 @@ unsafe fn setup_pixel_format(dc: Gdi::HDC) -> Result<(), crate::InstanceError> {
         if index == 0 {
             return Err(crate::InstanceError::with_source(
                 String::from("unable to choose pixel format"),
-                Error::from_thread(),
+                Error::from_win32(),
             ));
         }
 
@@ -249,7 +244,7 @@ unsafe fn setup_pixel_format(dc: Gdi::HDC) -> Result<(), crate::InstanceError> {
         if index == 0 {
             return Err(crate::InstanceError::with_source(
                 String::from("unable to get pixel format index"),
-                Error::from_thread(),
+                Error::from_win32(),
             ));
         }
         let mut format = Default::default();
@@ -259,7 +254,7 @@ unsafe fn setup_pixel_format(dc: Gdi::HDC) -> Result<(), crate::InstanceError> {
         {
             return Err(crate::InstanceError::with_source(
                 String::from("unable to read pixel format"),
-                Error::from_thread(),
+                Error::from_win32(),
             ));
         }
 
@@ -285,21 +280,6 @@ fn create_global_window_class() -> Result<CString, crate::InstanceError> {
     let class_addr: *const _ = &UNIQUE;
     let name = format!("wgpu Device Class {:x}\0", class_addr as usize);
     let name = CString::from_vec_with_nul(name.into_bytes()).unwrap();
-
-    // The window class may already be registered if we are a dynamic library that got
-    // unloaded & loaded back into the same process. If so, just skip creation.
-    let already_exists = unsafe {
-        let mut wc = mem::zeroed::<WindowsAndMessaging::WNDCLASSEXA>();
-        WindowsAndMessaging::GetClassInfoExA(
-            Some(instance.into()),
-            PCSTR(name.as_ptr().cast()),
-            &mut wc,
-        )
-        .is_ok()
-    };
-    if already_exists {
-        return Ok(name);
-    }
 
     // Use a wrapper function for compatibility with `windows-rs`.
     unsafe extern "system" fn wnd_proc(
@@ -331,7 +311,7 @@ fn create_global_window_class() -> Result<CString, crate::InstanceError> {
     if atom == 0 {
         return Err(crate::InstanceError::with_source(
             String::from("unable to register window class"),
-            Error::from_thread(),
+            Error::from_win32(),
         ));
     }
 
@@ -402,7 +382,7 @@ fn create_instance_device() -> Result<InstanceDevice, crate::InstanceError> {
                         1,
                         None,
                         None,
-                        Some(instance.into()),
+                        instance,
                         None,
                     )
                 }
@@ -414,11 +394,11 @@ fn create_instance_device() -> Result<InstanceDevice, crate::InstanceError> {
                 })?;
                 let window = Window { window };
 
-                let dc = unsafe { Gdi::GetDC(Some(window.window)) };
+                let dc = unsafe { Gdi::GetDC(window.window) };
                 if dc.is_invalid() {
                     return Err(crate::InstanceError::with_source(
                         String::from("unable to create memory device"),
-                        Error::from_thread(),
+                        Error::from_win32(),
                     ));
                 }
                 let dc = DeviceContextHandle {
@@ -453,7 +433,7 @@ fn create_instance_device() -> Result<InstanceDevice, crate::InstanceError> {
 impl crate::Instance for Instance {
     type A = super::Api;
 
-    unsafe fn init(desc: &crate::InstanceDescriptor<'_>) -> Result<Self, crate::InstanceError> {
+    unsafe fn init(desc: &crate::InstanceDescriptor) -> Result<Self, crate::InstanceError> {
         profiling::scope!("Init OpenGL (WGL) Backend");
         let opengl_module =
             unsafe { LibraryLoader::LoadLibraryA(PCSTR(c"opengl32.dll".as_ptr().cast())) }
@@ -504,7 +484,7 @@ impl crate::Instance for Instance {
             if context.is_null() {
                 return Err(crate::InstanceError::with_source(
                     String::from("unable to create OpenGL context"),
-                    Error::from_thread(),
+                    Error::from_win32(),
                 ));
             }
             WglContext {
@@ -568,12 +548,12 @@ impl crate::Instance for Instance {
         })
     }
 
+    #[cfg_attr(target_os = "macos", allow(unused, unused_mut, unreachable_code))]
     unsafe fn create_surface(
         &self,
-        display_handle: RawDisplayHandle,
+        _display_handle: RawDisplayHandle,
         window_handle: RawWindowHandle,
     ) -> Result<Surface, crate::InstanceError> {
-        assert!(matches!(display_handle, RawDisplayHandle::Windows(_)));
         let window = if let RawWindowHandle::Win32(handle) = window_handle {
             handle
         } else {
@@ -656,7 +636,7 @@ struct DeviceContextHandle {
 impl Drop for DeviceContextHandle {
     fn drop(&mut self) {
         unsafe {
-            Gdi::ReleaseDC(Some(self.window), self.device);
+            Gdi::ReleaseDC(self.window, self.device);
         };
     }
 }
@@ -692,11 +672,11 @@ impl Surface {
     ) -> Result<(), crate::SurfaceError> {
         let swapchain = self.swapchain.read();
         let sc = swapchain.as_ref().unwrap();
-        let dc = unsafe { Gdi::GetDC(Some(self.window)) };
+        let dc = unsafe { Gdi::GetDC(self.window) };
         if dc.is_invalid() {
             log::error!(
                 "unable to get the device context from window: {}",
-                Error::from_thread()
+                Error::from_win32()
             );
             return Err(crate::SurfaceError::Other(
                 "unable to get the device context from window",
@@ -770,11 +750,11 @@ impl crate::Surface for Surface {
         // Remove the old configuration.
         unsafe { self.unconfigure(device) };
 
-        let dc = unsafe { Gdi::GetDC(Some(self.window)) };
+        let dc = unsafe { Gdi::GetDC(self.window) };
         if dc.is_invalid() {
             log::error!(
                 "unable to get the device context from window: {}",
-                Error::from_thread()
+                Error::from_win32()
             );
             return Err(crate::SurfaceError::Other(
                 "unable to get the device context from window",
@@ -848,7 +828,7 @@ impl crate::Surface for Surface {
         };
 
         if unsafe { extra.SwapIntervalEXT(if vsync { 1 } else { 0 }) } == Foundation::FALSE.0 {
-            log::error!("unable to set swap interval: {}", Error::from_thread());
+            log::error!("unable to set swap interval: {}", Error::from_win32());
             return Err(crate::SurfaceError::Other("unable to set swap interval"));
         }
 
@@ -878,7 +858,7 @@ impl crate::Surface for Surface {
         &self,
         _timeout_ms: Option<Duration>,
         _fence: &super::Fence,
-    ) -> Result<crate::AcquiredSurfaceTexture<super::Api>, crate::SurfaceError> {
+    ) -> Result<Option<crate::AcquiredSurfaceTexture<super::Api>>, crate::SurfaceError> {
         let swapchain = self.swapchain.read();
         let sc = swapchain.as_ref().unwrap();
         let texture = super::Texture {
@@ -896,10 +876,10 @@ impl crate::Surface for Surface {
                 depth: 1,
             },
         };
-        Ok(crate::AcquiredSurfaceTexture {
+        Ok(Some(crate::AcquiredSurfaceTexture {
             texture,
             suboptimal: false,
-        })
+        }))
     }
     unsafe fn discard_texture(&self, _texture: super::Texture) {}
 }
