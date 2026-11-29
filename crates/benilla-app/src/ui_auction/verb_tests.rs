@@ -130,7 +130,7 @@ impl House {
             ..Default::default()
         };
         script.set_auction(state);
-        world.insert_non_send(script);
+        world.insert_non_send_resource(script);
         Self { app, rx }
     }
 

@@ -8,17 +8,17 @@
 use std::ops::Range;
 
 use bevy::asset::{AssetEvent, AssetId};
-use bevy::core_pipeline::core_3d::{Transparent3d, TransparentSortingInfo3d, CORE_3D_DEPTH_FORMAT};
+use bevy::core_pipeline::core_3d::{Transparent3d, CORE_3D_DEPTH_FORMAT};
 use bevy::ecs::system::lifetimeless::{Read, SRes};
 use bevy::ecs::system::SystemParamItem;
+use bevy::image::BevyDefault as _;
 use bevy::mesh::VertexBufferLayout;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_phase::{
     AddRenderCommand, DrawFunctions, PhaseItem, PhaseItemExtraIndex, RenderCommand,
-    RenderCommandResult, SetItemPipeline, SortedRenderPhase, TrackedRenderPass,
-    ViewSortedRenderPhases,
+    RenderCommandResult, SetItemPipeline, TrackedRenderPass, ViewSortedRenderPhases,
 };
 use bevy::render::render_resource::binding_types::{
     sampler, storage_buffer_read_only_sized, texture_2d, uniform_buffer,
@@ -35,7 +35,9 @@ use bevy::render::render_resource::{
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::render::sync_world::MainEntity;
 use bevy::render::texture::GpuImage;
-use bevy::render::view::{ExtractedView, Msaa, ViewUniform, ViewUniformOffset, ViewUniforms};
+use bevy::render::view::{
+    ExtractedView, Msaa, ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms,
+};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::Shader;
 
@@ -208,15 +210,14 @@ pub fn init_effect_pipeline(mut commands: Commands, asset_server: Res<AssetServe
     commands.insert_resource(EffectPipeline {
         view_layout,
         image_layout,
-        shader: asset_server.load("embedded://benilla_world/shaders/wow_effect.wesl"),
+        shader: asset_server.load("embedded://benilla_world/shaders/wow_effect.wgsl"),
     });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EffectPipelineKey {
     samples: u32,
-    /// The view's main-texture format, which the colour target must match.
-    format: TextureFormat,
+    hdr: bool,
     blend: EffectBlend,
     /// The rasterizer depth-bias constant, 0 for free-floating geometry; nonzero also selects
     /// `DECAL_WORLD_CLIP`, absolute verts through the mesh path's `clip_from_world`.
@@ -316,7 +317,11 @@ impl SpecializedRenderPipeline for EffectPipeline {
                 shader: self.shader.clone(),
                 shader_defs,
                 targets: vec![Some(ColorTargetState {
-                    format: key.format,
+                    format: if key.hdr {
+                        ViewTarget::TEXTURE_FORMAT_HDR
+                    } else {
+                        TextureFormat::bevy_default()
+                    },
                     blend,
                     write_mask: ColorWrites::ALL,
                 })],
@@ -328,8 +333,8 @@ impl SpecializedRenderPipeline for EffectPipeline {
             },
             depth_stencil: Some(DepthStencilState {
                 format: CORE_3D_DEPTH_FORMAT,
-                depth_write_enabled: Some(depth_write),
-                depth_compare: Some(depth_compare),
+                depth_write_enabled: depth_write,
+                depth_compare,
                 stencil: StencilState::default(),
                 bias: DepthBiasState {
                     constant: key.raster_bias,
@@ -431,7 +436,7 @@ fn queue_effects(
                 &effect_pipeline,
                 EffectPipelineKey {
                     samples: msaa.samples(),
-                    format: view.target_format,
+                    hdr: view.hdr,
                     blend: draw.blend,
                     raster_bias: draw.raster_bias,
                     raster_slope_bits: draw.raster_slope.to_bits(),
@@ -439,20 +444,11 @@ fn queue_effects(
                     no_depth_test: draw.no_depth_test,
                 },
             );
-            // Transient, as every draw is re-queued each frame. The phase keys items by
-            // `(render, main)` entity and many draws share a main entity (or none), so each
-            // takes a render-entity id of its own from the top of the index space, which the
-            // render world never allocates and the draw function never reads (`ItemQuery = ()`).
-            phase.add_transient(Transparent3d {
-                // The material path's metric: the sort point's view z plus the rung, which
-                // `sort_phase_system` recomputes from `sorting_info` before it sorts.
-                sorting_info: TransparentSortingInfo3d::Sorted {
-                    mesh_center: draw.anchor,
-                    depth_bias: draw.bias,
-                },
+            phase.add(Transparent3d {
+                // The material path's metric: the sort point's view z plus the rung.
                 distance: rangefinder.distance(&draw.anchor) + draw.bias,
                 pipeline,
-                entity: (draw_key(i), MainEntity::from(draw.main_entity)),
+                entity: (Entity::PLACEHOLDER, MainEntity::from(draw.main_entity)),
                 draw_function,
                 // The draw index, until the prepare walk rewrites it to a merged draw and span.
                 batch_range: (i as u32)..(i as u32 + 1),
@@ -461,12 +457,6 @@ fn queue_effects(
             });
         }
     }
-}
-
-/// The render-entity half of draw `i`'s phase key: unique per draw within a frame.
-fn draw_key(i: usize) -> Entity {
-    let index = u32::MAX - 1 - u32::try_from(i).unwrap_or(u32::MAX - 2);
-    Entity::from_raw_u32(index).unwrap_or(Entity::PLACEHOLDER)
 }
 
 /// What adjacent items must share to merge: pipeline, texture, light buffer and params row.
@@ -549,25 +539,25 @@ fn prepare_effects(
             continue;
         };
         let mut open: Option<(usize, u32, RunKey)> = None;
-        let close = |phase: &mut SortedRenderPhase<Transparent3d>,
+        let close = |items: &mut Vec<Transparent3d>,
                      open: &mut Option<(usize, u32, RunKey)>,
                      merged_len: usize| {
             if let Some((item_idx, run_len, _)) = open.take() {
                 let m = merged_len as u32 - 1;
-                phase.items[item_idx].batch_range = m..m + run_len;
+                items[item_idx].batch_range = m..m + run_len;
             }
         };
         for i in 0..phase.items.len() {
             let item = &phase.items[i];
             if item.draw_function != effect_fn {
-                close(phase, &mut open, meta.merged.len());
+                close(&mut phase.items, &mut open, meta.merged.len());
                 continue;
             }
             let (pipeline, draw_idx) = (item.pipeline, item.batch_range.start as usize);
             // `batch_range` is a draw index only while bevy's batcher leaves the item alone, which
             // it does while the main entity owns no mesh; otherwise skip the item, never panic.
             let Some(draw) = meta.draws.get(draw_idx) else {
-                close(phase, &mut open, meta.merged.len());
+                close(&mut phase.items, &mut open, meta.merged.len());
                 phase.items[i].batch_range = 0..0;
                 continue;
             };
@@ -623,7 +613,7 @@ fn prepare_effects(
                     *run_len += 1;
                 }
                 _ => {
-                    close(phase, &mut open, meta.merged.len());
+                    close(&mut phase.items, &mut open, meta.merged.len());
                     meta.merged.push(MergedDraw {
                         index_range: index_start..index_end,
                         texture: draw.texture,
@@ -634,7 +624,7 @@ fn prepare_effects(
                 }
             }
         }
-        close(phase, &mut open, meta.merged.len());
+        close(&mut phase.items, &mut open, meta.merged.len());
     }
     EFFECT_DRAW_STATS[0].store(n_items, std::sync::atomic::Ordering::Relaxed);
     EFFECT_DRAW_STATS[1].store(
@@ -695,9 +685,7 @@ fn prepare_effect_bind_groups(
         if effect_trace() {
             info!(
                 "effect bind: new group for tex {:?} ({}x{})",
-                draw.texture,
-                image.texture_descriptor.size.width,
-                image.texture_descriptor.size.height
+                draw.texture, image.size.width, image.size.height
             );
         }
         let light_buf = draw.light.as_ref().unwrap_or(&light.0);
@@ -818,7 +806,6 @@ fn effect_trace() -> bool {
 }
 
 #[cfg(test)]
-#[allow(deprecated)] // glam 0.33's `Mat4::*_rh`, kept so the test matrices stay bit-identical
 mod tests {
     use bevy::math::{Mat3, Mat4, Vec3};
 
