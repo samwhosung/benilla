@@ -90,7 +90,7 @@ impl Default for FfxGlow {
 
 /// The player-UI camera's ground: the combine of the world view `source` names, drawn first in
 /// its main pass as the gamma byte ([`FfxTransparent2dNode`]). That world view runs no combine of
-/// its own, and runs `CameraOutputMode::Skip`, since its main texture is read unflipped.
+/// its own, so no post-process write flips its main texture before the read.
 #[derive(Component, Clone, Copy, Default, ExtractComponent)]
 #[extract_app(bevy::render::RenderApp)]
 pub struct FfxBackdrop {
