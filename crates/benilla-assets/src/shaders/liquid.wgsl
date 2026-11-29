@@ -15,9 +15,9 @@
 // (`glColorMaterial`); secondary is the sun sheen.
 // The ADT water alpha is the swatch's own: the `0xc7fbc0` LUT texture binds only behind
 // `[0xc800ec]` (`0x685244`-`0x685257`), which never holds one (its one store, `0x68c7f8`, is 0).
-// Deviation: this is the `specular`/`pixelShaders` = 1 leg the reference install runs; both CVars
-// (`0x6886a0`/`0x688712`) default to 0, where water has no program, no specular, a plain ADD
-// combine and no blend. An active ARB program bypasses the texture environment.
+// Deviation: the `specular`/`pixelShaders` = 1 leg, because it is the one the reference install
+// runs; both CVars (`0x6886a0`/`0x688712`) default to 0, where water has no program, no specular, a
+// plain ADD combine and no blend. An active ARB program bypasses the texture environment.
 //
 // Culling is off for every kind: all four reference liquid passes disable GL_CULL_FACE. Water
 // blends with depth write off; magma and slime are opaque and write depth. Output is raw gamma.

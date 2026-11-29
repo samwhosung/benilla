@@ -108,6 +108,8 @@ const VERDICTS: &[(&str, Verdict)] = &[
     ("WindowMode", Plumbing),
     ("WindowPlugin", Plumbing),
     ("WindowPosition", Plumbing),
+    // A render or screenshot target naming a window.
+    ("WindowRef", Plumbing),
     ("WindowResolution", Plumbing),
 ];
 

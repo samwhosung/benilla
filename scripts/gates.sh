@@ -2,7 +2,7 @@
 # The land gate chain: every gate in order, stopping at the first failure.
 #
 # fmt, clippy, reference, test, test-no-install, vm-parity, doc-links, message-catalog,
-# pass-span-lint, player-clippy, player-tests, enforcer, enforcer-no-install. A failure prints the
+# pass-span-lint, player-clippy, player-tests, enforcer, enforcer-no-install, frame. A failure prints the
 # gate's log tail and exits nonzero; a green run stamps the tree, which then re-greens without
 # running. GATES_FORCE=1 runs the chain anyway,
 # WOW_DATA picks the install (set and empty: none) and TMPDIR holds the scratch files; the script
@@ -220,6 +220,28 @@ fi
 # `WOW_DATA=`; refuses a system that needs a resource inserted only when there is client data.
 # Five seconds suffice: with nothing to stream, every system validates in the first frames.
 run enforcer-no-install env WOW_DATA= WOW_WORLDVIEW_CHECK=5 cargo run -q -p benilla-worldview
+
+# frame: the dev client renders a real frame, the UI-only glue lane (glue-login) and the world
+# camera (water-night), each a capture into target/frame-gate/; a capture exits nonzero on
+# an all-black settled image or a missing file. Needs the install, so it skips where the enforcer
+# does, unless data is required.
+frame_captures() {
+    local scene
+    for scene in glue-login water-night; do
+        echo "frame: $scene"
+        env WOW_CAPTURE="$scene" WOW_CAPTURE_OUT="$root/target/frame-gate/$scene.png" \
+            WOW_UNATTENDED=1 WOW_NOSOUND=1 cargo run -q -p benilla || return 1
+    done
+}
+if cargo run -q -p benilla-formats --example where >/dev/null 2>&1; then
+    run frame frame_captures
+elif [ -n "$require_data" ] || [ "${BENILLA_REQUIRE_DATA:-}" = "1" ]; then
+    echo "GATE FAILED: frame (no WoW install found, and data is required)"
+    exit 1
+else
+    echo "gate SKIPPED: frame (no WoW install found — a capture needs one)"
+    note_timing frame 0 SKIPPED
+fi
 
 echo "ALL GATES GREEN ($((SECONDS - chain_t0)) s; per-gate seconds in $timing)"
 note_timing chain "$((SECONDS - chain_t0))" ok
