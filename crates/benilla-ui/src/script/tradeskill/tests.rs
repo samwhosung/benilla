@@ -1674,3 +1674,26 @@ fn the_world_enter_init_empties_the_list_until_a_rebuild() {
     s.rebuild_trade_skill(&mut |_| {});
     assert_eq!(heard::take(&s), ["TRADE_SKILL_UPDATE 3"]);
 }
+
+/// A push whose product record is in flight leaves the displayed count as the last sort left it
+/// (`0x4fcd58`) while the array holds only the new recipes: a line of six opened before a line of
+/// two keeps a count of ten over two rows. `GetFirstTradeSkill` scans the displayed rows that
+/// exist and answers, where slicing by the stale count panicked.
+#[test]
+fn first_trade_skill_survives_a_shown_count_past_the_array() {
+    let mut s = UiScript::new().unwrap();
+    s.keep_calls();
+    s.set_trade_skill(Some(state()));
+    assert_eq!(s.eval::<i64>("return GetNumTradeSkills()").unwrap(), 10);
+
+    let mut survival = two_recipe_state();
+    survival.line = 142; // Survival
+    survival.recipes[0].icon_pending = Some(4_357);
+    s.set_trade_skill(Some(survival));
+    assert_eq!(
+        s.eval::<i64>("return GetNumTradeSkills()").unwrap(),
+        10,
+        "the displayed count is the last sort's"
+    );
+    assert_eq!(s.eval::<i64>("return GetFirstTradeSkill()").unwrap(), 1);
+}
