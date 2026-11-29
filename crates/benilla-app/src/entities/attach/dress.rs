@@ -111,16 +111,17 @@ impl OwnedMaterials {
 }
 
 /// Give this part materials of its own, registered against its instance's clock, when its file
-/// sequences bake different UV or tint loops: the registries key by material, so a shared one
-/// cannot play two instances' slots. GameObjects only: no unit, player, corpse or held item in
-/// the shipped data authors such a set (`benilla-extract entityuvscan`).
+/// sequences bake different UV or tint loops or its scroll runs on a sequence band: the
+/// registries key by material, so a shared one cannot play two instances' slots or phases.
+/// GameObjects only: no unit, player, corpse or held item in the shipped data authors a per-slot
+/// set (`benilla-extract entityuvscan`).
 fn own_per_sequence_materials(
     part: &EntityPart,
     dress: &PartDress<'_>,
     own: &mut OwnMats<'_>,
 ) -> Option<OwnedMaterials> {
     let loops = part.uv_loops();
-    let uv_seq = loops.seqs.is_some() || loops.stage1.seqs.is_some();
+    let uv_seq = loops.follow_host();
     let tint_seq = part.rgb_seq.is_some();
     if dress.kind != ModelKind::GameObject || !(uv_seq || tint_seq) {
         return None;

@@ -164,17 +164,15 @@ pub fn spawn_model_entities(
         let interior_probe = !is_wmo && interior_slot.is_some();
         // Only a non-card interior batch is steady; a card still fades with its lamp.
         let steady_interior_prop = interior_probe && sub.billboard.is_none();
-        // A batch whose UV or tint loop differs by sequence gets a material keyed by this
-        // placement's host, since placements re-roll their variations independently. Without a
-        // host it shares and stays at the built seed.
+        // A batch whose UV or tint loop differs by sequence, or whose scroll runs on a sequence
+        // band, gets a material keyed by this placement's host: placements re-roll their
+        // variations independently, and a band scroll keeps step with the bones of the clip the
+        // host plays. Without a host it shares and stays at the built seed.
         let stage1_moves = crate::doodad_anim::Stage1Loops::of(&sub.geometry).any();
-        let per_seq = sub.uv_seq.is_some()
-            || sub.rgb_seq.is_some()
-            || sub
-                .geometry
-                .stage1
-                .as_ref()
-                .is_some_and(|s| s.uv_seq.is_some());
+        let per_seq = crate::doodad_anim::UvLoops::of(sub)
+            .translation_only()
+            .follow_host()
+            || sub.rgb_seq.is_some();
         let seq_owner = per_seq.then_some(rig_root).flatten();
         let cutout = model_material(
             mat_cache,

@@ -185,7 +185,9 @@ pub enum UvLoop {
     ///
     /// Deviation: every instance scrolls in one phase, where the reference phases a band loop per
     /// arm and a gseq loop from each instance's attach (`CM2Model+0x68`), because one uniform
-    /// serves the material and a seamless scroll looks the same at any phase.
+    /// serves the material and a seamless scroll looks the same at any phase. A band loop with a
+    /// host to follow, a GameObject's or an animated doodad's, is phased per arm
+    /// ([`UvLoops::follow_host`]); a static doodad's or a unit's is not.
     Shared(Option<std::sync::Arc<benilla_formats::UvAnim>>),
     /// Either stage's slots disagree: this material belongs to one placement, on whichever slot
     /// `host` plays. Stage 0 reads `seqs` by slot, or its one loop `single` when only stage 1's
@@ -896,11 +898,26 @@ impl UvLoops {
         }
     }
 
-    /// The lane these loops register on: per placement when there is a `host` and either stage's
-    /// slots disagree, else shared.
+    /// Whether these loops must run on their host's clip rather than the shared scene clock: either
+    /// stage's slots disagree, or either stage scrolls on a sequence band. A band loop's phase is
+    /// its sequence's, which the host's bones play in step with: `7ne_nightelf_wisp01.m2` slides
+    /// its trail's glow along the path its wisp bone flies, both over one 20 s band, and on the
+    /// shared clock the glow lies on the path away from the wisp. Only a global-sequence loop runs
+    /// from the instance's attach rather than its clip.
+    pub fn follow_host(&self) -> bool {
+        let band = |l: &Option<std::sync::Arc<benilla_formats::UvAnim>>| {
+            l.as_ref().is_some_and(|l| l.period > 0.0 && !l.gseq)
+        };
+        self.seqs.is_some()
+            || self.stage1.seqs.is_some()
+            || band(&self.single)
+            || band(&self.stage1.single)
+    }
+
+    /// The lane these loops register on: per placement when there is a `host` and they follow it
+    /// ([`Self::follow_host`]), else shared.
     fn lane(&self, host: Option<Entity>) -> UvLoop {
-        let per_seq = self.seqs.is_some() || self.stage1.seqs.is_some();
-        match host.filter(|_| per_seq) {
+        match host.filter(|_| self.follow_host()) {
             Some(host) => UvLoop::PerSeq {
                 seqs: self.seqs.clone(),
                 single: self.single.clone(),
@@ -1529,6 +1546,53 @@ mod delta_tests {
             "a quarter of the way into the turn: {rows:?}"
         );
         assert_eq!(e.slots(), vec![e.slot, 20, 21]);
+    }
+
+    /// A band loop runs on its host's clip, either stage's: the wisp's trail glow rides stage 1 on
+    /// the band its bones fly, so the shared clock would put it off the wisp. A gseq loop and a
+    /// constant keep the shared lane.
+    #[test]
+    fn a_band_loop_follows_its_host() {
+        let host = Entity::from_raw_u32(9).expect("a valid test entity");
+        let gseq = std::sync::Arc::new(benilla_formats::UvAnim {
+            gseq: true,
+            ..(*uv_loop()).clone()
+        });
+        let still = std::sync::Arc::new(benilla_formats::UvAnim {
+            period: 0.0,
+            ..(*uv_loop()).clone()
+        });
+        let on_stage1 = |l: &std::sync::Arc<benilla_formats::UvAnim>| UvLoops {
+            stage1: Stage1Loops {
+                single: Some(l.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let on_stage0 = |l: &std::sync::Arc<benilla_formats::UvAnim>| UvLoops {
+            single: Some(l.clone()),
+            ..Default::default()
+        };
+        assert!(on_stage1(&uv_loop()).follow_host(), "stage 1's band loop");
+        assert!(on_stage0(&uv_loop()).follow_host(), "stage 0's band loop");
+        assert!(matches!(
+            on_stage0(&uv_loop()).lane(Some(host)),
+            UvLoop::PerSeq { seqs: None, single: Some(_), host: h } if h == host
+        ));
+        assert!(
+            !on_stage0(&gseq).follow_host(),
+            "a gseq loop runs from attach"
+        );
+        assert!(!on_stage1(&gseq).follow_host());
+        assert!(!on_stage0(&still).follow_host(), "a constant does not move");
+        assert!(matches!(
+            on_stage0(&gseq).lane(Some(host)),
+            UvLoop::Shared(Some(_))
+        ));
+        assert!(matches!(
+            on_stage0(&uv_loop()).lane(None),
+            UvLoop::Shared(Some(_))
+        ));
     }
 
     /// A batch whose stage 1 alone bakes different loops per slot still takes the per-placement
