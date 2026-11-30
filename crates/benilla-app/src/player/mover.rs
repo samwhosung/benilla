@@ -532,12 +532,13 @@ pub(crate) fn grounded_step(
         );
         // An edge inside the foot cone is the skirt's to ride, which needs no certification in
         // the reference (`0x635c00`); the far reach only stands in for it, and over a crest
-        // narrower than that reach it lands back at the floor's height and nets zero. Certify
-        // such an edge again at the reference's short reach, `radius + 1/720` (`0x636147`).
+        // narrower than that reach it lands back at the floor's height and nets zero, or on a
+        // stair it settles on a steep cheek or riser beyond the first tread. Certify such an edge
+        // again at the reference's short reach, `radius + 1/720` (`0x636147`).
         let low_edge = far
             .contact
             .is_some_and(|(p, _)| p.y - (center.y - CAPSULE_HEIGHT * 0.5) <= FOOT_CONE_HEIGHT);
-        if low_edge && matches!(far.verdict, StepVerdict::NetZero { .. }) {
+        if low_edge && !matches!(far.verdict, StepVerdict::Commit { .. }) {
             let near = step_up(
                 &cast,
                 center,
@@ -1896,6 +1897,28 @@ mod tests {
         assert!(
             frames.iter().any(|&(y, _, _, _)| y > 0.10),
             "the body must get onto the ridge, not stand pressed against its edge: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn a_low_stair_whose_far_landing_is_steep_is_ridden() {
+        // Auberdine's house steps: a 0.17 yd riser, a short tread, a second riser, then a steep
+        // cheek, profiled from a `stup` scan at the spot. The 1.19 yd certify reach settles on the
+        // cheek and is refused as a steep floor; the first edge is inside the foot cone all the
+        // same.
+        const PROFILE: [(f32, f32); 7] = [
+            (-2.0, 0.0),
+            (0.30, 0.0),
+            (0.30, 0.17),
+            (0.90, 0.17),
+            (0.90, 0.37),
+            (1.10, 0.37),
+            (1.60, 1.20),
+        ];
+        let frames = walk_profile(world_from_profile(&PROFILE), 0.0, 6);
+        assert!(
+            frames.iter().any(|&(y, _, _, _)| y > 0.10),
+            "the body must get onto the first step, not stand pressed against it: {frames:?}"
         );
     }
 
