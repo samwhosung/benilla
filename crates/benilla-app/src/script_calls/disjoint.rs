@@ -4,8 +4,10 @@
 //! host's appliers are one flat set of these ([`disjoint_set!`]), and a system that holds the host
 //! beside state of its own pairs them in a [`Pair`].
 
+use bevy::ecs::archetype::ArchetypeId;
 use bevy::ecs::change_detection::Tick;
 use bevy::ecs::component::ComponentId;
+use bevy::ecs::entity::Entity;
 use bevy::ecs::system::{
     SystemAccess, SystemMeta, SystemParam, SystemParamItem, SystemParamValidationError,
 };
@@ -34,23 +36,117 @@ pub(crate) fn gather<P: SystemParam>(
     gathered.extend(alone);
 }
 
-/// A set's verdict on whether its members can be fetched, kept between runs. A member's fetch
-/// fails only when a resource or non-send value it declares is absent (no member is a
-/// `Single`, `Populated`, `If` or `When`), so the verdict is a function of which declared ones
-/// exist: each run tests their existence, an O(1) lookup apiece, and fetches every member again
-/// only when that changed. Bevy 0.20 has no cheap `validate_param`; fetching each member every
-/// run cost the main thread about 4 ms a frame in motion across the call host's sets.
 /// The resources and non-send values a set's members declare, each as `(id, is non-send)`.
 type Declared = Box<[(ComponentId, bool)]>;
 
+/// Where a declared value's existence was last read, so a run reads it again only when that
+/// place moved. Bevy 0.20 keeps a resource as a component on an entity of its own
+/// (`ResourceEntities`), and removing the resource takes the component and leaves the entity:
+/// the resource exists while that entity holds the component, which its archetype fixes. A full
+/// read walks the resource's entity, that entity's location and its archetype's component
+/// index, and the call host's sets test about 30,000 declared values a frame.
+#[derive(Clone, Copy)]
+enum Seen {
+    /// A non-send value, read from its own storage every run: one indexed load.
+    NonSend { present: bool },
+    /// A resource with no entity, read again every run: one indexed load while it stays so.
+    NoEntity,
+    /// A resource on `entity`, present or not as the entity's archetype had it.
+    On {
+        entity: Entity,
+        archetype: ArchetypeId,
+        present: bool,
+    },
+}
+
+impl Seen {
+    /// Read `id`'s existence in full, as a fetch of it would find it.
+    ///
+    /// # Safety
+    /// `world` may read whether `id` exists.
+    unsafe fn read(world: UnsafeWorldCell, id: ComponentId, non_send: bool) -> Self {
+        if non_send {
+            // SAFETY: the existence of a value the caller may read.
+            let present = unsafe { world.storages() }
+                .non_sends
+                .get(id)
+                .is_some_and(|data| data.is_present());
+            return Self::NonSend { present };
+        }
+        // SAFETY: as above.
+        let Some(entity) = unsafe { world.resource_entities() }.get(id) else {
+            return Self::NoEntity;
+        };
+        match world.get_entity(entity) {
+            Ok(cell) => Self::On {
+                entity,
+                archetype: cell.location().archetype_id,
+                present: cell.contains_id(id),
+            },
+            Err(_) => Self::NoEntity,
+        }
+    }
+
+    fn present(self) -> bool {
+        match self {
+            Self::NonSend { present } | Self::On { present, .. } => present,
+            Self::NoEntity => false,
+        }
+    }
+
+    /// Whether `id`'s existence changed since this was read, bringing this up to date. A resource
+    /// whose entity sits in the archetype it was read in exists as it did: the entity's component
+    /// set is its archetype's, and `ResourceEntities` names another entity for `id` only once
+    /// this one has lost its `IsResource`, which moves it. That is one load of the entity's
+    /// location, inlined into the caller's loop; anything else reads `id` again.
+    ///
+    /// # Safety
+    /// `world` may read whether `id` exists.
+    #[inline]
+    unsafe fn moved(&mut self, world: UnsafeWorldCell, id: ComponentId, non_send: bool) -> bool {
+        if let Self::On {
+            entity, archetype, ..
+        } = *self
+        {
+            if world
+                .entities()
+                .get_spawned(entity)
+                .is_ok_and(|location| location.archetype_id == archetype)
+            {
+                return false;
+            }
+        }
+        // SAFETY: upheld by the caller.
+        unsafe { self.reread(world, id, non_send) }
+    }
+
+    /// Read `id` again; whether its existence changed.
+    ///
+    /// # Safety
+    /// `world` may read whether `id` exists.
+    #[inline(never)]
+    unsafe fn reread(&mut self, world: UnsafeWorldCell, id: ComponentId, non_send: bool) -> bool {
+        // SAFETY: upheld by the caller.
+        let now = unsafe { Self::read(world, id, non_send) };
+        let was = std::mem::replace(self, now);
+        was.present() != now.present()
+    }
+}
+
+/// A set's verdict on whether its members can be fetched, kept between runs. A member's fetch
+/// fails only when a resource or non-send value it declares is absent (no member is a
+/// `Single`, `Populated`, `If` or `When`), so the verdict is a function of which declared ones
+/// exist: each run asks whether that changed ([`stale`]), and fetches every member again only
+/// when it did. Bevy 0.20 has no cheap `validate_param`; fetching each member every run cost
+/// the main thread about 4 ms a frame in motion across the call host's sets.
 #[doc(hidden)]
 #[derive(Default)]
 pub(crate) struct Validity {
     /// What the members declare, as `(id, is non-send)`, gathered once; `None` for an access
     /// unbounded by name, which fetches every run.
     declared: std::sync::OnceLock<Option<Declared>>,
-    /// Which of `declared` existed when `verdict` was taken.
-    present: Vec<bool>,
+    /// Where each of `declared` was last read, in step with it; empty until the first run.
+    seen: Vec<Seen>,
     verdict: Option<Result<(), SystemParamValidationError>>,
 }
 
@@ -102,14 +198,8 @@ impl Validity {
         let Some(Some(declared)) = self.declared.get() else {
             return fetch_all();
         };
-        self.present.resize(declared.len(), false);
-        let mut changed = self.verdict.is_none();
-        for ((id, non_send), was) in declared.iter().zip(self.present.iter_mut()) {
-            // SAFETY: existence only, of a resource the caller may read.
-            let now = unsafe { exists(world, *id, *non_send) };
-            changed |= now != *was;
-            *was = now;
-        }
+        // SAFETY: upheld by the caller.
+        let changed = unsafe { stale(declared, &mut self.seen, world) } || self.verdict.is_none();
         if changed {
             self.verdict = Some(fetch_all());
         }
@@ -128,24 +218,30 @@ impl Validity {
     }
 }
 
-/// Whether the resource or non-send value `id` exists, as a fetch of it would find it.
+/// Bring `seen` up to date with `declared`; whether the existence of any of them changed, or
+/// this is the first read. One body for every set, each declared value's test inlined into it.
 ///
 /// # Safety
-/// `world` may read whether `id` exists.
-unsafe fn exists(world: UnsafeWorldCell, id: ComponentId, non_send: bool) -> bool {
-    if non_send {
-        // SAFETY: the existence of a value the caller may read.
-        unsafe { world.storages() }
-            .non_sends
-            .get(id)
-            .is_some_and(|data| data.is_present())
-    } else {
-        // SAFETY: as above.
-        unsafe { world.resource_entities() }
-            .get(id)
-            .and_then(|entity| world.get_entity(entity).ok())
-            .is_some_and(|entity| entity.contains_id(id))
+/// `world` may read the existence of every value in `declared`.
+unsafe fn stale(
+    declared: &[(ComponentId, bool)],
+    seen: &mut Vec<Seen>,
+    world: UnsafeWorldCell,
+) -> bool {
+    if seen.len() != declared.len() {
+        // SAFETY: upheld by the caller.
+        *seen = declared
+            .iter()
+            .map(|&(id, non_send)| unsafe { Seen::read(world, id, non_send) })
+            .collect();
+        return true;
     }
+    let mut changed = false;
+    for (&(id, non_send), seen) in declared.iter().zip(seen.iter_mut()) {
+        // SAFETY: upheld by the caller.
+        changed |= unsafe { seen.moved(world, id, non_send) };
+    }
+    changed
 }
 
 /// A set of named members that may conflict with one another, lent one at a time through a
@@ -699,6 +795,24 @@ mod tests {
         app.insert_non_send(Local);
         app.update();
         assert_eq!(runs(&app), 2, "Local back: runs");
+    }
+
+    /// A resource lent by `World::resource_scope` is absent for the scope's length, and its entity
+    /// is back in the archetype it left once the scope ends: a set run inside the scope skips, and
+    /// the next run outside it runs.
+    #[test]
+    fn a_set_skips_inside_a_scope_that_holds_a_member_resource() {
+        let mut app = gated(|app: &mut App| {
+            app.init_resource::<Gate>().add_systems(Update, count_set);
+        });
+        app.update();
+        assert_eq!(runs(&app), 1);
+        app.world_mut()
+            .resource_scope(|world, _gate: Mut<Gate>| world.run_schedule(Update));
+        assert_eq!(runs(&app), 1, "Gate held by the scope: skipped");
+        app.update();
+        app.update();
+        assert_eq!(runs(&app), 3, "Gate back on its entity: runs");
     }
 
     /// A system holds the host's state inline from the moment it is added.
