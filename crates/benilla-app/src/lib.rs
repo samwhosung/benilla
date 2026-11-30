@@ -476,6 +476,32 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
         }
     }
 
+    // The render graph's schedules run single-threaded as well. Bevy 0.20 runs the graph as
+    // schedules inside `render_system`: `RenderGraph` once a frame, and `Core3d` (42 systems) or
+    // `Core2d` (11) once per camera, most of them passes this client never enables. Their only
+    // non-Send members are exclusive, which the multi-threaded executor runs on that same thread,
+    // and single-threaded measured less CPU a frame at the same frame time.
+    // `WOW_MT_RENDER_GRAPH=1` restores it.
+    if std::env::var_os("WOW_MT_RENDER_GRAPH").is_none() {
+        if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            use bevy::ecs::schedule::SingleThreadedExecutor;
+            render_app.edit_schedule(bevy::render::renderer::RenderGraph, |s| {
+                s.set_executor(SingleThreadedExecutor::new());
+            });
+            render_app.edit_schedule(bevy::core_pipeline::Core3d, |s| {
+                s.set_executor(SingleThreadedExecutor::new());
+            });
+            render_app.edit_schedule(bevy::core_pipeline::Core2d, |s| {
+                s.set_executor(SingleThreadedExecutor::new());
+            });
+            println!(
+                "executor: RenderGraph, Core3d, Core2d -> single-threaded (the default; WOW_MT_RENDER_GRAPH=1 for MT)"
+            );
+        } else {
+            eprintln!("executor: no render app — render graph flip NOT applied");
+        }
+    }
+
     // A crate on top of benilla adds its plugins here ([`run_with`]).
     if let Some(extend) = extend {
         extend(&mut app);
