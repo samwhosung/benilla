@@ -98,7 +98,8 @@ pub struct Resolution {
     pub landed: bool,
     /// The walk resolver re-anchored (`0x7c5cd0`).
     pub reanchor: bool,
-    /// The record of the facet the walk ended on (`0x6173b0`'s owner, the ground or transport).
+    /// The record, in the last substep's list, of the facet the walk ended on or the fall landed
+    /// on (`0x6173b0`'s owner, the ground or transport).
     pub ground_record: Option<usize>,
     /// The current speed `+0x84` changed (`0x7c5c20`), which ends the loop early.
     pub speed_changed: bool,
@@ -248,6 +249,9 @@ pub fn resolve(
         }
         cache.cache_box = query_box;
         out.substeps += 1;
+        // A record index names a facet of this substep's list only: a new list drops the old
+        // answer, and this substep's resolver gives its own.
+        out.ground_record = None;
 
         let saved_speed = body.st.f84;
         let rows: Vec<[f32; 2]> = (0..facets.len()).map(owner_row).collect();
@@ -260,11 +264,17 @@ pub fn resolve(
             let snapshot = *body;
             let facets_ref: &[HitRecord] = facets;
             let misses = &mut out.cache_misses;
+            // The facet the last sweep met: on a landing, the floor the fall ended on, whose
+            // owner is the ground (a transport's deck boards the mover, `0x6173b0`).
+            let last_hit = std::cell::Cell::new(None::<usize>);
             let fall_sweep = |pos: &[f32; 3], dir: &[f32; 3], dist: f32| -> SubstepSweep {
                 let (ok, idx, t, count, manifold) = sweep(
                     &snapshot, flags, pos, dir, dist, facets_ref, &mut cache, misses,
                 );
                 let hit = facets_ref.get(idx as usize).copied().unwrap_or_default();
+                if ok && (idx as usize) < facets_ref.len() {
+                    last_hit.set(Some(idx as usize));
+                }
                 let row = if (idx as usize) < facets_ref.len() {
                     owner_row(idx as usize)
                 } else {
@@ -301,6 +311,7 @@ pub fn resolve(
             );
             if body.st.flags & FALLING == 0 {
                 out.landed = true;
+                out.ground_record = last_hit.get();
             }
             a
         } else {

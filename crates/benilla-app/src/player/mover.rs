@@ -1,6 +1,7 @@
-//! The player's kinematic mover, one [`step`] a frame: ground classify, jump and fall, the slide,
-//! step-up and step-down, over avian's `MoveAndSlide` with one-sided faces (a face blocks only the
-//! motion its authored winding opposes, the reference's `0x632700`).
+//! The player's mover, one [`step`] a frame: the frame's commands (jump, knockback, air nudge,
+//! root, the settle hold, water walking) and the move itself through the reference's resolution
+//! layer (`benilla_collision::assemble`, `0x634040`) over the body's facets. The capsule walk below
+//! it ([`grounded_step`], [`airborne_step`]) moves the remote dead-reckon and the creature path.
 
 use avian3d::prelude::*;
 use benilla_assets::coords::wow_to_bevy;
@@ -63,7 +64,6 @@ pub(super) fn step(
     player: &mut Player,
     time: &Time,
     world: &benilla_world::collision::WorldCollision<'_, '_>,
-    capsule: &Collider,
     moving: bool,
     dir: Vec3,
     speed: f32,
@@ -81,8 +81,6 @@ pub(super) fn step(
     };
     let half_h = Vec3::Y * (CAPSULE_HEIGHT * 0.5);
     let mut center = player.pos + half_h;
-    let cast = |from: Vec3, disp: Vec3| world.cast_mover(capsule, from, disp, SKIN_WIDTH);
-    let probe_down = |c: Vec3, dist: f32| cast(c, Vec3::NEG_Y * dist);
     let terminal = if player.modes.feather_fall {
         FEATHER_TERMINAL_VELOCITY
     } else {
@@ -167,6 +165,16 @@ pub(super) fn step(
     // walk resolver returns on a step under `2^-20`. A root caught mid-air hangs until `ClearRoot`
     // (`0x7c7370`) starts the fall (`0x7c61c0`, which refuses while rooted, `0x7c61d6`).
     let anchored = !held && player.modes.rooted;
+    if anchored {
+        // `SetRoot` ends the fall (`0x7c6290`): a body rooted mid-air hangs, not falling.
+        player.ref_body.st.flags = (player.ref_body.st.flags & !FALLING_BIT) | ROOT_BIT;
+    } else if player.ref_body.st.flags & ROOT_BIT != 0 {
+        // `ClearRoot` starts a fall (`0x7c7370` → `0x7c61c0`); on the ground it lands at once.
+        player.ref_body.st.flags &= !ROOT_BIT;
+        if !held {
+            arm_reference_fall(player);
+        }
+    }
     // The near-teleport arrival and the active-mover switch start a fall from rest (`0x7c61c0`
     // through `0x7c61e4`): an arrival holds the body until its ground streams in, and a body's
     // first frame is its switch, so both leave it falling at 0, and it lands where the world has a
@@ -279,6 +287,11 @@ pub(super) fn step(
         };
         if !super::edge::may_resolve(world, player.pos, player.horiz_vel * dt, sweep) {
             player.vel_y = vel_y_cmd;
+            if jumped || knocked {
+                // The launch made the body FALLING before the refused substep: its arc starts
+                // here and is flown once the query completes.
+                start_reference_fall(player, player.launch_vz, 0, player.pos.y);
+            }
             player.airborne_prev = falling;
             return Outcome {
                 held: false,
@@ -297,10 +310,12 @@ pub(super) fn step(
     let mut ground_entity = None;
     let mut gated_now = false;
     let mut started_fall = false;
+    let mut resolved = false;
     if !held && !anchored {
         let (r, ground) = resolve_reference(player, world, dt, jumped || knocked, water_floor);
         gated_now = r.gated;
         started_fall = r.started_fall;
+        resolved = r.substeps > 0;
         ground_entity = ground;
         center = player.pos + half_h;
     }
@@ -355,11 +370,16 @@ pub(super) fn step(
         }
     }
 
-    // The hover climb, the walk resolver's second pass (`0x636fa1`-`0x6370f1`), which a root's
-    // early return skips too. The water is one more floor under it, nearest wins.
-    if hover_offset > 0.0 && !held && !anchored {
-        let solid = probe_down(center, HOVER_HEIGHT + CAPSULE_HEIGHT).map(|h| h.distance);
-        let water = water_floor.map(|s| (center.y - half_h.y - s).max(0.0));
+    // The hover climb is the walk resolver's own second pass (`0x636fa1`-`0x6370f1`), run with
+    // the hover bit on a frame that resolves; a frame that resolves nothing (no direction bits,
+    // `0x634100`) still lifts a hovering body here, at the same rate, so the two never both run.
+    // The water is one more floor under it, nearest wins.
+    if hover_offset > 0.0 && !held && !anchored && !resolved {
+        let feet = center - half_h;
+        let solid = world
+            .ray_body(feet + Vec3::Y * 0.01, Dir3::NEG_Y, HOVER_HEIGHT + 1.0)
+            .map(|h| (h.distance - 0.01).max(0.0));
+        let water = water_floor.map(|s| (feet.y - s).max(0.0));
         if let Some(clearance) = [solid, water].into_iter().flatten().reduce(f32::min) {
             if clearance < HOVER_HEIGHT {
                 center.y += (HOVER_HEIGHT - clearance).min(HOVER_CLIMB_RATE * dt);
@@ -386,7 +406,7 @@ pub(super) fn step(
 
     // The mover's own airborne record: a launch frame counts though the body still stands, or the
     // next frame reads as a fresh step-off and re-seeds the arc.
-    player.airborne_prev = !held && !anchored && (jumped || knocked || falling_now);
+    player.airborne_prev = !held && !anchored && (jumped || knocked || !grounded);
     if !player.airborne_prev && !held {
         // Land the reference body too: the water floor and the hover lift can stand it up.
         player.ref_body.st.flags &= !FALLING_BIT;
@@ -396,7 +416,8 @@ pub(super) fn step(
     } else {
         None
     };
-    player.rest = (grounded && !held && !jumped && !lifted).then_some((player.pos, ground));
+    player.rest =
+        (grounded && !held && !anchored && !jumped && !lifted).then_some((player.pos, ground));
     Outcome {
         held,
         grounded,
@@ -415,6 +436,31 @@ const STEEP_SUPPORT_BIT: u32 = 0x0400_0000;
 const FALLING_FAR_BIT: u32 = 0x4000;
 const SLOW_FALL_BIT: u32 = 0x2000_0000;
 const HOVER_BIT: u32 = 0x4000_0000;
+const ROOT_BIT: u32 = 0x1000;
+
+/// Start the reference body's fall from outside the mover, where a command or a packet launches
+/// it (a breach out of the water, the server's fall): `StartFalling` (`0x7c61f0`) at `launch_vz`
+/// (Bevy, up positive) `fall_ms` ago from the height `start_y` (Bevy Y), the mover airborne.
+pub(super) fn start_reference_fall(
+    player: &mut Player,
+    launch_vz: f32,
+    fall_ms: u32,
+    start_y: f32,
+) {
+    arm_reference_fall(player);
+    let st = &mut player.ref_body.st;
+    st.fa0 = -launch_vz;
+    st.f78 = fall_ms as i32;
+    st.f7c = start_y;
+    player.airborne_prev = true;
+}
+
+/// End the reference body's fall from outside the mover (`StopFalling`, `0x7c6290`): entering a
+/// swim, or the server ending the fall.
+pub(super) fn stop_reference_fall(player: &mut Player) {
+    player.ref_body.st.flags &= !(FALLING_BIT | FALLING_FAR_BIT);
+    player.airborne_prev = false;
+}
 
 /// The world query `0x6721b0` for [`benilla_collision::assemble`]: the body's facets, keeping the
 /// owners of the last list so the facet the walk ended on names its collider.
@@ -524,7 +570,7 @@ fn resolve_reference(
     body.step_height = player.collision_body.step;
     body.player_driven = true;
     // `0x7c61b0`'s default hover rise.
-    body.hover_rise = 7.0;
+    body.hover_rise = HOVER_CLIMB_RATE;
     body.st.vmax_land = TERMINAL_VELOCITY;
     body.st.vmax_swim = FEATHER_TERMINAL_VELOCITY;
     body.st.pos = bevy_to_wow(player.pos);
@@ -553,14 +599,15 @@ fn resolve_reference(
         body.st.f7c = body.st.pos[2];
         body.st.flags &= !STEEP_SUPPORT_BIT;
     }
-    if falling || launched {
-        body.st.f84 = speed;
-        if speed > 0.0 {
-            body.st.f68 = horiz[0] / speed;
-            body.st.f6c = horiz[1] / speed;
-        }
-        body.st.support = [body.st.f68, body.st.f6c, 0.0];
+    // The current speed `+0x84` and direction `+0x68`/`+0x6c` follow the frame's motion, walking
+    // too: a fall the walk resolver starts mid-frame keeps them (`0x7c61f0` re-anchors from the
+    // held keys), so a step-off carries the walk's speed and heading.
+    body.st.f84 = speed;
+    if speed > 0.0 {
+        body.st.f68 = horiz[0] / speed;
+        body.st.f6c = horiz[1] / speed;
     }
+    body.st.support = [body.st.f68, body.st.f6c, 0.0];
     if ms == 0 || body.st.flags & 0x200f == 0 {
         return (Default::default(), None);
     }
@@ -1123,6 +1170,26 @@ mod tests {
     const WEDGE_STALL_RATIO: f32 = 0.15;
     const WEDGE_MIN_FALL: f32 = 1.0;
 
+    /// [`frame`] for the other test modules.
+    pub(super) fn frame_for_tests(
+        world: &benilla_world::collision::WorldCollision,
+        player: &mut Player,
+        dir: Vec3,
+        jump: bool,
+    ) -> Outcome {
+        frame(world, player, dir, jump)
+    }
+
+    /// [`standing`] for the other test modules.
+    pub(super) fn standing_for_tests(player: Player) -> Player {
+        standing(player)
+    }
+
+    /// [`world_from_profile`] for the other test modules.
+    pub(super) fn world_for_tests(profile: &[(f32, f32)]) -> App {
+        world_from_profile(profile)
+    }
+
     /// A test body standing where it is placed: past the fall its active-mover switch starts
     /// (`0x7c61c0` through `0x7c61e4`), which a fresh [`Player`]'s first frame takes.
     fn standing(mut player: Player) -> Player {
@@ -1535,7 +1602,6 @@ mod tests {
                             &mut player,
                             &time,
                             &world,
-                            &capsule,
                             false,
                             Vec3::X,
                             0.0,
@@ -1576,7 +1642,6 @@ mod tests {
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
                 use benilla_assets::coords::wow_to_bevy;
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let dir = wow_to_bevy([0.0, 1.0, 0.0]);
@@ -1593,7 +1658,6 @@ mod tests {
                             &mut player,
                             &time,
                             &world,
-                            &capsule,
                             moving,
                             dir,
                             7.0,
@@ -1631,7 +1695,6 @@ mod tests {
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
                 use benilla_assets::coords::wow_to_bevy;
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let mut player = standing(Player {
@@ -1647,7 +1710,6 @@ mod tests {
                             &mut player,
                             &time,
                             &world,
-                            &capsule,
                             moving,
                             dir,
                             7.0,
@@ -2301,7 +2363,6 @@ mod tests {
         let (first, rest, dropped) = world_from_profile(&OPEN)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let levitate = super::super::state::MoveModes {
@@ -2315,7 +2376,6 @@ mod tests {
                             player,
                             &time,
                             &world,
-                            &capsule,
                             false,
                             Vec3::ZERO,
                             7.0,
@@ -2369,7 +2429,6 @@ mod tests {
         let (walker, levitator) = world_from_profile(&BED)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let run = |modes: super::super::state::MoveModes, frames: usize| {
@@ -2383,7 +2442,6 @@ mod tests {
                             &mut player,
                             &time,
                             &world,
-                            &capsule,
                             false,
                             Vec3::ZERO,
                             7.0,
@@ -2435,7 +2493,6 @@ mod tests {
         let (east, north, idle) = world_from_profile(&QUAY)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let mut player = standing(Player {
@@ -2452,7 +2509,6 @@ mod tests {
                             player,
                             &time,
                             &world,
-                            &capsule,
                             dir != Vec3::ZERO,
                             dir,
                             SPEED,
@@ -2508,7 +2564,6 @@ mod tests {
         let rows = world_from_profile(&flat)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 [true, false].map(|hover| {
@@ -2523,7 +2578,6 @@ mod tests {
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         false,
                         Vec3::X,
                         0.0,
@@ -2556,7 +2610,6 @@ mod tests {
         let (keyboard, wire) = world_from_profile(&flat)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let press = |want_jump: bool, wire_jump: bool| {
@@ -2571,7 +2624,6 @@ mod tests {
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         false,
                         Vec3::X,
                         0.0,
@@ -2675,7 +2727,6 @@ mod tests {
         let horiz = world_from_profile(&flat)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let mut player = standing(Player::default());
@@ -2684,7 +2735,6 @@ mod tests {
                     &mut player,
                     &time,
                     &world,
-                    &capsule,
                     false,
                     Vec3::ZERO,
                     0.0,
@@ -2703,7 +2753,6 @@ mod tests {
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         true,
                         Vec3::NEG_X,
                         7.0,
@@ -2735,7 +2784,6 @@ mod tests {
             world_from_profile(&flat)
                 .world_mut()
                 .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                    let capsule = player_capsule();
                     let mut time = Time::default();
                     time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                     let mut player = standing(Player::default());
@@ -2744,7 +2792,6 @@ mod tests {
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         false,
                         Vec3::ZERO,
                         0.0,
@@ -2758,7 +2805,6 @@ mod tests {
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         true,
                         Vec3::NEG_X,
                         7.0,
@@ -2773,7 +2819,6 @@ mod tests {
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         true,
                         Vec3::NEG_Z,
                         7.0,
@@ -2818,7 +2863,6 @@ mod tests {
         let (free, rooted) = world_from_profile(&flat)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let knock = |rooted: bool| {
@@ -2833,7 +2877,6 @@ mod tests {
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         true,        // moving …
                         Vec3::NEG_X, // … the other way, at a run
                         7.0,
@@ -2917,7 +2960,6 @@ mod tests {
         let (launched, at_rest) = world_from_profile(&OPEN)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let one_step = |vel_y: f32| {
@@ -2934,7 +2976,6 @@ mod tests {
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         false,
                         Vec3::ZERO,
                         0.0,
@@ -2978,7 +3019,6 @@ mod tests {
         let (first_rise, settled, walk_low, walk_end, stopped) = world_from_profile(&OPEN)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let mut player = standing(Player {
@@ -2997,7 +3037,6 @@ mod tests {
                             player,
                             &time,
                             &world,
-                            &capsule,
                             moving,
                             if moving { Vec3::X } else { Vec3::ZERO },
                             7.0,
@@ -3190,7 +3229,6 @@ mod tests {
             player,
             &time,
             world,
-            &player_capsule(),
             dir != Vec3::ZERO,
             dir,
             7.0,
@@ -3338,6 +3376,81 @@ mod tests {
         assert!(
             (vel - Vec3::Z * AIR_NUDGE_SPEED).length() < 1e-5,
             "the body carries the nudge's velocity: {vel:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reference_state {
+    //! The reference body's state across frames and paths: a step-off keeps the walk's speed and
+    //! heading, and a root caught mid-air ends the fall until it is released.
+    use super::tests::{frame_for_tests, standing_for_tests, world_for_tests};
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn a_step_off_a_ledge_keeps_the_walks_speed_and_heading() {
+        // A floor ending at x = 0.5 over a 5 yd drop: walking +X at 7 yd/s off its edge falls
+        // forward at the walk's speed, not straight down (the fall the walk resolver starts
+        // mid-frame keeps the current speed and direction, `0x7c61f0`).
+        const LEDGE: [(f32, f32); 4] = [(-3.0, 0.0), (0.5, 0.0), (0.5, -5.0), (40.0, -5.0)];
+        let (fell, speed, x) = world_for_tests(&LEDGE)
+            .world_mut()
+            .run_system_once(|world: benilla_world::collision::WorldCollision| {
+                let mut player = standing_for_tests(Player {
+                    pos: Vec3::new(-1.0, 0.0, 0.0),
+                    ..Default::default()
+                });
+                let mut fell = None;
+                for i in 0..60 {
+                    let out = frame_for_tests(&world, &mut player, Vec3::X, false);
+                    if !out.grounded && fell.is_none() {
+                        fell = Some(i);
+                    }
+                    if fell.is_some_and(|f| i == f + 3) {
+                        return (fell, player.horiz_vel, player.pos.x);
+                    }
+                }
+                (fell, player.horiz_vel, player.pos.x)
+            })
+            .unwrap();
+        assert!(fell.is_some(), "the walk off the edge falls");
+        assert!(
+            (speed - Vec3::X * 7.0).length() < 0.05,
+            "three frames into the fall it still flies the walk's 7 yd/s along +X: {speed:?}"
+        );
+        assert!(x > 0.5, "past the edge: x {x}");
+    }
+
+    #[test]
+    fn a_root_caught_mid_air_hangs_then_falls_when_released() {
+        // `SetRoot` ends the fall (`0x7c6290`) and `ClearRoot` starts one (`0x7c61c0`): rooted at
+        // the top of a jump the body hangs, released it lands on the floor.
+        const FLAT: [(f32, f32); 2] = [(-10.0, 0.0), (10.0, 0.0)];
+        let (hung, landed) = world_for_tests(&FLAT)
+            .world_mut()
+            .run_system_once(|world: benilla_world::collision::WorldCollision| {
+                let mut player = standing_for_tests(Player::default());
+                frame_for_tests(&world, &mut player, Vec3::ZERO, true);
+                for _ in 0..15 {
+                    frame_for_tests(&world, &mut player, Vec3::ZERO, false);
+                }
+                player.modes.rooted = true;
+                for _ in 0..30 {
+                    frame_for_tests(&world, &mut player, Vec3::ZERO, false);
+                }
+                let hung = player.pos.y;
+                player.modes.rooted = false;
+                for _ in 0..90 {
+                    frame_for_tests(&world, &mut player, Vec3::ZERO, false);
+                }
+                (hung, player.pos.y)
+            })
+            .unwrap();
+        assert!(hung > 1.0, "the rooted body hangs in the air: {hung}");
+        assert!(
+            landed.abs() < 1e-3,
+            "released, it falls back to the floor: {landed}"
         );
     }
 }

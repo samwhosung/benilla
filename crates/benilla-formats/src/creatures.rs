@@ -1004,7 +1004,6 @@ mod tests {
                 (0.2..2.0).contains(&w),
                 "display {display_id}: collision width {w}"
             );
-            eprintln!("WIDTH {display_id} {w}");
         }
     }
 

@@ -578,6 +578,13 @@ fn apply_self_move(
                 player.pos.y - (player.jump_zspeed * t - 0.5 * crate::player::GRAVITY * t * t);
             player.fall_far = player.move_flags & move_flags::FALLING_FAR != 0;
             player.airborne_dirs = player.move_flags & move_flags::ANY_MOVE;
+            // The reference mover flies the same arc on.
+            super::mover::start_reference_fall(
+                player,
+                player.jump_zspeed,
+                m.fall_time,
+                player.fall_start_y,
+            );
         }
         (true, false) => {
             // Ended by the server (`Unit.cpp:10073` strips `JUMPING|FALLINGFAR`), silently: the
@@ -585,6 +592,7 @@ fn apply_self_move(
             player.airborne_since = None;
             player.fall_far = false;
             player.vel_y = 0.0;
+            super::mover::stop_reference_fall(player);
         }
         (false, false) => {}
     }
@@ -594,6 +602,10 @@ fn apply_self_move(
     let now = time.elapsed_secs();
     if m.teleport && mark_world_reload(player, from, to, now) {
         hold_until_resident(player, now);
+    } else if m.teleport && !now_falling {
+        // A near teleport's arrival starts a fall from rest (`0x7c61e4` → `0x7c61c0`), which
+        // lands at once on a floor; a far one does so when the hold releases.
+        super::mover::start_reference_fall(player, 0.0, 0, player.pos.y);
     }
 }
 

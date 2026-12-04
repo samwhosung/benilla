@@ -312,6 +312,8 @@ pub(super) fn breach_step(
     player.vel_y = SWIM_JUMP_SPEED;
     // For the arc bookkeeping, or the jump tail sends `zspeed = 0` and observers see a step-off.
     player.launch_vz = SWIM_JUMP_SPEED;
+    // The reference body flies the leap's arc from here.
+    super::mover::start_reference_fall(player, SWIM_JUMP_SPEED, 0, player.pos.y);
     // The fresh arc's direction nibble seeds from the swim keys, as a ledge step-off's does.
     player.arc_dirs_set = player.horiz_vel.length_squared() > 0.0;
     player.knock_arc = false;
