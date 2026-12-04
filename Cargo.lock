@@ -576,6 +576,10 @@ name = "benilla-bytes"
 version = "0.3.1"
 
 [[package]]
+name = "benilla-collision"
+version = "0.3.1"
+
+[[package]]
 name = "benilla-dbc"
 version = "0.3.1"
 dependencies = [
