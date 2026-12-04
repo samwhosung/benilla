@@ -395,7 +395,21 @@ where
 
     let snap = (st.f78, st.support, st.f68, st.f6c, st.flags, st.f84);
 
-    let vvec = [st.f68, st.f6c, f32::from_bits(0x8000_0000)];
+    // `D = 0x7c6140(T)`, the drop the fall just started (`0x7c61f0(0)`, by the caller) makes in
+    // T, and the step is `(+0x68, +0x6c, −D)` (`systems/collision/walking.md#fall-away-lookahead`).
+    // Changed from benilla-re, where D is a callee's result left out and the z passed is −0.0: a
+    // level glide that always clears a radius, so the probe certified every steep face.
+    let cm = crate::gravity_fall::Cm {
+        flags: st.flags,
+        fall_time_ms: ms as u32,
+        fall_vel: st.fa0,
+        field_18: st.pos[2],
+        field_7c: st.f7c,
+        terminal_land: st.vmax_land,
+        terminal_swim: st.vmax_swim,
+    };
+    let drop = crate::gravity_fall::fall_displacement_ms_transport(&cm, ms as u32, st.pos[2]);
+    let vvec = [st.f68, st.f6c, (-drop) as f32];
 
     let ebxu = ms as u32;
     let mut edi: u32 = 0;

@@ -449,21 +449,31 @@ mod chest_rock {
         Some(tris)
     }
 
-    /// One approach: run from `start` toward the chest, jump at frame `first` and, if standing,
-    /// again at `first + gap`; returns the highest feet and the highest feet stood on.
-    fn approach(world: &WorldCollision, start: [f32; 3], first: usize, gap: usize) -> (f32, f32) {
+    /// One approach with the body of half-width `radius` and height `height`: stand at `start`,
+    /// then run toward `aim`, jump at frame `first` and once more `delay` frames after the body
+    /// next stands (the two quick presses), at most once each; the highest feet stood on.
+    #[allow(clippy::too_many_arguments)]
+    fn approach(
+        world: &WorldCollision,
+        start: [f32; 3],
+        aim: [f32; 2],
+        radius: f32,
+        height: f32,
+        first: usize,
+        delay: usize,
+    ) -> f32 {
         let mut live = Live {
             world,
             facets: Facets::default(),
         };
-        let (hx, hy) = (ROCK[0] - start[0], ROCK[1] - start[1]);
+        let (hx, hy) = (aim[0] - start[0], aim[1] - start[1]);
         let l = (hx * hx + hy * hy).sqrt();
         let heading = [hx / l, hy / l];
         let mut body = Body {
             st: IntegState {
                 pos: start,
-                flags: 0x2001, // forward, falling onto the ground first
-                radius: 0.388_888_9,
+                flags: 0x2001,
+                radius,
                 vmax_land: 60.148,
                 vmax_swim: 7.0,
                 f84: RUN,
@@ -471,7 +481,7 @@ mod chest_rock {
                 f6c: heading[1],
                 ..Default::default()
             },
-            height: 2.027_777_7,
+            height,
             floor: start[2],
             step_height: 1.0,
             player_driven: true,
@@ -479,19 +489,30 @@ mod chest_rock {
             support_pt: [0.0, 0.0, 1.0],
         };
         let mut buf = Vec::new();
+        // Land and stand first, as a player does before running in.
+        for _ in 0..60 {
+            resolve(
+                &mut body, [0.0; 3], FRAME_MS, &mut buf, &mut live, fall_drop,
+            );
+        }
         let step = RUN * FRAME_MS as f32 / 1000.0;
-        let (mut top, mut stood) = (f32::MIN, f32::MIN);
-        for i in 0..150 {
-            let press = i == first || i == first + gap;
-            if press && body.st.flags & 0x2000 == 0 {
+        let mut stood = f32::MIN;
+        let mut jumps = 0;
+        let mut standing_for: Option<usize> = None;
+        for i in 0..200 {
+            let grounded = body.st.flags & 0x2000 == 0;
+            standing_for = grounded.then(|| standing_for.map_or(0, |n| n + 1));
+            let press = (jumps == 0 && i == first) || (jumps == 1 && standing_for == Some(delay));
+            if press && grounded {
                 body.st.flags |= 0x2000;
                 body.st.fa0 = JUMP_VEL;
                 body.st.f7c = body.st.pos[2];
                 body.st.f78 = 0;
-                body.st.f84 = RUN;
-                body.st.f68 = heading[0];
-                body.st.f6c = heading[1];
+                jumps += 1;
             }
+            body.st.f84 = RUN;
+            body.st.f68 = heading[0];
+            body.st.f6c = heading[1];
             resolve(
                 &mut body,
                 [heading[0] * step, heading[1] * step, 0.0],
@@ -500,61 +521,85 @@ mod chest_rock {
                 &mut live,
                 fall_drop,
             );
-            top = top.max(body.st.pos[2]);
             if body.st.flags & 0x2000 == 0 {
                 stood = stood.max(body.st.pos[2]);
             }
         }
-        (top, stood)
+        stood
     }
 
     #[test]
-    fn the_chest_rock_is_climbed_only_from_a_few_approaches() {
+    fn a_jump_against_the_chest_rock_does_not_walk_on_up_it() {
+        // The live probe that found a level-glide lookahead: from (5911.1, 607.9), heading
+        // 2.607 rad, one jump 0.45 s into the run lands against the rock's face, and the walk
+        // goes on into it. The step-up probe asks the fall-away lookahead (`0x635f80`) whether a
+        // fall from the steep landing carries the body clear; it must simulate a real fall,
+        // `(+0x68, +0x6c, −D)`, or it certifies the face and the body walks up the rock (to 5.8
+        // live).
         let Some(tris) = rock_world() else {
             return;
         };
         let mut app = super::tests::world_with_pub(&tris);
-        let report = app
+        let stood = app
             .world_mut()
             .run_system_once(|world: WorldCollision| {
-                let mut lines = Vec::new();
-                let mut climbs = 0;
-                let mut runs = 0;
+                let o = 2.607f32;
+                let start = [5911.1, 607.9, 3.0];
+                let aim = [start[0] + o.cos(), start[1] + o.sin()];
+                approach(&world, start, aim, 0.3056, 2.031, 22, usize::MAX)
+            })
+            .unwrap();
+        // 1.61 with the real fall; 2.63 offline with a level glide.
+        assert!(
+            stood < 2.2,
+            "the walk must not carry the body up the rock: stood at {stood:.2}"
+        );
+    }
+
+    #[test]
+    fn the_chest_rock_is_climbed_only_at_a_few_spots() {
+        // Thorsten, 2026-12-04: in the original client the rock is climbed with two quick jumps,
+        // and only at a few spots. A night elf female's body (half-width 0.278, height 2.25) runs
+        // in from 32 directions, aimed at the chest and 1.5 and 3 yd to either side, jumping at
+        // one of 11 moments and again as she next stands (at once, a little later, or never).
+        // The walk's step-up probe certifies a steep landing only when the fall-away lookahead
+        // (`0x635f80`) carries the body clear; with a level glide in place of its fall it carries
+        // her up from far more approaches.
+        let Some(tris) = rock_world() else {
+            return;
+        };
+        let mut app = super::tests::world_with_pub(&tris);
+        let (climbs, runs, spots) = app
+            .world_mut()
+            .run_system_once(|world: WorldCollision| {
+                let (mut climbs, mut runs) = (0usize, 0usize);
+                let mut spots = std::collections::BTreeSet::new();
                 for k in 0..32 {
                     let a = k as f32 * std::f32::consts::TAU / 32.0;
                     let start = [ROCK[0] + 11.0 * a.cos(), ROCK[1] + 11.0 * a.sin(), 3.0];
-                    let mut row = String::new();
-                    for first in (24usize..=48).step_by(3) {
-                        for gap in [16usize, 20, 24, 28] {
-                            let (top, stood) = approach(&world, start, first, gap);
-                            runs += 1;
-                            let up = stood > 4.5;
-                            climbs += usize::from(up);
-                            row.push(if up {
-                                '#'
-                            } else if top > 3.0 {
-                                '+'
-                            } else {
-                                '.'
-                            });
+                    let side = [-a.sin(), a.cos()];
+                    for off in [-3.0f32, -1.5, 0.0, 1.5, 3.0] {
+                        let aim = [ROCK[0] + side[0] * off, ROCK[1] + side[1] * off];
+                        for first in (0usize..=60).step_by(6) {
+                            for delay in [0usize, 5, usize::MAX] {
+                                runs += 1;
+                                if approach(&world, start, aim, 0.2778, 2.25, first, delay) > 4.5 {
+                                    climbs += 1;
+                                    spots.insert((k, (off * 2.0) as i32));
+                                }
+                            }
                         }
-                        row.push(' ');
                     }
-                    lines.push(format!("{:5.1}° {row}", a.to_degrees()));
                 }
-                (climbs, runs, lines)
+                (climbs, runs, spots)
             })
             .unwrap();
-        let (climbs, runs, lines) = report;
-        eprintln!("CHEST ROCK: {climbs} of {runs} approaches stand on top (# stood above 4.5 yd, + rose above 3)");
-        for l in &lines {
-            eprintln!("  {l}");
-        }
-        // Thorsten, 2026-12-04: in the original client the rock is climbable "only at a few spots".
+        eprintln!("CHEST ROCK: {climbs} of {runs} approaches stand on top, at {spots:?}");
         assert!(climbs > 0, "the rock can be climbed from somewhere");
         assert!(
             climbs * 20 < runs,
-            "only a few approaches climb: {climbs} of {runs}"
+            "only a few approaches climb: {climbs} of {runs}, at {} spots",
+            spots.len()
         );
     }
 }
