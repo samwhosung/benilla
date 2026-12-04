@@ -314,8 +314,20 @@ where
         st.f78 = st.f78.wrapping_sub(dmg);
     }
     // `CMovement::RestartFallAtRest` (`0x633220`) runs here when `do_landreset` is set and
-    // `CMovement::StopFalling` (`0x7c6290`) when `do_abort` is; the caller supplies both.
-    let _ = (do_landreset, do_abort);
+    // `CMovement::StopFalling` (`0x7c6290`) when `do_abort` is. Changed from benilla-re, where the
+    // caller supplies both: their effects on the mover's fields are applied here
+    // (`systems/collision/airborne.md#fall-latches`, `falling.md#landing`); the re-anchor and the
+    // speed update `0x7c6290` then runs are the mover's, outside this layer, and its caller sees
+    // the landing as 0x2000 cleared.
+    if do_landreset {
+        st.fa0 = 0.0;
+        st.f78 = 0;
+        st.f7c = st.pos[2];
+        st.flags |= 0x4000;
+    }
+    if do_abort && st.flags & 0x2000 != 0 {
+        st.flags &= 0xffff_9fff;
+    }
 
     let x = match fin_source {
         FinSource::Dts => f(dt_s),

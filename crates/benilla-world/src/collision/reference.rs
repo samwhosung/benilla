@@ -134,6 +134,10 @@ mod tests {
 
     /// A world with one static trimesh, given in WoW coordinates and wound as the reference lists
     /// it; spawned in Bevy space through [`wow_to_bevy`].
+    pub(super) fn world_with_pub(tris_wow: &[[[f32; 3]; 3]]) -> App {
+        world_with(tris_wow)
+    }
+
     fn world_with(tris_wow: &[[[f32; 3]; 3]]) -> App {
         let mut app = App::new();
         app.init_resource::<super::super::MoverTraceExclusions>();
@@ -333,5 +337,202 @@ mod tests {
             &mut hit,
         ));
         assert!((1.8..=2.0).contains(&t), "drop {t} onto the beach");
+    }
+}
+
+/// The reference mover on Darkshore's chest rock, offline: the tile's terrain and the doodad hulls
+/// around the rock from the install, run through [`benilla_collision::assemble`] from many
+/// approaches. The data-free run skips.
+#[cfg(test)]
+mod chest_rock {
+    use super::*;
+    use benilla_collision::assemble::{resolve, Body, World};
+    use benilla_collision::gravity_fall::{fall_displacement_ms_transport, Cm};
+    use benilla_collision::resolve_integrator::IntegState;
+    use bevy::ecs::system::RunSystemOnce;
+
+    const JUMP_VEL: f32 = -7.955_547_3;
+    const FRAME_MS: i32 = 20;
+    const RUN: f32 = 7.0;
+    /// The chest on the rock (Kalimdor 5901.2, 615.2).
+    const ROCK: [f32; 2] = [5901.2, 615.2];
+
+    struct Live<'a, 'w, 's> {
+        world: &'a WorldCollision<'w, 's>,
+        facets: Facets,
+    }
+
+    impl World for Live<'_, '_, '_> {
+        fn query(&mut self, min: [f32; 3], max: [f32; 3], out: &mut Vec<HitRecord>) -> bool {
+            let ok = self.world.query_facets(
+                min,
+                max,
+                WorldCollision::UNIT_MOVER_CLASS,
+                &mut self.facets,
+            );
+            out.clear();
+            out.extend_from_slice(&self.facets.records);
+            ok
+        }
+    }
+
+    fn fall_drop(st: &IntegState, ms: i32) -> f32 {
+        let t = st.f78.wrapping_add(ms) as u32;
+        let cm = Cm {
+            flags: st.flags,
+            fall_time_ms: t,
+            fall_vel: st.fa0,
+            field_18: st.pos[2],
+            field_7c: st.f7c,
+            terminal_land: 60.148,
+            terminal_swim: 7.0,
+        };
+        fall_displacement_ms_transport(&cm, t, st.pos[2]) as f32
+    }
+
+    /// The rock's surroundings as WoW triangles: the tile's terrain and every doodad hull within
+    /// 40 yd of the chest, placed as the streamer places them.
+    fn rock_world() -> Option<Vec<[[f32; 3]; 3]>> {
+        let data = benilla_formats::wow_data()?;
+        let mut chain = benilla_formats::open_chain(&data).ok()?;
+        let tile = benilla_formats::load_tile_mesh(&mut chain, "Kalimdor", 30, 20).ok()?;
+        let mut tris = Vec::new();
+        for c in &tile.chunks {
+            for t in c.indices.as_chunks::<3>().0 {
+                tris.push(t.map(|i| c.positions[i as usize]));
+            }
+        }
+        for d in &tile.doodads {
+            let (dx, dy) = (d.position[0] - ROCK[0], d.position[1] - ROCK[1]);
+            if dx * dx + dy * dy > 40.0 * 40.0 {
+                continue;
+            }
+            let Ok(hull) = benilla_formats::load_m2_collision_hull(&mut chain, &d.model) else {
+                continue;
+            };
+            let transform = Transform {
+                translation: wow_to_bevy(d.position),
+                rotation: benilla_assets::coords::placement_rotation(d.rotation),
+                scale: Vec3::splat(d.scale),
+            };
+            let Some((verts, idx)) =
+                crate::terrain_stream::placement_collider_data(Some(&hull), &transform)
+            else {
+                continue;
+            };
+            for t in idx {
+                tris.push(t.map(|i| bevy_to_wow(verts[i as usize])));
+            }
+        }
+        Some(tris)
+    }
+
+    /// One approach: run from `start` toward the chest, jump at frame `first` and, if standing,
+    /// again at `first + gap`; returns the highest feet and the highest feet stood on.
+    fn approach(world: &WorldCollision, start: [f32; 3], first: usize, gap: usize) -> (f32, f32) {
+        let mut live = Live {
+            world,
+            facets: Facets::default(),
+        };
+        let (hx, hy) = (ROCK[0] - start[0], ROCK[1] - start[1]);
+        let l = (hx * hx + hy * hy).sqrt();
+        let heading = [hx / l, hy / l];
+        let mut body = Body {
+            st: IntegState {
+                pos: start,
+                flags: 0x2001, // forward, falling onto the ground first
+                radius: 0.388_888_9,
+                vmax_land: 60.148,
+                vmax_swim: 7.0,
+                f84: RUN,
+                f68: heading[0],
+                f6c: heading[1],
+                ..Default::default()
+            },
+            height: 2.027_777_7,
+            floor: start[2],
+            step_height: 1.0,
+            player_driven: true,
+            hover_rise: 7.0,
+            support_pt: [0.0, 0.0, 1.0],
+        };
+        let mut buf = Vec::new();
+        let step = RUN * FRAME_MS as f32 / 1000.0;
+        let (mut top, mut stood) = (f32::MIN, f32::MIN);
+        for i in 0..150 {
+            let press = i == first || i == first + gap;
+            if press && body.st.flags & 0x2000 == 0 {
+                body.st.flags |= 0x2000;
+                body.st.fa0 = JUMP_VEL;
+                body.st.f7c = body.st.pos[2];
+                body.st.f78 = 0;
+                body.st.f84 = RUN;
+                body.st.f68 = heading[0];
+                body.st.f6c = heading[1];
+            }
+            resolve(
+                &mut body,
+                [heading[0] * step, heading[1] * step, 0.0],
+                FRAME_MS,
+                &mut buf,
+                &mut live,
+                fall_drop,
+            );
+            top = top.max(body.st.pos[2]);
+            if body.st.flags & 0x2000 == 0 {
+                stood = stood.max(body.st.pos[2]);
+            }
+        }
+        (top, stood)
+    }
+
+    #[test]
+    fn the_chest_rock_is_climbed_only_from_a_few_approaches() {
+        let Some(tris) = rock_world() else {
+            return;
+        };
+        let mut app = super::tests::world_with_pub(&tris);
+        let report = app
+            .world_mut()
+            .run_system_once(|world: WorldCollision| {
+                let mut lines = Vec::new();
+                let mut climbs = 0;
+                let mut runs = 0;
+                for k in 0..32 {
+                    let a = k as f32 * std::f32::consts::TAU / 32.0;
+                    let start = [ROCK[0] + 11.0 * a.cos(), ROCK[1] + 11.0 * a.sin(), 3.0];
+                    let mut row = String::new();
+                    for first in (24usize..=48).step_by(3) {
+                        for gap in [16usize, 20, 24, 28] {
+                            let (top, stood) = approach(&world, start, first, gap);
+                            runs += 1;
+                            let up = stood > 4.5;
+                            climbs += usize::from(up);
+                            row.push(if up {
+                                '#'
+                            } else if top > 3.0 {
+                                '+'
+                            } else {
+                                '.'
+                            });
+                        }
+                        row.push(' ');
+                    }
+                    lines.push(format!("{:5.1}° {row}", a.to_degrees()));
+                }
+                (climbs, runs, lines)
+            })
+            .unwrap();
+        let (climbs, runs, lines) = report;
+        eprintln!("CHEST ROCK: {climbs} of {runs} approaches stand on top (# stood above 4.5 yd, + rose above 3)");
+        for l in &lines {
+            eprintln!("  {l}");
+        }
+        // Thorsten, 2026-12-04: in the original client the rock is climbable "only at a few spots".
+        assert!(climbs > 0, "the rock can be climbed from somewhere");
+        assert!(
+            climbs * 20 < runs,
+            "only a few approaches climb: {climbs} of {runs}"
+        );
     }
 }

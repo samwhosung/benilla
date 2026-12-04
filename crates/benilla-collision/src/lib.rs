@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod assemble;
 pub mod capsule;
 pub mod carrier_sweep;
 pub mod cmath;

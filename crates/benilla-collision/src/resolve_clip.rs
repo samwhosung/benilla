@@ -785,10 +785,13 @@ pub fn earliest_contact(
         return false;
     }
 
+    // Only the prism takes the 1/36 floor (`0x632cba`); the distance starts at, and each face is
+    // capped at, the length asked for (`systems/collision/contact.md#earliest-contact-sweep`,
+    // steps 7 and 8).
     *rec_idx = hits.len() as u32;
-    let mut best = d;
+    let mut best = dist;
     candidate_collect(
-        hits, dir, &disp, d, &planes, &verts, face_table, manifold, count, &mut best, rec_idx,
+        hits, dir, &disp, dist, &planes, &verts, face_table, manifold, count, &mut best, rec_idx,
     );
 
     for a in 0..5usize {
@@ -804,7 +807,7 @@ pub fn earliest_contact(
             continue;
         }
 
-        let mut t = d;
+        let mut t = dist;
         if !per_face_toi(hits, dir, &clip[..4], &planes[..], a, &mut t, rec_idx) {
             continue;
         }

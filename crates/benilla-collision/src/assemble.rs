@@ -1,0 +1,407 @@
+//! The resolution layer assembled for a live mover: `CMovement::ResolveDisplacement` (`0x634040`,
+//! benilla-re `systems/collision/resolve.md#substep-loop`) run over a real world query, with the
+//! transcribed walk (`0x6367b0`) and fall (`0x635b00`, through the airborne loop `0x635600`)
+//! resolvers and their sweeps (`0x632ba0`).
+//!
+//! The transcription takes what a difftest feeds it, the query's success, the facet counts and the
+//! fall drop, as fixed inputs ([`crate::resolve_entry::Boundary`]); here the loop runs the query
+//! itself on each substep's swept box (`0x633840`) through [`World`], and the resolvers' sweeps are
+//! [`earliest_contact`] over that substep's list. The calls with effects outside the layer come
+//! back in [`Resolution`] for the mover to apply.
+//!
+//! Deviation: a sweep whose box leaves the substep's cached box would make the reference re-gather
+//! (`0x631e70`) and read the new list; the transcribed walk resolver indexes one list for its whole
+//! call, so the sweep keeps the substep's list and the miss is counted
+//! ([`Resolution::cache_misses`]). The swept box is grown to hold every sweep of the substep (step
+//! reach, settle depth, fall drop), so a miss means a move longer than the box allows for.
+//!
+//! Not assembled yet: the free-move resolver (`0x634640`: swimming, flag 0x800, flying splines)
+//! and transport frames.
+
+use crate::resolve_clip::{earliest_contact, HitRecord, TraceWorld, PRISM_FACE_TABLE};
+use crate::resolve_integrator::{resolve_fall_land, IntegSeam, IntegState, SubstepSweep};
+use crate::resolve_modes::fall_mode_resolve;
+use crate::resolve_multipass::SweepRes;
+use crate::resolve_query::swept_world_query;
+use crate::resolve_state::MaskSelectInput;
+use crate::resolve_substep::SweepOut;
+use crate::resolve_toolkit::{Aabb, Plane};
+use crate::resolve_walkmode::{resolve_walk_mode, WalkSeam};
+
+#[inline]
+fn f(x: f32) -> f64 {
+    f64::from(x)
+}
+
+/// `[0x801360]`: 0.001.
+const MS_TO_S: f32 = f32::from_bits(0x3a83_126f);
+/// `[0x8026bc]`: 2^-20.
+const NZ_GATE: f32 = f32::from_bits(0x3580_0000);
+
+/// Flags: falling, swimming, 0x800, the steep-support bit.
+const FALLING: u32 = 0x2000;
+const FREE_MOVE: u32 = 0x0020_0800;
+
+/// The world query `QueryWorldTriangles` (`0x6721b0`) as the layer calls it.
+pub trait World {
+    /// Empty `out` and fill it with the facets in the WoW-space box `min..max`, WoW axes; false,
+    /// the reference's 0, when the query cannot complete (the world under the box is not loaded).
+    fn query(&mut self, min: [f32; 3], max: [f32; 3], out: &mut Vec<HitRecord>) -> bool;
+}
+
+/// The `CMovement` fields the layer reads and writes (benilla-re `collision/resolve.md`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Body {
+    /// Position `+0x10` (the feet), flags `+0x40`, the fall clock `+0x78`, the arc's launch z
+    /// `+0x7c` and velocity `+0xa0`, the locked horizontal speed `+0x84` and heading `+0x68`,
+    /// `+0x6c`, the direction `+0x5c`, the time since the anchor `+0x58`, the half-width `+0xb0`.
+    pub st: IntegState,
+    /// Height `+0xb4`.
+    pub height: f32,
+    /// The steep-support anchor `+0x80`: the z a riser was certified from.
+    pub floor: f32,
+    /// The step height k (`0x617430`: `+0xb8` for a player-driven unit, else 2.0).
+    pub step_height: f32,
+    /// `0x5fa550`: a player drives this unit (the walkable limit is cos 50°, else cos 80°).
+    pub player_driven: bool,
+    /// The hover rise speed `0x7c61b0` (7.0 by default).
+    pub hover_rise: f32,
+    /// The support point `+0x24`'s neighbour the fall resolver resets (`+0x2c` = 1).
+    pub support_pt: [f32; 3],
+}
+
+/// What one [`resolve`] did, beyond the fields it wrote into [`Body`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Resolution {
+    /// Milliseconds resolved (`0x634040`'s return).
+    pub ms: u32,
+    /// A query failed: the remaining time was not resolved, and `+0x58` lost it (the free advance
+    /// `0x615ae0`, reported as skipped time).
+    pub gated: bool,
+    /// The walk resolver started a fall (`0x7c61f0(0)`), applied to the flags and fall fields; the
+    /// mover re-anchors its direction from the held keys.
+    pub started_fall: bool,
+    /// A fall ended on the ground or by the stall rules (`0x7c6290`, 0x2000 cleared); the mover
+    /// re-anchors and updates its current speed.
+    pub landed: bool,
+    /// The walk resolver re-anchored (`0x7c5cd0`).
+    pub reanchor: bool,
+    /// The record of the facet the walk ended on (`0x6173b0`'s owner, the ground or transport).
+    pub ground_record: Option<usize>,
+    /// The current speed `+0x84` changed (`0x7c5c20`), which ends the loop early.
+    pub speed_changed: bool,
+    /// Substeps run.
+    pub substeps: u32,
+    /// Sweeps whose box left the substep's cached box (see the module's deviation).
+    pub cache_misses: u32,
+}
+
+/// The owner row a facet carries (`slide_vel_rows`, the reference's owner id): its record index
+/// plus one, as bits, so record 0 is not the zero id.
+fn owner_row(idx: usize) -> [f32; 2] {
+    [f32::from_bits(idx as u32 + 1), 0.0]
+}
+
+fn row_record(row: [f32; 2]) -> Option<usize> {
+    (row[0].to_bits() != 0).then(|| row[0].to_bits() as usize - 1)
+}
+
+/// The sweep `0x632ba0` from `pos` along `dir` for `dist` over `facets`, with `cache` as the
+/// gather's cached box.
+fn sweep(
+    body: &Body,
+    flags: u32,
+    pos: &[f32; 3],
+    dir: &[f32; 3],
+    dist: f32,
+    facets: &[HitRecord],
+    cache: &mut TraceWorld,
+    misses: &mut u32,
+) -> (bool, u32, f32, u32, [Plane; 7]) {
+    let mask = MaskSelectInput {
+        flags,
+        pitch: 0.0,
+        pred: body.player_driven,
+        unit_flag1: false,
+        unit_flag2: false,
+    };
+    let before = (cache.cache_box.min, cache.cache_box.max);
+    let mut manifold = [Plane::default(); 5];
+    let (mut count, mut t, mut idx) = (0u32, 0.0f32, 0u32);
+    let ok = earliest_contact(
+        pos,
+        body.st.radius,
+        body.height,
+        flags,
+        false,
+        dir,
+        dist,
+        &mask,
+        facets,
+        cache,
+        &PRISM_FACE_TABLE,
+        &mut manifold,
+        &mut count,
+        &mut t,
+        &mut idx,
+    );
+    if (cache.cache_box.min, cache.cache_box.max) != before {
+        *misses += 1;
+    }
+    let mut seven = [Plane::default(); 7];
+    seven[..5].copy_from_slice(&manifold);
+    (ok, idx, t, count, seven)
+}
+
+/// `CMovement::ResolveDisplacement` (`0x634040`): resolves the displacement `disp` (WoW axes) over
+/// `ms` against `world` in substeps, writing the body's fields; `fall_drop(st, ms)` is the drop
+/// still due over the next `ms` of the fall (`0x7c6140(+0x78 + ms)`). `facets` is the reused list
+/// buffer; it ends holding the last substep's list, which the ground normal refresh reads.
+pub fn resolve(
+    body: &mut Body,
+    disp: [f32; 3],
+    ms: i32,
+    facets: &mut Vec<HitRecord>,
+    world: &mut impl World,
+    fall_drop: impl Fn(&IntegState, i32) -> f32,
+) -> Resolution {
+    let mut out = Resolution::default();
+    if ms == 0 || body.st.flags & 0x200f == 0 {
+        return out;
+    }
+    let len =
+        ((f(disp[0]) * f(disp[0]) + f(disp[1]) * f(disp[1])) + f(disp[2]) * f(disp[2])).sqrt();
+    let speed = (len / (f64::from(ms as u32) * f(MS_TO_S))) as f32;
+    let mut unit = [0.0f32; 3];
+    // Equal and NaN normalise, as `0x6340bc` does.
+    if len.abs() >= f(NZ_GATE) || len.is_nan() {
+        let inv = 1.0 / len;
+        unit = core::array::from_fn(|k| (inv * f(disp[k])) as f32);
+    }
+
+    let mut consumed: i32 = 0;
+    let mut cache = TraceWorld {
+        cache_box: Aabb::default(),
+        solid: Vec::new(),
+        liquid: Vec::new(),
+        trace_ok: true,
+    };
+
+    while body.st.flags & 0x200f != 0 {
+        let remaining = ms.wrapping_sub(consumed);
+        let offset = consumed;
+        let substep_dist = ((f64::from(remaining as u32) * f(MS_TO_S)) * f(speed)) as f32;
+        let flags = body.st.flags;
+        let drop = if flags & FALLING != 0 {
+            fall_drop(&body.st, remaining)
+        } else {
+            0.0
+        };
+
+        // The swept box (`0x633840`), then the query on it.
+        let mut q_dir = unit;
+        let (_, query_box) = swept_world_query(
+            body.st.pos,
+            body.st.radius,
+            body.height,
+            flags,
+            true,
+            substep_dist,
+            drop,
+            body.step_height,
+            &mut q_dir,
+            true,
+            None,
+            &mut [],
+            &mut [],
+        );
+        if !world.query(query_box.min, query_box.max, facets) {
+            body.st.f58 = body.st.f58.wrapping_sub(remaining);
+            consumed = ms;
+            out.gated = true;
+            break;
+        }
+        cache.cache_box = query_box;
+        out.substeps += 1;
+
+        let saved_speed = body.st.f84;
+        let rows: Vec<[f32; 2]> = (0..facets.len()).map(owner_row).collect();
+        let hit_count = facets.len() as u32;
+
+        let advanced: u32 = if flags & FREE_MOVE != 0 {
+            // The free-move resolver is not assembled: the caller keeps such movers.
+            remaining as u32
+        } else if flags & FALLING != 0 {
+            let snapshot = *body;
+            let facets_ref: &[HitRecord] = facets;
+            let misses = &mut out.cache_misses;
+            let fall_sweep = |pos: &[f32; 3], dir: &[f32; 3], dist: f32| -> SubstepSweep {
+                let (ok, idx, t, count, manifold) = sweep(
+                    &snapshot, flags, pos, dir, dist, facets_ref, &mut cache, misses,
+                );
+                let hit = facets_ref.get(idx as usize).copied().unwrap_or_default();
+                let row = if (idx as usize) < facets_ref.len() {
+                    owner_row(idx as usize)
+                } else {
+                    [0.0, 0.0]
+                };
+                SubstepSweep {
+                    sweep: SweepOut {
+                        contact: ok,
+                        idx,
+                        t,
+                        count,
+                        hit_count,
+                    },
+                    manifold,
+                    hit,
+                    row,
+                }
+            };
+            let a = fall_mode_resolve(
+                &mut body.st,
+                &mut body.support_pt,
+                true,
+                0,
+                false,
+                hit_count,
+                offset,
+                remaining,
+                substep_dist,
+                &[unit[0], unit[1], 0.0],
+                drop,
+                body.player_driven,
+                &IntegSeam::default(),
+                fall_sweep,
+            );
+            if body.st.flags & FALLING == 0 {
+                out.landed = true;
+            }
+            a
+        } else {
+            let snapshot = *body;
+            let facets_ref: &[HitRecord] = facets;
+            let mut seam = WalkSeam::default();
+            let misses = std::cell::Cell::new(0u32);
+            let cache_cell = std::cell::RefCell::new(&mut cache);
+            let walk_sweep = |dir: &[f32; 3], dist: f32, pos: &[f32; 3]| -> SweepRes {
+                let mut m = misses.get();
+                let (contact, idx, t, count, manifold) = sweep(
+                    &snapshot,
+                    flags,
+                    pos,
+                    dir,
+                    dist,
+                    facets_ref,
+                    &mut cache_cell.borrow_mut(),
+                    &mut m,
+                );
+                misses.set(m);
+                SweepRes {
+                    contact,
+                    idx,
+                    t,
+                    count,
+                    manifold,
+                }
+            };
+            let fall_land =
+                |dir: &[f32; 2], saved: &[f32; 2], drop_h: f32, pos: &[f32; 3]| -> u32 {
+                    // `0x635f80` on a copy of the state: it starts a fall (`0x7c61f0(0)`) and restores
+                    // what it saved, so the walk's own fields are untouched.
+                    let mut st = snapshot.st;
+                    st.pos = *pos;
+                    st.flags = (st.flags & 0xfbdf_ffff) | FALLING;
+                    st.f78 = 0;
+                    st.f7c = st.pos[2];
+                    st.fa0 = 0.0;
+                    let sweep_flags = st.flags;
+                    let fall_sweep = |p: &[f32; 3], d: &[f32; 3], dist: f32| -> SubstepSweep {
+                        let mut m = misses.get();
+                        let (ok, idx, t, count, manifold) = sweep(
+                            &snapshot,
+                            sweep_flags,
+                            p,
+                            d,
+                            dist,
+                            facets_ref,
+                            &mut cache_cell.borrow_mut(),
+                            &mut m,
+                        );
+                        misses.set(m);
+                        SubstepSweep {
+                            sweep: SweepOut {
+                                contact: ok,
+                                idx,
+                                t,
+                                count,
+                                hit_count,
+                            },
+                            manifold,
+                            hit: facets_ref.get(idx as usize).copied().unwrap_or_default(),
+                            row: [0.0, 0.0],
+                        }
+                    };
+                    resolve_fall_land(
+                        &mut st,
+                        dir,
+                        saved,
+                        drop_h,
+                        snapshot.player_driven,
+                        &IntegSeam::default(),
+                        fall_sweep,
+                    )
+                };
+            let a = resolve_walk_mode(
+                &mut body.st.pos,
+                body.st.radius,
+                body.height,
+                &mut body.st.flags,
+                &mut body.floor,
+                remaining,
+                substep_dist,
+                [unit[0], unit[1]],
+                body.step_height,
+                body.player_driven,
+                body.hover_rise,
+                facets_ref,
+                hit_count,
+                &rows,
+                &mut seam,
+                walk_sweep,
+                fall_land,
+            );
+            out.cache_misses += misses.get();
+            if seam.begin_move {
+                out.reanchor = true;
+            }
+            if let Some(row) = seam.set_facing {
+                out.ground_record = row_record(row);
+            }
+            if seam.start_falling {
+                // `0x7c61f0(0)`: clears 0x200000 and 0x4000000, sets 0x2000, zeroes `+0x78`,
+                // copies z to `+0x7c` and stores 0 at `+0xa0`.
+                body.st.flags = (body.st.flags & 0xfbdf_ffff) | FALLING;
+                body.st.f78 = 0;
+                body.st.f7c = body.st.pos[2];
+                body.st.fa0 = 0.0;
+                out.started_fall = true;
+            }
+            a
+        };
+
+        consumed = consumed.wrapping_add(advanced as i32);
+        if f(body.st.f84) != f(saved_speed) || f(body.st.f84).is_nan() {
+            out.speed_changed = true;
+            break;
+        }
+        if body.st.f58 == 0 && body.st.flags & 0xf != 0 {
+            body.st.f58 = ms.wrapping_sub(consumed);
+        }
+        if consumed >= ms {
+            break;
+        }
+    }
+    out.ms = consumed as u32;
+    out
+}
