@@ -13,7 +13,9 @@
 //! up to `max(k·tan 50°, r + 1/720)` away from a wall), where a sweep whose box leaves the cached
 //! box makes the reference re-gather (`0x631e70`) and read the new list, because the transcribed
 //! walk resolver indexes one list for its whole call. Extra facets change no sweep's answer; a
-//! sweep that still leaves the box is counted ([`Resolution::cache_misses`]).
+//! sweep that still leaves the box is counted ([`Resolution::cache_misses`]). A widened list
+//! holding no facet of the reference's own box is emptied, since the resolvers branch on an empty
+//! list.
 //!
 //! Not assembled yet: the free-move resolver (`0x634640`: swimming, flag 0x800, flying splines)
 //! and transport frames.
@@ -107,6 +109,29 @@ pub struct Resolution {
     pub substeps: u32,
     /// Sweeps whose box left the substep's cached box (see the module's deviation).
     pub cache_misses: u32,
+}
+
+/// The query's outcode epsilon, `0x3c9f49f4` (`0x6aaf7c`).
+const OUTCODE_EPS: f32 = f32::from_bits(0x3c9f_49f4);
+
+/// Whether the query over `min..max` keeps the triangle `v`: no side of the box has all three
+/// vertices outside it by more than the epsilon (`0x6ab036`).
+fn in_box(v: &[[f32; 3]; 3], min: [f32; 3], max: [f32; 3]) -> bool {
+    let code = |p: &[f32; 3]| {
+        let mut c = 0u8;
+        for k in 0..3 {
+            let lo = ((f(p[k]) - f(min[k])) + f(OUTCODE_EPS)) as f32;
+            let hi = ((f(max[k]) - f(p[k])) + f(OUTCODE_EPS)) as f32;
+            if lo.is_sign_negative() {
+                c |= 1 << (2 * k);
+            }
+            if hi.is_sign_negative() {
+                c |= 2 << (2 * k);
+            }
+        }
+        c
+    };
+    code(&v[0]) & code(&v[1]) & code(&v[2]) == 0
 }
 
 /// The owner row a facet carries (`slide_vel_rows`, the reference's owner id): its record index
@@ -246,6 +271,13 @@ pub fn resolve(
             consumed = ms;
             out.gated = true;
             break;
+        }
+        // The reference's list holds the facets its own box `gate` keeps (the query's outcode
+        // test, `0x6ab036`). When the widened list holds none of them, the reference's list is
+        // empty: the walk starts a fall at once (`0x6367d4`) and a fall step moves unswept
+        // (`0x635b00`), so the widened list must not stand in for it.
+        if !facets.iter().any(|h| in_box(&h.basis, gate.0, gate.1)) {
+            facets.clear();
         }
         cache.cache_box = query_box;
         out.substeps += 1;

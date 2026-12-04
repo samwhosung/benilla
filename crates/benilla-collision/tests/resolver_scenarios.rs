@@ -220,3 +220,25 @@ fn a_standing_jump_rises_to_the_reference_apex_and_lands() {
         body.st.pos
     );
 }
+
+#[test]
+fn a_walk_with_no_ground_in_the_reference_box_starts_its_fall_without_the_settle_drop() {
+    // A floor 2 yd below a body that is not falling: the reference's swept box reaches
+    // k + 1.19·dist ≈ 1.17 yd under the feet and holds no facet, so the walk starts a fall at once
+    // (`0x6367d4`) and the fall step moves by gravity alone. The layer's widened gather does hold
+    // the floor; walking over it would settle by the whole reach (0.287 yd) first. Matched frame
+    // by frame against the stock exe's `0x634040` (Darkshore chest rock, 2026-12-05).
+    let mut world = Fixed(floor(0.0, -20.0, 20.0).to_vec());
+    let mut body = body_at([0.0, 0.0, 2.0]);
+    body.st.f7c = 2.0;
+    let (r, trail) = run(&mut world, &mut body, 1);
+    let z = trail[0][2];
+    assert!(
+        r.started_fall || body.st.flags & 0x2000 != 0,
+        "falling: {r:?}"
+    );
+    assert!(
+        z < 2.0 && z > 1.99,
+        "one gravity step from rest, not the settle reach: z = {z}"
+    );
+}
