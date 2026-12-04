@@ -9,11 +9,11 @@
 //! [`earliest_contact`] over that substep's list. The calls with effects outside the layer come
 //! back in [`Resolution`] for the mover to apply.
 //!
-//! Deviation: a sweep whose box leaves the substep's cached box makes the reference re-gather
-//! (`0x631e70`) and read the new list; the transcribed walk resolver indexes one list for its whole
-//! call, so the substep's query box is widened by the step probe's reach (its back-off sweep runs
-//! up to `max(k·tan 50°, r + 1/720)` away from a wall) and a sweep that still leaves it is counted
-//! ([`Resolution::cache_misses`]). Extra facets change no sweep's answer.
+//! Deviation: the substep's query box is widened by the step probe's reach (its back-off sweep runs
+//! up to `max(k·tan 50°, r + 1/720)` away from a wall), where a sweep whose box leaves the cached
+//! box makes the reference re-gather (`0x631e70`) and read the new list, because the transcribed
+//! walk resolver indexes one list for its whole call. Extra facets change no sweep's answer; a
+//! sweep that still leaves the box is counted ([`Resolution::cache_misses`]).
 //!
 //! Not assembled yet: the free-move resolver (`0x634640`: swimming, flag 0x800, flying splines)
 //! and transport frames.

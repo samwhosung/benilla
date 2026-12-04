@@ -424,6 +424,11 @@ struct ReferenceWorld<'a, 'w, 's> {
     facets: benilla_world::collision::reference::Facets,
     /// The liquid surface (WoW z) a water-walker stands on: the reference ORs the liquid classes
     /// into the solid query (`0x63162e`, class 0x30000), so the surface is listed as floor.
+    ///
+    /// Deviation: the surface is listed as one flat quad over the query box at the height the
+    /// controller already answers ([`water_floor`]), not the liquid's own facets, because benilla
+    /// queries liquid rather than sweeping it, and that height is what every other water rule here
+    /// reads.
     water: Option<f32>,
 }
 

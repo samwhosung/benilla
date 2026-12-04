@@ -29,15 +29,16 @@ A setting boots at the reference's default unless it is listed here (`docs/METHO
 
 Each entry is the first sentence of a `Deviation:` comment, linking to where it lives.
 
-- [benilla-app](#benilla-app): 257
+- [benilla-app](#benilla-app): 258
 - [benilla-assets](#benilla-assets): 5
 - [benilla-blp](#benilla-blp): 1
+- [benilla-collision](#benilla-collision): 1
 - [benilla-formats](#benilla-formats): 26
 - [benilla-lua](#benilla-lua): 11
 - [benilla-protocol](#benilla-protocol): 29
 - [benilla-srp](#benilla-srp): 2
 - [benilla-ui](#benilla-ui): 135
-- [benilla-world](#benilla-world): 47
+- [benilla-world](#benilla-world): 48
 
 ### benilla-app
 
@@ -212,8 +213,9 @@ Each entry is the first sentence of a `Deviation:` comment, linking to where it 
 - No drunk field-of-view lane, because the reference's is invisible in play: its target `(179° − 90°)·fraction` (camera `+0x10c`, setter `0x511250`) eases at `cameraFoVSmoothSpeed`, 0.5°/s, and restarts on every drunk-byte change, so it creeps under 1°. Not built: entering the world already drunk, the reference snaps the full fisheye (`0x50d0f0`). ([`src/player/drunk.rs:46`](../crates/benilla-app/src/player/drunk.rs#L46))
 - Every end signals `END`, because the reference's three silent ends are a bug: two writers reset the follow mode cell `0xc4d888` directly (`0x5fb646`, `0x60396f`), leaving a stale guid at `0xc4d980`, and the canceller's early-out (`0x60fb70`) fires nothing. ([`src/player/follow.rs:24`](../crates/benilla-app/src/player/follow.rs#L24))
 - A settle hold is summed and sent once on release, without the push, because it stands in for the reference's blocking load (`0x694920`), not a refused substep, and lasts seconds. ([`src/player/movement_net.rs:494`](../crates/benilla-app/src/player/movement_net.rs#L494))
-- The reference's blocking load (`0x694920`) waits out its reads before the frame goes on and has no such release; the timeout exists because without one a model that never loads would freeze our body for good. ([`src/player/state.rs:120`](../crates/benilla-app/src/player/state.rs#L120))
-- Root is not merged, because a bare pose unrooting us while the server still roots us streams motion into `CHEAT_TYPE_ROOT_MOVE`; vmangos keeps a rooted mover's root bit (`MovementHandler.cpp:1064`), so the reference's merge of it is a no-op anyway. ([`src/player/state.rs:203`](../crates/benilla-app/src/player/state.rs#L203))
+- The surface is listed as one flat quad over the query box at the height the controller already answers (`water_floor`), not the liquid's own facets, because benilla queries liquid rather than sweeping it, and that height is what every other water rule here reads. ([`src/player/mover.rs:428`](../crates/benilla-app/src/player/mover.rs#L428))
+- The reference's blocking load (`0x694920`) waits out its reads before the frame goes on and has no such release; the timeout exists because without one a model that never loads would freeze our body for good. ([`src/player/state.rs:112`](../crates/benilla-app/src/player/state.rs#L112))
+- Root is not merged, because a bare pose unrooting us while the server still roots us streams motion into `CHEAT_TYPE_ROOT_MOVE`; vmangos keeps a rooted mover's root bit (`MovementHandler.cpp:1064`), so the reference's merge of it is a no-op anyway. ([`src/player/state.rs:195`](../crates/benilla-app/src/player/state.rs#L195))
 - Applied at arrival, because our own avatar has no motion to de-jitter; the reference routes it through the replay chain remotes use, which paces to the sender's cadence and can hold an early packet (up to 1000 ms in `net::motion`). A self-addressed stream, such as bursting anticheat snap-backs, would need that pacing. ([`src/player/wire_in.rs:503`](../crates/benilla-app/src/player/wire_in.rs#L503))
 
 #### portrait
@@ -548,6 +550,11 @@ Each entry is the first sentence of a `Deviation:` comment, linking to where it 
 #### (crate root)
 
 - Past the file's end `pad_to` zero-fills, because the reference reads stale buffer bytes there. ([`src/lib.rs:247`](../crates/benilla-blp/src/lib.rs#L247))
+### benilla-collision
+
+#### assemble
+
+- The substep's query box is widened by the step probe's reach (its back-off sweep runs up to `max(k·tan 50°, r + 1/720)` away from a wall), where a sweep whose box leaves the cached box makes the reference re-gather (`0x631e70`) and read the new list, because the transcribed walk resolver indexes one list for its whole call. Extra facets change no sweep's answer; a sweep that still leaves the box is counted (`Resolution::cache_misses`). ([`src/assemble.rs:12`](../crates/benilla-collision/src/assemble.rs#L12))
 ### benilla-formats
 
 #### chain
@@ -879,10 +886,11 @@ Each entry is the first sentence of a `Deviation:` comment, linking to where it 
 
 #### collision
 
-- The reference's camera trace is a bare ray (`0x672170`); here it is a sphere because that keeps the near plane out of a wall. Nothing may hardcode it: a fixture sweeping another radius tests another client. ([`src/collision.rs:56`](../crates/benilla-world/src/collision.rs#L56))
-- The slide, step and snap are avian's kinematic controller, with parry's edge-hit normals, not the reference's resolver, because pieces of that resolver grafted onto the controller left the mover in states the reference never reaches; only its face filters, the facing law and the backface band, are ported, the band on the reference's own volume standing at the capsule's feet (`Band`). A cast also reports the hit face's own normal, and every class the reference takes from its face record reads it: the ground classify, the settle snap, the step trigger and the step-up's floor (`0x6334e6`, `0x636ecf`, `0x636592`), except on a shared edge (`EDGE_TIE`). ([`src/collision/one_sided.rs:12`](../crates/benilla-world/src/collision/one_sided.rs#L12))
-- The reference keeps the later record in file order on an exact tie (`0x6327e2`), and its box-and-cone volume meets a lip where our capsule does not, so a capsule hit on an edge two different front faces share is classified by its contact normal. A face the facing law drops (a riser under a down sweep) never ties, so a stair's nosing reads as its tread. ([`src/collision/one_sided.rs:68`](../crates/benilla-world/src/collision/one_sided.rs#L68))
-- A facet ahead of the face is kept at any distance, where `0x632700` keeps it only when its distance is at most the sweep length (`0x6327e2`), reset for each face (`0x632324`, `0x632e15`), the distance being the least of the clipped vertices' `max(t, 0)` (`0x632888`-`0x63289a`), because the capsule bulges past the volume's bevels (0.2 yd up, a half-width of 0.305 against 0.108), so a facet the capsule already overlaps is held as a contact rather than passed through, as before the clip. ([`src/collision/one_sided.rs:696`](../crates/benilla-world/src/collision/one_sided.rs#L696))
+- The reference's camera trace is a bare ray (`0x672170`); here it is a sphere because that keeps the near plane out of a wall. Nothing may hardcode it: a fixture sweeping another radius tests another client. ([`src/collision.rs:57`](../crates/benilla-world/src/collision.rs#L57))
+- For the remote dead-reckon and the creature path the slide, step and snap are avian's kinematic controller, with parry's edge-hit normals, not the reference's resolver; only its face filters, the facing law and the backface band, are ported, the band on the reference's own volume standing at the capsule's feet (`Band`), because the reference layer is assembled for the local mover first and these open-loop paths hold the server's pose. The local player resolves through the reference layer itself (`benilla-collision`, over `super::reference`). A cast also reports the hit face's own normal, and every class the reference takes from its face record reads it: the ground classify, the settle snap, the step trigger and the step-up's floor (`0x6334e6`, `0x636ecf`, `0x636592`), except on a shared edge (`EDGE_TIE`). ([`src/collision/one_sided.rs:12`](../crates/benilla-world/src/collision/one_sided.rs#L12))
+- The reference keeps the later record in file order on an exact tie (`0x6327e2`), and its box-and-cone volume meets a lip where our capsule does not, so a capsule hit on an edge two different front faces share is classified by its contact normal. A face the facing law drops (a riser under a down sweep) never ties, so a stair's nosing reads as its tread. ([`src/collision/one_sided.rs:69`](../crates/benilla-world/src/collision/one_sided.rs#L69))
+- A facet ahead of the face is kept at any distance, where `0x632700` keeps it only when its distance is at most the sweep length (`0x6327e2`), reset for each face (`0x632324`, `0x632e15`), the distance being the least of the clipped vertices' `max(t, 0)` (`0x632888`-`0x63289a`), because the capsule bulges past the volume's bevels (0.2 yd up, a half-width of 0.305 against 0.108), so a facet the capsule already overlaps is held as a contact rather than passed through, as before the clip. ([`src/collision/one_sided.rs:697`](../crates/benilla-world/src/collision/one_sided.rs#L697))
+- The list's order is the colliders' and their trees', not the reference's terrain, map object, doodad order, because the facets come from avian's colliders, which keep no such order; the sweep takes the later record on an exact distance tie (`0x6327e2`), so only such ties can tell the two apart. A placed collider's vertices are its local ones moved by its pose in f32, where the reference reads world-space vertices. ([`src/collision/reference.rs:14`](../crates/benilla-world/src/collision/reference.rs#L14))
 
 #### doodad_anim
 

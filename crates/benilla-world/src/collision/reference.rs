@@ -12,8 +12,9 @@
 //! floats and of determinant +1, so a facet keeps its authored winding and its coordinates.
 //!
 //! Deviation: the list's order is the colliders' and their trees', not the reference's terrain,
-//! map object, doodad order; the sweep takes the later record on an exact distance tie
-//! (`0x6327e2`), so only such ties can tell the two apart. A placed collider's vertices are its
+//! map object, doodad order, because the facets come from avian's colliders, which keep no such
+//! order; the sweep takes the later record on an exact distance tie (`0x6327e2`), so only such
+//! ties can tell the two apart. A placed collider's vertices are its
 //! local ones moved by its pose in f32, where the reference reads world-space vertices.
 
 use avian3d::prelude::*;
