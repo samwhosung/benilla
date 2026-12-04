@@ -92,6 +92,7 @@ const PUBLISHED: &[(&str, &str)] = &[
     ("collision::ColliderEpoch", "record"),
     ("collision::MoverTraceExclusions", "record"),
     ("collision::WorldCollision", "record"),
+    ("collision::reference::Facets", "record"),
     ("decal::WorldDecal", "record"),
     ("dev_state::STILL_INPUTS_CHANGED", "record"),
     ("doodad_anim::AnimMatPart", "record"),

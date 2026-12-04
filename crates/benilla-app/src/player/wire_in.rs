@@ -588,8 +588,6 @@ fn apply_self_move(
         }
         (false, false) => {}
     }
-    player.wedged = false;
-    player.wedge_still = 0;
     // A teleport's apply, unlike a placing relay's, reloads a far destination (`0x6186b0` →
     // `0x617e90`), so the body waits for it as the ack's snap does.
     let (from, to) = deck_local.unwrap_or((from, player.pos));
@@ -693,7 +691,6 @@ mod session_end_tests {
         p.pos = Vec3::new(10.0, 20.0, 30.0);
         p.owes_worldport_ack = true;
         p.airborne_since = Some(4.0);
-        p.wedged = true;
         let mut lock = app.world_mut().resource_mut::<MoverLock>();
         lock.control_lost = true;
         lock.foreign_mover = Some(0xBB);

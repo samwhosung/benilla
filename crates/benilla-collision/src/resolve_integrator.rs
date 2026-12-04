@@ -46,7 +46,7 @@ fn ftol_round(x: f64) -> i32 {
 }
 
 /// The mover fields `0x635600` reads and writes.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct IntegState {
     pub pos: [f32; 3],
     pub flags: u32,

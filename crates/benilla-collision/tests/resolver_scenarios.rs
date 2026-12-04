@@ -35,7 +35,13 @@ fn quad(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> [HitRecord; 2] {
 struct Fixed(Vec<HitRecord>);
 
 impl World for Fixed {
-    fn query(&mut self, min: [f32; 3], max: [f32; 3], out: &mut Vec<HitRecord>) -> bool {
+    fn query(
+        &mut self,
+        _gate: ([f32; 3], [f32; 3]),
+        min: [f32; 3],
+        max: [f32; 3],
+        out: &mut Vec<HitRecord>,
+    ) -> bool {
         out.clear();
         for r in &self.0 {
             let lo = |k: usize| r.basis.iter().map(|v| v[k]).fold(f32::INFINITY, f32::min);

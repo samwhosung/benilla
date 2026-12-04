@@ -74,8 +74,22 @@ impl WorldCollision<'_, '_> {
     /// reference's 0, when the gather cannot complete because the world under the box is not loaded
     /// ([`Self::gather_ready`]); `out` is then empty.
     pub fn query_facets(&self, min: [f32; 3], max: [f32; 3], mask: u32, out: &mut Facets) -> bool {
+        self.query_facets_gated((min, max), min, max, mask, out)
+    }
+
+    /// [`Self::query_facets`] gathering over `min..max` but answering the readiness of the
+    /// reference's own box `gate`, which `min..max` holds: the reference mover widens its gather to
+    /// cover the sweeps that would re-gather, and the gate must stay the reference's.
+    pub fn query_facets_gated(
+        &self,
+        gate: ([f32; 3], [f32; 3]),
+        min: [f32; 3],
+        max: [f32; 3],
+        mask: u32,
+        out: &mut Facets,
+    ) -> bool {
         out.clear();
-        if !self.gather_ready(min, max, mask) {
+        if !self.gather_ready(gate.0, gate.1, mask) {
             return false;
         }
         let (a, b) = (wow_to_bevy(min), wow_to_bevy(max));
@@ -363,8 +377,15 @@ mod chest_rock {
     }
 
     impl World for Live<'_, '_, '_> {
-        fn query(&mut self, min: [f32; 3], max: [f32; 3], out: &mut Vec<HitRecord>) -> bool {
-            let ok = self.world.query_facets(
+        fn query(
+            &mut self,
+            gate: ([f32; 3], [f32; 3]),
+            min: [f32; 3],
+            max: [f32; 3],
+            out: &mut Vec<HitRecord>,
+        ) -> bool {
+            let ok = self.world.query_facets_gated(
+                gate,
                 min,
                 max,
                 WorldCollision::UNIT_MOVER_CLASS,

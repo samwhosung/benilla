@@ -93,14 +93,6 @@ pub(super) const FOOT_CONE_HEIGHT: f32 = CAPSULE_RADIUS * STEP_SLOPE_RATIO;
 /// The landing probe (yd): airborne, walk mode resumes only this close to the floor, so the arc
 /// ends where the slide contacts rather than [`GROUND_PROBE`] early.
 pub(super) const LAND_PROBE: f32 = 0.05;
-/// Stalled airborne frames (see [`WEDGE_STALL_RATIO`]) that count as resting wedged between two
-/// steep faces: the fall ends there, and nothing becomes walkable by it.
-pub(super) const WEDGE_STILL_FRAMES: u8 = 3;
-/// A frame stalls when its descent is under this fraction of gravity's intended `vel_y·dt` while
-/// falling faster than [`WEDGE_MIN_FALL`]: free fall achieves ~100%, a steep slide at least 75%.
-pub(super) const WEDGE_STALL_RATIO: f32 = 0.15;
-/// Fall speed (yd/s) before stalled frames count: a jump apex never qualifies, a wedge soon does.
-pub(super) const WEDGE_MIN_FALL: f32 = 1.0;
 /// The one-shot air nudge (yd/s) a standstill jump may steer by. The reference's is the live
 /// `min(walk, run)` (`0x7c4c90(1)`, `0x7c4d19`); this is the default walk speed, not the live one.
 pub(super) const AIR_NUDGE_SPEED: f32 = 2.5;
@@ -427,11 +419,6 @@ pub(crate) struct Player {
     /// When the current airborne phase began (`Time::elapsed_secs`): the wire `fall_time`, and the
     /// take-off and landing edges that emit `MSG_MOVE_JUMP` and `MSG_MOVE_FALL_LAND`.
     pub(super) airborne_since: Option<f32>,
-    /// At rest wedged between steep faces: standing while a close down-probe still finds support,
-    /// until real ground, a jump or walking off into open air.
-    pub(super) wedged: bool,
-    /// Consecutive stalled airborne frames (see [`WEDGE_STALL_RATIO`]).
-    pub(super) wedge_still: u8,
     /// On a certified steep contact rather than a walkable floor, the reference's `0x4000000`:
     /// riding a low edge's foot cone up, or following a surface down off a ledge. Counts as
     /// standing, since the straight-down ground probe sees only the steep face; re-earned each
@@ -484,6 +471,16 @@ pub(crate) struct Player {
     /// own type, so `Player::default()` gives [`DEFAULT_COLLISION_HEIGHT`] rather than 0, which
     /// would swim on dry land.
     pub(crate) collision_height: crate::entities::CollisionHeight,
+    /// The driven body's half-width and step ratio (`CMovement+0xb0`, `+0xb8`), mirrored from its
+    /// [`crate::entities::CollisionBody`]: the reference mover's volume.
+    pub(crate) collision_body: crate::entities::CollisionBody,
+    /// The reference mover's own `CMovement` fields, kept across frames: the falling bit and the
+    /// steep-support bit with its anchor, the fall clock and arc, the locked heading
+    /// ([`super::mover::step`]).
+    pub(crate) ref_body: benilla_collision::assemble::Body,
+    /// The fraction of a millisecond the last frames left over: the resolver runs in whole
+    /// milliseconds, as the reference's tick does.
+    pub(crate) ms_carry: f32,
     /// The liquid surface over our feet as the last movement tick stored it (Bevy Y). The camera's
     /// water corridor reads this a frame late, as the reference's camera reads the tick's cache
     /// through the field accessor `0x670630`; the lag keeps its depth off a band edge.

@@ -9,11 +9,11 @@
 //! [`earliest_contact`] over that substep's list. The calls with effects outside the layer come
 //! back in [`Resolution`] for the mover to apply.
 //!
-//! Deviation: a sweep whose box leaves the substep's cached box would make the reference re-gather
+//! Deviation: a sweep whose box leaves the substep's cached box makes the reference re-gather
 //! (`0x631e70`) and read the new list; the transcribed walk resolver indexes one list for its whole
-//! call, so the sweep keeps the substep's list and the miss is counted
-//! ([`Resolution::cache_misses`]). The swept box is grown to hold every sweep of the substep (step
-//! reach, settle depth, fall drop), so a miss means a move longer than the box allows for.
+//! call, so the substep's query box is widened by the step probe's reach (its back-off sweep runs
+//! up to `max(k·tan 50°, r + 1/720)` away from a wall) and a sweep that still leaves it is counted
+//! ([`Resolution::cache_misses`]). Extra facets change no sweep's answer.
 //!
 //! Not assembled yet: the free-move resolver (`0x634640`: swimming, flag 0x800, flying splines)
 //! and transport frames.
@@ -38,6 +38,11 @@ const MS_TO_S: f32 = f32::from_bits(0x3a83_126f);
 /// `[0x8026bc]`: 2^-20.
 const NZ_GATE: f32 = f32::from_bits(0x3580_0000);
 
+/// `[0x80e008]`: tan 50°, the step reach per yard of step height.
+const TAN50: f32 = f32::from_bits(0x3f98_8b62);
+/// `[0x80dfec]`: 1/720 yd.
+const SKIN: f32 = f32::from_bits(0x3ab6_0b61);
+
 /// Flags: falling, swimming, 0x800, the steep-support bit.
 const FALLING: u32 = 0x2000;
 const FREE_MOVE: u32 = 0x0020_0800;
@@ -45,12 +50,19 @@ const FREE_MOVE: u32 = 0x0020_0800;
 /// The world query `QueryWorldTriangles` (`0x6721b0`) as the layer calls it.
 pub trait World {
     /// Empty `out` and fill it with the facets in the WoW-space box `min..max`, WoW axes; false,
-    /// the reference's 0, when the query cannot complete (the world under the box is not loaded).
-    fn query(&mut self, min: [f32; 3], max: [f32; 3], out: &mut Vec<HitRecord>) -> bool;
+    /// the reference's 0, when the query over the reference's own box `gate` cannot complete (the
+    /// world under it is not loaded). `min..max` holds `gate`.
+    fn query(
+        &mut self,
+        gate: ([f32; 3], [f32; 3]),
+        min: [f32; 3],
+        max: [f32; 3],
+        out: &mut Vec<HitRecord>,
+    ) -> bool;
 }
 
 /// The `CMovement` fields the layer reads and writes (benilla-re `collision/resolve.md`).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Body {
     /// Position `+0x10` (the feet), flags `+0x40`, the fall clock `+0x78`, the arc's launch z
     /// `+0x7c` and velocity `+0xa0`, the locked horizontal speed `+0x84` and heading `+0x68`,
@@ -215,7 +227,20 @@ pub fn resolve(
             &mut [],
             &mut [],
         );
-        if !world.query(query_box.min, query_box.max, facets) {
+        // Widened by the step probe's reach: its back-off, rise and forward sweeps leave the
+        // reference's box, where it re-gathers (`0x631e70`). A facet a sweep never meets changes
+        // nothing, so the wider list answers every sweep as the re-gathered one would.
+        let reach = (f(body.step_height) * f(TAN50)).max(f(body.st.radius) + f(SKIN)) as f32
+            + body.st.radius;
+        let gate = (query_box.min, query_box.max);
+        let mut query_box = query_box;
+        for k in 0..2 {
+            query_box.min[k] -= reach;
+            query_box.max[k] += reach;
+        }
+        query_box.min[2] -= body.step_height;
+        query_box.max[2] += body.step_height;
+        if !world.query(gate, query_box.min, query_box.max, facets) {
             body.st.f58 = body.st.f58.wrapping_sub(remaining);
             consumed = ms;
             out.gated = true;

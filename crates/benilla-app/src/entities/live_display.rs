@@ -21,7 +21,7 @@ use bevy::prelude::*;
 
 use crate::net::{Guid, NetEntity, ObjectStore};
 
-use super::collision_height::{collision_height_for, CollisionHeight};
+use super::collision_height::{collision_body_for, collision_height_for, CollisionHeight};
 use super::{Creatures, VisualAttached};
 
 /// The reference's scale-ease window: 2 s, cosine smoothstep (`0x614bbf`).
@@ -223,7 +223,8 @@ pub(super) fn refresh_live_display(
                 net.display_id,
                 net.scale
             );
-            commands.entity(entity).insert(h);
+            let body = collision_body_for(creatures.as_deref(), prism, net.scale);
+            commands.entity(entity).insert((h, body));
         }
     }
 }
