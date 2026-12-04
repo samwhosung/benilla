@@ -701,6 +701,7 @@ version = "0.3.1"
 dependencies = [
  "avian3d",
  "benilla-assets",
+ "benilla-collision",
  "benilla-formats",
  "benilla-wmo",
  "bevy",
