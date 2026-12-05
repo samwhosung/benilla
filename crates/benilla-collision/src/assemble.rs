@@ -18,7 +18,13 @@
 //! list.
 //!
 //! The free-move resolver (`0x634640`: swimming, flag 0x800) runs over the world list alone
-//! (see its deviation). Not assembled yet: transport frames.
+//! (see its deviation).
+//!
+//! Deviation: a mover on a transport resolves in world space against the deck where it stands this
+//! frame, where the reference keeps `+0x10` in the transport's frame and maps the swept box out
+//! and every facet in by the transport's matrix (`0x633840`, `0x633f12`), because benilla carries
+//! the rider with the deck before the move and re-reads its deck-local pose after it, which for
+//! one rigid frame at one instant gives the same contacts up to float rounding.
 
 use crate::resolve_clip::{earliest_contact, HitRecord, TraceWorld, PRISM_FACE_TABLE};
 use crate::resolve_integrator::{resolve_fall_land, IntegSeam, IntegState, SubstepSweep};

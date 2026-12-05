@@ -300,6 +300,8 @@ pub(super) type TransportQuery<'w, 's> = Query<
         &'static crate::net::Guid,
         Option<&'static avian3d::prelude::ColliderAabb>,
         Option<&'static crate::transport::TransportVolume>,
+        // The deck's colliders, which the carrier push leaves out of its query (`0x6343b0`).
+        Option<&'static avian3d::prelude::RigidBodyColliders>,
     ),
     (
         With<crate::transport::Transport>,

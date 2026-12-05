@@ -89,6 +89,21 @@ impl WorldCollision<'_, '_> {
         mask: u32,
         out: &mut Facets,
     ) -> bool {
+        self.query_facets_excluding(gate, min, max, mask, &[], out)
+    }
+
+    /// [`Self::query_facets_gated`] leaving out the colliders `excluded`: a transport's carrier
+    /// push (`0x6343b0`) queries with the class word 0x111, which holds no game object, so the
+    /// transport's own deck is not in its list.
+    pub fn query_facets_excluding(
+        &self,
+        gate: ([f32; 3], [f32; 3]),
+        min: [f32; 3],
+        max: [f32; 3],
+        mask: u32,
+        excluded: &[Entity],
+        out: &mut Facets,
+    ) -> bool {
         out.clear();
         if !self.gather_ready(gate.0, gate.1, mask) {
             return false;
@@ -99,7 +114,14 @@ impl WorldCollision<'_, '_> {
             min: a.min(b) - pad,
             max: a.max(b) + pad,
         };
-        let filter = self.mover_filter();
+        // `with_excluded_entities` replaces the set: the mover's own exclusions join the caller's.
+        let filter = Self::body_filter().with_excluded_entities(
+            self.exclusions
+                .0
+                .iter()
+                .copied()
+                .chain(excluded.iter().copied()),
+        );
         for entity in self.ms.spatial_query.aabb_intersections_with_aabb(bevy_box) {
             let Ok((collider, pos, rot, layers)) = self.ms.colliders.get(entity) else {
                 continue;
