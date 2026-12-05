@@ -573,12 +573,11 @@ pub(super) const READ_ONLY_TO_HANDLERS: &[&str] = &[
     // movement tick stamps, after the packets (`0x616846`).
     "::net::motion::remote::MoveTick",
     // What a due arrival's catch-up resolves its mover against (`0x618bb0` → `0x616cb0` →
-    // `0x634040`): the collision world's trees and scale, our controller's capsule and the traces
+    // `0x634040`): the collision world's trees and scale, the traces
     // it skips, the terrain's residency gate (`0x634154`) and the liquid index a water-walker's
     // plane is read from (`0x63162e`).
     "avian3d::collider_tree::ColliderTrees",
     "avian3d::dynamics::solver::plugin::PhysicsLengthUnit",
-    "::player::state::PlayerCapsule",
     "benilla_world::collision::MoverTraceExclusions",
     "benilla_world::liquid::spatial::WaterIndex",
     "benilla_world::terrain_stream::residency::TerrainResidency",

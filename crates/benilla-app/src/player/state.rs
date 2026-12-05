@@ -69,8 +69,6 @@ pub(super) const GROUND_PROBE: f32 = 0.2;
 /// `0x6367b0` probes `travel · ratio + slack` below the moved body, plus the rise budget `H` only
 /// on a steep support (`0x4000000`, `0x636dfc`). The foot cone's waist (`0x631c0b`) shares it.
 pub(super) const STEP_SLOPE_RATIO: f32 = 1.849_399;
-/// The snap reach's fixed slack (yd), `[0x7ff9d0]` = 1/36.
-pub(super) const STEP_SNAP_SLACK: f32 = 0.027_777_8;
 /// The step-up rise ceiling (yd), the reference's `H`: `0x617430` returns `CMovement+0xb8`, the
 /// ratio `max(SCALE_X / CreatureModelScale, 1)`, which is 1.0 for the local player.
 pub(crate) const STEP_UP_HEIGHT: f32 = 1.0;
@@ -78,18 +76,6 @@ pub(crate) const STEP_UP_HEIGHT: f32 = 1.0;
 /// `0x5fa550`'s false leg of `0x617430`: a creature, a pet, or a charmed, possessed, feared,
 /// confused or rooted player.
 pub(crate) const CREATURE_STEP_UP_HEIGHT: f32 = 2.0;
-/// The step-up certify advance (yd), a floor under the frame's travel: the reference steps
-/// `max(H·tan50°, radius + 1/720)` into the face, 1.1918 yd at `H` = 1.0. The raised forward sweep
-/// is clipped by anything in the way, so the advance reaches only clear air.
-pub(super) const STEP_UP_ADVANCE: f32 = 1.191_753_6;
-/// The certify reach per yard of rise budget, `tan 50°` (`0x636147`-`0x636190`); a creature's 2.0
-/// reaches 2.38 yd.
-pub(super) const STEP_UP_ADVANCE_PER_YARD: f32 = STEP_UP_ADVANCE / STEP_UP_HEIGHT;
-/// The foot cone's height (yd). The reference's solid (`0x631440`) is a box over a cone whose
-/// bevels rise `radius · [0x80c740]` from a point at the foot, so an edge below this is ridden up
-/// the 61.6° skirt (`0x635c00`) and one above meets the box and takes the step-up. With the
-/// placeholder [`CAPSULE_RADIUS`] ours is 0.616 yd; a live human male's is 0.565, female's 0.385.
-pub(super) const FOOT_CONE_HEIGHT: f32 = CAPSULE_RADIUS * STEP_SLOPE_RATIO;
 /// The landing probe (yd): airborne, walk mode resumes only this close to the floor, so the arc
 /// ends where the slide contacts rather than [`GROUND_PROBE`] early.
 pub(super) const LAND_PROBE: f32 = 0.05;
@@ -103,8 +89,6 @@ pub(super) const FALL_FAR_DROP: f32 = 0.111_11;
 /// The FALLINGFAR timer leg (s): a step-off fall (launch vz = 0) latches it after 500 ms airborne
 /// (`0x633240`, `0x1f4`), about 2.41 yd of free fall from rest.
 pub(super) const FALL_FAR_TIME: f32 = 0.5;
-/// Skin width (yd) kept between the capsule and geometry on casts.
-pub(super) const SKIN_WIDTH: f32 = 0.02;
 
 /// Seconds of stalled streaming before the post-snap hold gives up: the streamer pushes the
 /// deadline on while the world is stale or any load counter moves, so only a dead stream hits it.

@@ -513,7 +513,21 @@ pub(in crate::net) fn reckon(
         let ms = total.floor().max(0.0);
         let carry_out = total - ms;
         let ms = ms as i32;
-        crate::player::mover::resolve_body(&mut body, world, [dx, dy, 0.0], ms, water);
+        let r = crate::player::mover::resolve_body(&mut body, world, [dx, dy, 0.0], ms, water);
+        // Deviation: over a world not loaded yet (the query's gate refused), the reference skips
+        // the time (`0x615ae0`) and the mover stands; here it keeps its flags' advance, because
+        // benilla streams terrain later than the reference loads it, and a remote frozen at a
+        // tile's edge would read wrong to every listener of its position.
+        if r.gated {
+            return Reckoned {
+                pos,
+                orientation,
+                vertical_velocity,
+                speed,
+                held,
+                body: None,
+            };
+        }
         let resolved = body.st.pos;
         held = (pos[0] - resolved[0]).hypot(pos[1] - resolved[1]);
         pos = resolved;
