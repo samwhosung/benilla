@@ -1398,6 +1398,8 @@ fn creature_swim_state(marked: bool, depth: f32, boundary: f32, unit_flags: u32)
 
 /// Maintains [`CreatureSwimming`] on every [`ground_derived`] body from the water over its feet.
 /// Chained before [`ground_clamp_creatures`] so a fresh mark exempts the clamp the same frame.
+/// Its marks are `try_` commands: a unit the same frame despawns (out of range, a teleport) is
+/// skipped rather than warned about.
 pub(in crate::net) fn mark_swimming_creatures(
     mut commands: Commands,
     // A mount swims with its unit: its host-local `Transform` is no world point (`0x607a00`).
@@ -1411,7 +1413,7 @@ pub(in crate::net) fn mark_swimming_creatures(
     let now = epoch.get();
     if last_epoch.replace(now) != Some(now) {
         for e in &stamped {
-            commands.entity(e).remove::<SwimEvaluated>();
+            commands.entity(e).try_remove::<SwimEvaluated>();
         }
     }
     for (e, net, t, collision, store, marked, evaluated, splined, clamped, embodied, motion) in
@@ -1428,7 +1430,7 @@ pub(in crate::net) fn mark_swimming_creatures(
             continue; // unstamped, so retried until the claim lands
         }
         if !evaluated {
-            commands.entity(e).insert(SwimEvaluated);
+            commands.entity(e).try_insert(SwimEvaluated);
         }
         let wow = bevy_to_wow(t.translation);
         let depth = world
@@ -1440,9 +1442,9 @@ pub(in crate::net) fn mark_swimming_creatures(
         let swimming = creature_swim_state(marked, depth, boundary, flags);
         if swimming != marked {
             if swimming {
-                commands.entity(e).insert(CreatureSwimming);
+                commands.entity(e).try_insert(CreatureSwimming);
             } else {
-                commands.entity(e).remove::<CreatureSwimming>();
+                commands.entity(e).try_remove::<CreatureSwimming>();
             }
         }
     }
