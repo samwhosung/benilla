@@ -26,7 +26,9 @@
 //! the rider with the deck before the move and re-reads its deck-local pose after it, which for
 //! one rigid frame at one instant gives the same contacts up to float rounding.
 
-use crate::resolve_clip::{earliest_contact, HitRecord, TraceWorld, PRISM_FACE_TABLE};
+use crate::resolve_clip::{
+    earliest_contact, HitRecord, TraceWorld, MANIFOLD_PLANES, PRISM_FACE_TABLE,
+};
 use crate::resolve_integrator::{resolve_fall_land, IntegSeam, IntegState, SubstepSweep};
 use crate::resolve_modes::{fall_mode_resolve, transport_mode_resolve, TransportSweep};
 use crate::resolve_multipass::SweepRes;
@@ -70,7 +72,7 @@ pub trait World {
 }
 
 /// The `CMovement` fields the layer reads and writes (benilla-re `collision/resolve.md`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Body {
     /// Position `+0x10` (the feet), flags `+0x40`, the fall clock `+0x78`, the arc's launch z
     /// `+0x7c` and velocity `+0xa0`, the locked horizontal speed `+0x84` and heading `+0x68`,
@@ -88,6 +90,33 @@ pub struct Body {
     pub hover_rise: f32,
     /// The support point `+0x24`'s neighbour the fall resolver resets (`+0x2c` = 1).
     pub support_pt: [f32; 3],
+}
+
+/// Field by field: the transcription's `IntegState` carries no `PartialEq`, and the mover's state
+/// that holds a `Body` compares whole.
+impl PartialEq for Body {
+    fn eq(&self, o: &Self) -> bool {
+        let (a, b) = (&self.st, &o.st);
+        a.pos == b.pos
+            && a.flags == b.flags
+            && a.f58 == b.f58
+            && a.support == b.support
+            && a.f68 == b.f68
+            && a.f6c == b.f6c
+            && a.f78 == b.f78
+            && a.f7c == b.f7c
+            && a.f84 == b.f84
+            && a.fa0 == b.fa0
+            && a.radius == b.radius
+            && a.vmax_land == b.vmax_land
+            && a.vmax_swim == b.vmax_swim
+            && self.height == o.height
+            && self.floor == o.floor
+            && self.step_height == o.step_height
+            && self.player_driven == o.player_driven
+            && self.hover_rise == o.hover_rise
+            && self.support_pt == o.support_pt
+    }
 }
 
 /// What one [`resolve`] did, beyond the fields it wrote into [`Body`].
@@ -170,7 +199,7 @@ fn sweep(
         unit_flag2: false,
     };
     let before = (cache.cache_box.min, cache.cache_box.max);
-    let mut manifold = [Plane::default(); 5];
+    let mut manifold = [Plane::default(); MANIFOLD_PLANES];
     let (mut count, mut t, mut idx) = (0u32, 0.0f32, 0u32);
     let ok = earliest_contact(
         pos,
@@ -192,9 +221,7 @@ fn sweep(
     if (cache.cache_box.min, cache.cache_box.max) != before {
         *misses += 1;
     }
-    let mut seven = [Plane::default(); 7];
-    seven[..5].copy_from_slice(&manifold);
-    (ok, idx, t, count, seven)
+    (ok, idx, t, count, manifold)
 }
 
 /// `CMovement::ResolveDisplacement` (`0x634040`): resolves the displacement `disp` (WoW axes) over
@@ -383,7 +410,7 @@ pub fn resolve(
                 &[unit[0], unit[1], 0.0],
                 drop,
                 body.player_driven,
-                &IntegSeam::default(),
+                &mut IntegSeam::default(),
                 fall_sweep,
             );
             if body.st.flags & FALLING == 0 {
@@ -420,15 +447,12 @@ pub fn resolve(
             };
             let fall_land =
                 |dir: &[f32; 2], saved: &[f32; 2], drop_h: f32, pos: &[f32; 3]| -> u32 {
-                    // `0x635f80` on a copy of the state: it starts a fall (`0x7c61f0(0)`) and restores
-                    // what it saved, so the walk's own fields are untouched.
+                    // `0x635f80` on a copy of the state: it starts its fall (`0x7c61f0(0)`) itself
+                    // and restores what it saved, so the walk's own fields are untouched. Its sweeps
+                    // run with the started fall's flags.
                     let mut st = snapshot.st;
                     st.pos = *pos;
-                    st.flags = (st.flags & 0xfbdf_ffff) | FALLING;
-                    st.f78 = 0;
-                    st.f7c = st.pos[2];
-                    st.fa0 = 0.0;
-                    let sweep_flags = st.flags;
+                    let sweep_flags = (st.flags & 0xfbdf_ffff) | FALLING;
                     let fall_sweep = |p: &[f32; 3], d: &[f32; 3], dist: f32| -> SubstepSweep {
                         let mut m = misses.get();
                         let (ok, idx, t, count, manifold) = sweep(
@@ -455,13 +479,16 @@ pub fn resolve(
                             row: [0.0, 0.0],
                         }
                     };
+                    // `CalcDirection` (`0x7c5a20`) for the walk's facing: the heading the frame's
+                    // motion already gives `+0x68`, `+0x6c`.
+                    let rebuilt = [snapshot.st.f68, snapshot.st.f6c];
                     resolve_fall_land(
                         &mut st,
                         dir,
                         saved,
                         drop_h,
+                        rebuilt,
                         snapshot.player_driven,
-                        &IntegSeam::default(),
                         fall_sweep,
                     )
                 };

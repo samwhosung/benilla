@@ -3,7 +3,7 @@
 //! against the world.
 //!
 //! Taken from benilla-re's `crates/collision` (`benilla-re-collision`) at commit
-//! `79f470c1510ed2b9f7ed2d12f2b1123d7edbf11f`, where every function is difftested bit for bit
+//! `1a979718cd182cbf413a0992b806ab6d896da511`, where every function is difftested bit for bit
 //! against the exe; the cmath primitives it calls are in [`cmath`]. Change a function here only
 //! together with its benilla-re original, so the two stay one transcription.
 //!

@@ -153,3 +153,9 @@ pub fn fall_displacement_ms_transport(cm: &Cm, ms: u32, arg2: f32) -> f64 {
         disp + (f(arg2) - f(cm.field_7c))
     }
 }
+
+/// `CMovement::GetFallDrop` (`0x7c6140`, `systems/collision/falling.md#fall-distance`): `0x7c6110`
+/// at the mover's own height `+0x18`.
+pub fn fall_drop(cm: &Cm, ms: u32) -> f64 {
+    fall_displacement_ms_transport(cm, ms, cm.field_18)
+}

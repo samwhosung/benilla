@@ -1,12 +1,21 @@
 //! The airborne resolver loop (`systems/collision/airborne.md#airborne-resolver-loop`) and the
-//! fall-away probe (`systems/collision/walking.md#fall-away-lookahead`). The sweeps, the world
-//! query and the callees with effects outside the mover are passed in, and their calls are
-//! recorded.
+//! fall-away probe (`systems/collision/walking.md#fall-away-lookahead`). The sweeps and the world
+//! query are passed in.
+//!
+//! The callees run in place: `CMovement::RestartFallAtRest` (`0x633220`), the field stores of
+//! `CMovement::StartFalling2` (`0x7c61f0`), `CMovement::GetFallDrop` (`0x7c6140`) and the flag
+//! clear of `CMovement::StopFalling` (`0x7c6290`). `0x635f80` takes the direction the start's
+//! `CMovement::UpdateAnchors(0)` (`0x7c5cd0`) rebuilds as an argument. `IntegSeam` records the
+//! rest of a `StopFalling`. Not transcribed and not recorded: `0x635600`'s closing
+//! `UpdateAnchors(0)` (`0x635ae8`, which zeroes `+0x58`), `CMovement::SkipTime` (`0x615ae0`),
+//! `CMovement::ReportOpcode2ca` (`0x61a800`) and `CMovement::SetTransportFromSupport`
+//! (`0x6173b0`).
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 #![allow(clippy::too_many_arguments)]
 
-use crate::resolve_clip::HitRecord;
+use crate::gravity_fall::{fall_drop, Cm};
+use crate::resolve_clip::{HitRecord, MANIFOLD_PLANES};
 use crate::resolve_fallstep::fall_step;
 use crate::resolve_state::{ground_land_snap, LandSnapState};
 use crate::resolve_substep::{walk_slide_substep, SweepOut};
@@ -46,7 +55,7 @@ fn ftol_round(x: f64) -> i32 {
 }
 
 /// The mover fields `0x635600` reads and writes.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct IntegState {
     pub pos: [f32; 3],
     pub flags: u32,
@@ -63,17 +72,24 @@ pub struct IntegState {
     pub vmax_swim: f32,
 }
 
-/// The calls `0x635600` makes whose effects lie outside the mover, recorded in order.
+/// What `0x635600` reads from a callee that reaches outside `IntegState`, and what it leaves to the
+/// caller.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IntegSeam {
+    /// The result of `CMovement::ApplyLatchedDirections` (`0x61ab20`), read with the report set
+    /// once the fall has ended.
     pub not_falling_ret: u32,
+    /// `CMovement::StopFalling` (`0x7c6290`) ended the fall: the flags have lost 0x2000 and 0x4000
+    /// in place, and its `CMovement::UpdateAnchors(0)` (`0x7c5cd0`), then
+    /// `CMovement::UpdateCurrentSpeed(0)` (`0x7c5c20`), are the caller's.
+    pub stop_falling: bool,
 }
 
 /// What a sweep `0x632ba0` gives back.
 #[derive(Clone, Copy)]
 pub struct SubstepSweep {
     pub sweep: SweepOut,
-    pub manifold: [Plane; 7],
+    pub manifold: [Plane; MANIFOLD_PLANES],
     pub hit: HitRecord,
     pub row: [f32; 2],
 }
@@ -93,7 +109,7 @@ pub fn fall_integrator<F>(
     delta_in: [f32; 3],
     flag: i32,
     obj_pred: bool,
-    seam: &IntegSeam,
+    seam: &mut IntegSeam,
     mut sweep_fn: F,
 ) -> u32
 where
@@ -313,20 +329,14 @@ where
         st.f58 = st.f58.wrapping_sub(dmg);
         st.f78 = st.f78.wrapping_sub(dmg);
     }
-    // `CMovement::RestartFallAtRest` (`0x633220`) runs here when `do_landreset` is set and
-    // `CMovement::StopFalling` (`0x7c6290`) when `do_abort` is. Changed from benilla-re, where the
-    // caller supplies both: their effects on the mover's fields are applied here
-    // (`systems/collision/airborne.md#fall-latches`, `falling.md#landing`); the re-anchor and the
-    // speed update `0x7c6290` then runs are the mover's, outside this layer, and its caller sees
-    // the landing as 0x2000 cleared.
+    // From `0x6359f5`, on a head strike.
     if do_landreset {
-        st.fa0 = 0.0;
-        st.f78 = 0;
-        st.f7c = st.pos[2];
-        st.flags |= 0x4000;
+        restart_fall_at_rest(st);
     }
+    // `CMovement::StopFalling` (`0x7c6290`, from `0x635a00`), which acts only while 0x2000 is set.
     if do_abort && st.flags & 0x2000 != 0 {
         st.flags &= 0xffff_9fff;
+        seam.stop_falling = true;
     }
 
     let x = match fin_source {
@@ -375,15 +385,29 @@ where
     edi as u32
 }
 
+/// `CMovement::RestartFallAtRest` (`0x633220`, `systems/collision/airborne.md#fall-latches`):
+/// restarts the fall from rest at the current height and sets flag 0x4000.
+pub fn restart_fall_at_rest(st: &mut IntegState) {
+    st.fa0 = 0.0;
+    st.f78 = 0;
+    st.f7c = st.pos[2];
+    st.flags |= 0x4000;
+}
+
 /// `CMovement::ProbeFallAway` (`0x635f80`, `systems/collision/walking.md#fall-away-lookahead`):
 /// returns 1 when a simulated fall carries the mover a radius from start, within 10 degrees of dir.
+/// `rebuilt_dir` is the `+0x68`, `+0x6c` that `CMovementData::CalcDirection` (`0x7c5a20`, forced)
+/// gives for the mover's facing, pitch and flags; the fall's start reads it only when 0x2000 is
+/// clear. `sweep_fn` runs with the started fall's flags, `(flags & 0xfbdfffff) | 0x2000`. The two
+/// bits that mask clears reach nothing else `IntegState` holds: 0x200000 decides the `+0x70`,
+/// `+0x74` a `StopFalling` rebuilds, and `0x635f10` restores the flags.
 pub fn resolve_fall_land<F>(
     st: &mut IntegState,
     dir: &[f32; 2],
     saved: &[f32; 2],
     drop_height: f32,
+    rebuilt_dir: [f32; 2],
     obj_pred: bool,
-    seam: &IntegSeam,
     mut sweep_fn: F,
 ) -> u32
 where
@@ -392,26 +416,44 @@ where
     let h = f(drop_height) + f(BIAS_01);
     let v = (((h + h) * f(INV_G)).sqrt()) * f(THOUSAND);
     let ms = ftol_round(v);
+    let ebxu = ms as u32;
 
-    let snap = (st.f78, st.support, st.f68, st.f6c, st.flags, st.f84);
+    // `0x635ea0` saves these and `0x635f10` restores them; the position, `+0x7c` and `+0xa0` stay
+    // as the fall leaves them.
+    let snap = (st.f58, st.f78, st.support, st.f68, st.f6c, st.flags, st.f84);
 
-    // `D = 0x7c6140(T)`, the drop the fall just started (`0x7c61f0(0)`, by the caller) makes in
-    // T, and the step is `(+0x68, +0x6c, −D)` (`systems/collision/walking.md#fall-away-lookahead`).
-    // Changed from benilla-re, where D is a callee's result left out and the z passed is −0.0: a
-    // level glide that always clears a radius, so the probe certified every steep face.
-    let cm = crate::gravity_fall::Cm {
+    // `CMovement::StartFalling2(0)` (`0x7c61f0`, from `0x635ff7`). Its `UpdateAnchors(0)` comes
+    // first (`0x7c61f8`), while 0x2000 is the caller's: clear, `0x7c5a20` rebuilds the direction
+    // (`0x7c5a2c` to `0x7c5a36`). It also zeroes `+0x58` and rewrites `+0x5c` to `+0x64`, which
+    // nothing reads before `0x635f10`. Then the fall restarts at this height at speed 0.
+    if st.flags & 0x2000 == 0 {
+        st.f68 = rebuilt_dir[0];
+        st.f6c = rebuilt_dir[1];
+    }
+    st.f58 = 0;
+    st.flags = (st.flags & 0xfbdf_ffff) | 0x2000;
+    st.f78 = 0;
+    st.f7c = st.pos[2];
+    st.fa0 = 0.0;
+
+    // `CMovement::GetFallDrop(T)` (`0x7c6140`, from `0x635fff`), the drop of that fall in T; the
+    // step is (+0x68, +0x6c, −D), negated on the stack and stored once (`0x636014`, `0x636016`).
+    let cm = Cm {
         flags: st.flags,
-        fall_time_ms: ms as u32,
+        fall_time_ms: st.f78 as u32,
         fall_vel: st.fa0,
         field_18: st.pos[2],
         field_7c: st.f7c,
         terminal_land: st.vmax_land,
         terminal_swim: st.vmax_swim,
     };
-    let drop = crate::gravity_fall::fall_displacement_ms_transport(&cm, ms as u32, st.pos[2]);
-    let vvec = [st.f68, st.f6c, (-drop) as f32];
+    let vvec = [st.f68, st.f6c, (-fall_drop(&cm, ebxu)) as f32];
 
-    let ebxu = ms as u32;
+    // What a `StopFalling` in the loop leaves the caller, `0x7c5cd0(0)` and `0x7c5c20(0)`, writes
+    // `+0x44` to `+0x74` and `+0x84`. `0x635f10` restores all of it but `+0x70` and `+0x74`: 1 and
+    // 0 after a `StopFalling`, the start having cleared 0x200000 (`0x7c5933`), else as the start's
+    // `0x7c5cd0` leaves them.
+    let mut seam = IntegSeam::default();
     let mut edi: u32 = 0;
     if ebxu != 0 {
         loop {
@@ -419,7 +461,7 @@ where
                 break;
             }
             let dt = ebxu.wrapping_sub(edi) as i32;
-            let eax = fall_integrator(st, 0, dt, vvec, 0, obj_pred, seam, &mut sweep_fn);
+            let eax = fall_integrator(st, 0, dt, vvec, 0, obj_pred, &mut seam, &mut sweep_fn);
             edi = edi.wrapping_add(eax);
             if edi >= ebxu {
                 break;
@@ -427,7 +469,8 @@ where
         }
     }
 
-    let (s_f78, s_support, s_f68, s_f6c, s_flags, s_f84) = snap;
+    let (s_f58, s_f78, s_support, s_f68, s_f6c, s_flags, s_f84) = snap;
+    st.f58 = s_f58;
     st.f78 = s_f78;
     st.support = s_support;
     st.f68 = s_f68;

@@ -4,7 +4,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 #![allow(clippy::too_many_arguments)]
 
-use crate::resolve_clip::HitRecord;
+use crate::resolve_clip::{HitRecord, MANIFOLD_PLANES};
 use crate::resolve_slope::walkable_slope;
 use crate::resolve_toolkit::Plane;
 use crate::resolve_walk::{feature_classify, speed_select};
@@ -42,7 +42,7 @@ pub struct SweepRes {
     pub idx: u32,
     pub t: f32,
     pub count: u32,
-    pub manifold: [Plane; 7],
+    pub manifold: [Plane; MANIFOLD_PLANES],
 }
 
 /// `CMovement::ProbeStepUp` (`0x636100`, `systems/collision/walking.md#step-up-probe`): returns 2

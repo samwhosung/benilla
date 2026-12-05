@@ -17,6 +17,45 @@ const SKIN: f32 = f32::from_bits(0x3ab6_0b61);
 /// `[0x80dff0]`: −1/720.
 const NEG_SKIN: f32 = f32::from_bits(0xbab6_0b61);
 
+/// The contact planes a sweep's caller holds: every caller of `0x632ba0` and `0x632280` builds
+/// seven 16-byte planes (`0x632a45`, `0x634583`, `0x634690`, `0x6351de`, `0x636124`, `0x6367ef`;
+/// `systems/collision/sweep.md#contact-list-bound`).
+pub const MANIFOLD_PLANES: usize = 7;
+
+/// The band rule of `0x632280` and `0x632ba0` (`0x63235f`, `0x632e44`): a face reaching a facet
+/// at `t` resets the list, joins it within 1/720 of `best`, and moves to the front when nearer.
+///
+/// A finite sweep vector leads with at most six faces, so the list holds at most six. Under a
+/// length of +∞ all nine can lead, and the exe stores an eighth and a ninth plane past its caller's
+/// seven, into the caller's frame, which this does not model: it holds the seven, and a face that
+/// finds them full is not stored, leaves the count at seven and does not move to the front.
+fn band_insert(
+    manifold: &mut [Plane; MANIFOLD_PLANES],
+    count: &mut u32,
+    best: &mut f32,
+    t: f32,
+    plane: &Plane,
+) {
+    let mut stored = true;
+    if f(t) < f(*best) - f(SKIN) {
+        manifold[0] = *plane;
+        *count = 1;
+    } else if f(t) < f(*best) + f(SKIN) {
+        if (*count as usize) < MANIFOLD_PLANES {
+            manifold[*count as usize] = *plane;
+            *count += 1;
+        } else {
+            stored = false;
+        }
+    }
+    if f(t) < f(*best) {
+        *best = t;
+        if stored && *count > 1 {
+            manifold.swap(*count as usize - 1, 0);
+        }
+    }
+}
+
 /// A clip polygon: up to 15 vertices, the plane index each came from, and the count; 0xf4 bytes.
 #[derive(Clone)]
 pub struct ClipPoly {
@@ -503,7 +542,9 @@ pub fn per_face_toi(
             continue;
         }
 
-        if !(f(t) > f(*best)) && !f(t).is_nan() {
+        // `0x6327e2`: `test ah,0x41; jp` stores at or below `*best`; above or unordered, a NaN
+        // `*best` included, it skips.
+        if f(t) <= f(*best) {
             *best = t;
             *rec_idx = i as u32;
             committed = true;
@@ -513,7 +554,7 @@ pub fn per_face_toi(
 }
 
 /// `CMovement::FindBevelContacts` (`0x632280`,
-/// `systems/collision/contact.md#bevel-contacts-and-the-band`): collects the leading bevel faces
+/// `systems/collision/sweep.md#bevel-contacts-and-the-band`): collects the leading bevel faces
 /// that reach a facet first, within 1/720 of the nearest.
 #[allow(clippy::too_many_arguments)]
 pub fn candidate_collect(
@@ -524,12 +565,11 @@ pub fn candidate_collect(
     prism_planes: &[Plane; 9],
     prism_verts: &[[f32; 3]; 9],
     face_table: &[u8; 0x20],
-    manifold: &mut [Plane; 5],
+    manifold: &mut [Plane; MANIFOLD_PLANES],
     count: &mut u32,
     best: &mut f32,
     rec_idx: &mut u32,
 ) {
-    const SKIN_B: f32 = f32::from_bits(0x3ab6_0b61);
     for b in 0..4usize {
         let bevel = &prism_planes[5 + b];
 
@@ -560,19 +600,7 @@ pub fn candidate_collect(
             continue;
         }
 
-        if f(t) < f(*best) - f(SKIN_B) {
-            manifold[0] = *bevel;
-            *count = 1;
-        } else if f(t) < f(*best) + f(SKIN_B) {
-            manifold[*count as usize] = *bevel;
-            *count += 1;
-        }
-        if f(t) < f(*best) {
-            *best = t;
-            if *count > 1 {
-                manifold.swap(*count as usize - 1, 0);
-            }
-        }
+        band_insert(manifold, count, best, t, bevel);
     }
 }
 
@@ -650,7 +678,7 @@ pub fn static_overlap(
     true
 }
 
-/// `CMovement::MeasureHoverDrop` (`0x632a30`, `systems/collision/contact.md#hover-drop`): measures
+/// `CMovement::MeasureHoverDrop` (`0x632a30`, `systems/collision/sweep.md#hover-drop`): measures
 /// how far the volume can drop straight down within the drop passed in, 0 below 1/720.
 #[allow(clippy::too_many_arguments)]
 pub fn step_up_probe(
@@ -678,7 +706,7 @@ pub fn step_up_probe(
         *best = 0.0;
         return false;
     }
-    let mut manifold = [Plane::default(); 5];
+    let mut manifold = [Plane::default(); MANIFOLD_PLANES];
     let mut count = 0u32;
     let mut ridx_sink = 0u32;
     candidate_collect(
@@ -737,7 +765,7 @@ fn quad_edge_planes(verts: &[[f32; 3]; 9], idx: &[u8], extrude: &[f32; 3]) -> ([
     (out, true)
 }
 
-/// `CMovement::SweepVolume` (`0x632ba0`, `systems/collision/contact.md#earliest-contact-sweep`):
+/// `CMovement::SweepVolume` (`0x632ba0`, `systems/collision/sweep.md#earliest-contact-sweep`):
 /// returns the travel of the volume along a direction to its first contact, and the leading faces
 /// that touch.
 #[allow(clippy::too_many_arguments)]
@@ -753,7 +781,7 @@ pub fn earliest_contact(
     hits: &[HitRecord],
     world: &mut TraceWorld,
     face_table: &[u8; 0x20],
-    manifold: &mut [Plane; 5],
+    manifold: &mut [Plane; MANIFOLD_PLANES],
     count: &mut u32,
     out_t: &mut f32,
     rec_idx: &mut u32,
@@ -761,6 +789,8 @@ pub fn earliest_contact(
     const SKIN_D: f32 = f32::from_bits(0x3ab6_0b61);
     const THIRTY_SIXTH: f32 = f32::from_bits(0x3ce3_8e39);
     const THREE_Q: f32 = 0.75;
+    // `0x632bbc`: the list starts empty on every path.
+    *count = 0;
     if f(dist).abs() < DEGEN {
         *rec_idx = hits.len() as u32;
         *out_t = 0.0;
@@ -771,6 +801,8 @@ pub fn earliest_contact(
         h = (f(h) * f(THREE_Q)) as f32;
     }
 
+    // Only the prism takes the 1/36 floor (`0x632cba`); the bevels, the start of `best` and each
+    // face's cap take the length asked for (`0x632bc9`, `0x632d60`, `0x632e10`).
     let d = if !(f(dist) > f(THIRTY_SIXTH)) {
         THIRTY_SIXTH
     } else {
@@ -785,9 +817,6 @@ pub fn earliest_contact(
         return false;
     }
 
-    // Only the prism takes the 1/36 floor (`0x632cba`); the distance starts at, and each face is
-    // capped at, the length asked for (`systems/collision/contact.md#earliest-contact-sweep`,
-    // steps 7 and 8).
     *rec_idx = hits.len() as u32;
     let mut best = dist;
     candidate_collect(
@@ -811,19 +840,7 @@ pub fn earliest_contact(
         if !per_face_toi(hits, dir, &clip[..4], &planes[..], a, &mut t, rec_idx) {
             continue;
         }
-        if f(t) < f(best) - f(SKIN_D) {
-            manifold[0] = *axis;
-            *count = 1;
-        } else if f(t) < f(best) + f(SKIN_D) {
-            manifold[*count as usize] = *axis;
-            *count += 1;
-        }
-        if f(t) < f(best) {
-            best = t;
-            if *count > 1 {
-                manifold.swap(*count as usize - 1, 0);
-            }
-        }
+        band_insert(manifold, count, &mut best, t, axis);
     }
     *out_t = if f(best) < f(SKIN_D) { 0.0 } else { best };
     true

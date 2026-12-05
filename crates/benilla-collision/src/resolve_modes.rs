@@ -39,7 +39,7 @@ pub fn fall_mode_resolve<F>(
     dir: &[f32; 3],
     fall_dist: f32,
     obj_pred: bool,
-    seam: &IntegSeam,
+    seam: &mut IntegSeam,
     sweep_fn: F,
 ) -> u32
 where

@@ -47,7 +47,7 @@ fn sweep(facets: &[HitRecord], pos: [f32; 3], dir: [f32; 3], dist: f32) -> Sweep
         unit_flag1: false,
         unit_flag2: false,
     };
-    let mut manifold = [Plane::default(); 5];
+    let mut manifold = [Plane::default(); benilla_collision::resolve_clip::MANIFOLD_PLANES];
     let (mut count, mut t, mut hit) = (0u32, 0.0f32, 0u32);
     let ok = earliest_contact(
         &pos,

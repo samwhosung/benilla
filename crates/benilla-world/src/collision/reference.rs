@@ -274,7 +274,7 @@ mod tests {
             unit_flag1: false,
             unit_flag2: false,
         };
-        let mut manifold = [Plane::default(); 5];
+        let mut manifold = [Plane::default(); benilla_collision::resolve_clip::MANIFOLD_PLANES];
         let (mut count, mut t, mut hit) = (0u32, 0.0f32, 0u32);
         assert!(earliest_contact(
             &pos,
@@ -354,7 +354,7 @@ mod tests {
             unit_flag1: false,
             unit_flag2: false,
         };
-        let mut manifold = [Plane::default(); 5];
+        let mut manifold = [Plane::default(); benilla_collision::resolve_clip::MANIFOLD_PLANES];
         let (mut count, mut t, mut hit) = (0u32, 0.0f32, 0u32);
         assert!(earliest_contact(
             &[x, y, ground + 2.0],
