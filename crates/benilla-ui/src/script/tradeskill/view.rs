@@ -300,10 +300,14 @@ pub(crate) fn recipe_at(model: &Model, index: usize) -> Option<&TradeSkillRecipe
 }
 
 /// `GetFirstTradeSkill` (`0x5001c0`): the first displayed row with a spell id above 0, as an
-/// index, 0 when none (`0x5001d5`-`0x5001f6`).
+/// index, 0 when none (`0x5001d5`-`0x5001f6`). The displayed count can outrun the array, as a
+/// pass with a product record in flight shrinks the array but keeps the last sort's count
+/// (`0x4fcd58`); the reference reads its fixed buffer past the full count there, and this scans
+/// the rows that exist.
 pub(super) fn first_recipe_index(model: &Model) -> u32 {
-    rows(model)[..num_rows(model)]
+    rows(model)
         .iter()
+        .take(num_rows(model))
         .position(|r| matches!(r, Row::Entry(_)))
         .map_or(0, |p| (p + 1) as u32)
 }
