@@ -17,12 +17,12 @@
 //! holding no facet of the reference's own box is emptied, since the resolvers branch on an empty
 //! list.
 //!
-//! Not assembled yet: the free-move resolver (`0x634640`: swimming, flag 0x800, flying splines)
-//! and transport frames.
+//! The free-move resolver (`0x634640`: swimming, flag 0x800) runs over the world list alone
+//! (see its deviation). Not assembled yet: transport frames.
 
 use crate::resolve_clip::{earliest_contact, HitRecord, TraceWorld, PRISM_FACE_TABLE};
 use crate::resolve_integrator::{resolve_fall_land, IntegSeam, IntegState, SubstepSweep};
-use crate::resolve_modes::fall_mode_resolve;
+use crate::resolve_modes::{fall_mode_resolve, transport_mode_resolve, TransportSweep};
 use crate::resolve_multipass::SweepRes;
 use crate::resolve_query::swept_world_query;
 use crate::resolve_state::MaskSelectInput;
@@ -290,8 +290,47 @@ pub fn resolve(
         let hit_count = facets.len() as u32;
 
         let advanced: u32 = if flags & FREE_MOVE != 0 {
-            // The free-move resolver is not assembled: the caller keeps such movers.
-            remaining as u32
+            // `0x634640` along the full direction u, sliding on the world list.
+            //
+            // Deviation: the liquid list `0xc4e564` a swimmer also sweeps is empty, because the
+            // caller keeps a swimmer under the water's rest line itself (benilla's surface cap);
+            // a liquid pass therefore finds nothing and the move takes its whole length.
+            let snapshot = *body;
+            let facets_ref: &[HitRecord] = facets;
+            let misses = &mut out.cache_misses;
+            let mut dir = unit;
+            transport_mode_resolve(
+                &mut body.st.pos,
+                flags,
+                None,
+                true,
+                0,
+                false,
+                hit_count,
+                0,
+                remaining,
+                substep_dist,
+                &mut dir,
+                |pos, d, dist, liquid| {
+                    if liquid {
+                        return TransportSweep {
+                            contact: true,
+                            idx: 0,
+                            t: dist,
+                            hit_normal: [0.0; 3],
+                        };
+                    }
+                    let (ok, idx, t, _, _) = sweep(
+                        &snapshot, flags, pos, d, dist, facets_ref, &mut cache, misses,
+                    );
+                    TransportSweep {
+                        contact: ok,
+                        idx,
+                        t,
+                        hit_normal: facets_ref.get(idx as usize).map_or([0.0; 3], |h| h.normal),
+                    }
+                },
+            )
         } else if flags & FALLING != 0 {
             let snapshot = *body;
             let facets_ref: &[HitRecord] = facets;
@@ -472,4 +511,58 @@ pub fn resolve(
     }
     out.ms = consumed as u32;
     out
+}
+
+/// One sweep `0x632ba0` of the body from its position along the unit vector `dir` for `dist` over
+/// the facets `world` lists in the swept box, as the mover's probes ask it (a settle, a ground
+/// probe): `Some((travel, facet normal))` on a contact, `Some((dist, None))` with nothing met,
+/// `None` when the query cannot complete.
+pub fn sweep_body(
+    body: &Body,
+    dir: [f32; 3],
+    dist: f32,
+    world: &mut impl World,
+) -> Option<(f32, Option<[f32; 3]>)> {
+    let p = body.st.pos;
+    let (r, h) = (body.st.radius, body.height);
+    let end = [
+        p[0] + dir[0] * dist,
+        p[1] + dir[1] * dist,
+        p[2] + dir[2] * dist,
+    ];
+    let min = [
+        p[0].min(end[0]) - r - SKIN,
+        p[1].min(end[1]) - r - SKIN,
+        p[2].min(end[2]) - SKIN,
+    ];
+    let max = [
+        p[0].max(end[0]) + r + SKIN,
+        p[1].max(end[1]) + r + SKIN,
+        p[2].max(end[2]) + h + SKIN,
+    ];
+    let mut facets = Vec::new();
+    if !world.query((min, max), min, max, &mut facets) {
+        return None;
+    }
+    let mut cache = TraceWorld {
+        cache_box: Aabb { min, max },
+        solid: Vec::new(),
+        liquid: Vec::new(),
+        trace_ok: true,
+    };
+    let mut misses = 0;
+    let (ok, idx, t, _, _) = sweep(
+        body,
+        body.st.flags,
+        &p,
+        &dir,
+        dist,
+        &facets,
+        &mut cache,
+        &mut misses,
+    );
+    if !ok {
+        return None;
+    }
+    Some((t, facets.get(idx as usize).map(|f| f.normal)))
 }

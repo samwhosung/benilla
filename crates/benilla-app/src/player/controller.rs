@@ -352,7 +352,9 @@ pub(super) fn control(
     let mouse_motion = &pointer.0;
     let look_cfg = *pointer.1;
     let zoom_max = pointer.2.max;
-    let (move_speed, capsule, sample, ui_capture) = (
+    // The capsule stays in the system's inputs for the remote movers' shared resource; the local
+    // player moves on the reference body.
+    let (move_speed, _capsule, sample, ui_capture) = (
         &speed_capsule.0,
         &speed_capsule.1 .0,
         &speed_capsule.2,
@@ -893,7 +895,7 @@ pub(super) fn control(
         } = if breach {
             // Jump while swimming (`0x7c6230`): falls unconditionally, seeded about 14% over a land
             // jump, and streams as a normal jump.
-            swim::breach_step(&mut player, &time, &collide, capsule)
+            swim::breach_step(&mut player, &time, &collide)
         } else if swimming {
             // A swimmer is not falling (the swim bit and FALLING exclude each other, `0x7c61f0`):
             // the reference body's fall ends where the water takes the body.
@@ -903,7 +905,6 @@ pub(super) fn control(
                 &mut player,
                 &time,
                 &collide,
-                capsule,
                 world,
                 surface_y,
                 (move_fwd, move_right),

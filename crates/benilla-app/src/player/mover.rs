@@ -430,8 +430,9 @@ pub(super) fn step(
 }
 
 /// The reference mover's flags: FALLING, the steep-support bit, the falling-far latch, slow fall,
-/// hover.
+/// hover, swimming.
 const FALLING_BIT: u32 = 0x2000;
+const SWIMMING_BIT: u32 = 0x0020_0000;
 const STEEP_SUPPORT_BIT: u32 = 0x0400_0000;
 const FALLING_FAR_BIT: u32 = 0x4000;
 const SLOW_FALL_BIT: u32 = 0x2000_0000;
@@ -540,15 +541,92 @@ fn reference_cm(
 }
 
 /// `GetCurrentFallSpeed` (`0x7c5d70`): the arc's downward speed at the fall clock.
-fn reference_fall_speed(st: &benilla_collision::resolve_integrator::IntegState) -> f32 {
+pub(super) fn reference_fall_speed(st: &benilla_collision::resolve_integrator::IntegState) -> f32 {
     benilla_collision::gravity_fall::gravity_over_falltime(&reference_cm(st, st.f78 as u32))
+}
+
+/// `0x7c6140(+0x78 + ms)`: the drop the reference body's fall still has to make over `ms`.
+fn reference_fall_drop(st: &benilla_collision::resolve_integrator::IntegState, ms: i32) -> f32 {
+    let t = st.f78.wrapping_add(ms) as u32;
+    benilla_collision::gravity_fall::fall_displacement_ms_transport(
+        &reference_cm(st, t),
+        t,
+        st.pos[2],
+    ) as f32
+}
+
+/// The reference body's shape and limits for this frame, from the player's model.
+fn shape_reference_body(player: &mut Player) {
+    let body = &mut player.ref_body;
+    body.st.radius = player.collision_body.radius;
+    body.height = player.collision_height.0;
+    body.step_height = player.collision_body.step;
+    body.player_driven = true;
+    // `0x7c61b0`'s default hover rise.
+    body.hover_rise = HOVER_CLIMB_RATE;
+    body.st.vmax_land = TERMINAL_VELOCITY;
+    body.st.vmax_swim = FEATHER_TERMINAL_VELOCITY;
+    body.st.pos = benilla_assets::coords::bevy_to_wow(player.pos);
+}
+
+/// One swim stroke through the reference layer: `CMovement::ResolveDisplacement` (`0x634040`)
+/// with the swimming bit 0x200000, which dispatches to the free-move resolver (`0x634640`), over
+/// the stroke's velocity `vel` (Bevy) for this frame's whole milliseconds; writes `player.pos`.
+pub(super) fn resolve_swim(
+    player: &mut Player,
+    world: &benilla_world::collision::WorldCollision<'_, '_>,
+    dt: f32,
+    vel: Vec3,
+) {
+    use benilla_assets::coords::bevy_to_wow;
+    let total = dt * 1000.0 + player.ms_carry;
+    let ms = total.floor().max(0.0);
+    player.ms_carry = total - ms;
+    let ms = ms as i32;
+    shape_reference_body(player);
+    let body = &mut player.ref_body;
+    // A stroke's direction bit keeps `0x634100`'s gate open; an idle swimmer runs no substep.
+    body.st.flags = SWIMMING_BIT | if vel == Vec3::ZERO { 0 } else { 0x1 };
+    if ms == 0 || vel == Vec3::ZERO {
+        return;
+    }
+    let v = bevy_to_wow(vel);
+    let secs = ms as f32 / 1000.0;
+    let disp = [v[0] * secs, v[1] * secs, v[2] * secs];
+    let mut q = ReferenceWorld {
+        world,
+        mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS,
+        facets: Default::default(),
+        water: None,
+    };
+    let mut buf = Vec::new();
+    benilla_collision::assemble::resolve(body, disp, ms, &mut buf, &mut q, reference_fall_drop);
+    player.pos = wow_to_bevy(body.st.pos);
+}
+
+/// One sweep `0x632ba0` of the reference body straight down from the feet for `dist`: the travel
+/// and the facet normal (WoW axes, z up) it met, the travel `dist` with nothing met, or `None` when
+/// the world under the box is not loaded.
+pub(super) fn probe_down(
+    player: &mut Player,
+    world: &benilla_world::collision::WorldCollision<'_, '_>,
+    dist: f32,
+) -> Option<(f32, Option<[f32; 3]>)> {
+    shape_reference_body(player);
+    let mut q = ReferenceWorld {
+        world,
+        mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS,
+        facets: Default::default(),
+        water: None,
+    };
+    benilla_collision::assemble::sweep_body(&player.ref_body, [0.0, 0.0, -1.0], dist, &mut q)
 }
 
 /// One frame of the reference mover: the body's flags and arc set from the frame's commands, then
 /// `CMovement::ResolveDisplacement` (`0x634040`, [`benilla_collision::assemble::resolve`]) over the
 /// world, in whole milliseconds; writes `player.pos` and returns the resolution and the collider
 /// of the facet the walk ended on.
-fn resolve_reference(
+pub(super) fn resolve_reference(
     player: &mut Player,
     world: &benilla_world::collision::WorldCollision<'_, '_>,
     dt: f32,
@@ -564,16 +642,8 @@ fn resolve_reference(
     let falling = player.airborne_prev || launched || player.ref_body.st.flags & FALLING_BIT != 0;
     let horiz = bevy_to_wow(Vec3::new(player.horiz_vel.x, 0.0, player.horiz_vel.z));
     let speed = horiz[0].hypot(horiz[1]);
+    shape_reference_body(player);
     let body = &mut player.ref_body;
-    body.st.radius = player.collision_body.radius;
-    body.height = player.collision_height.0;
-    body.step_height = player.collision_body.step;
-    body.player_driven = true;
-    // `0x7c61b0`'s default hover rise.
-    body.hover_rise = HOVER_CLIMB_RATE;
-    body.st.vmax_land = TERMINAL_VELOCITY;
-    body.st.vmax_swim = FEATHER_TERMINAL_VELOCITY;
-    body.st.pos = bevy_to_wow(player.pos);
     let mut flags = body.st.flags & (STEEP_SUPPORT_BIT | FALLING_FAR_BIT);
     if speed > 0.0 {
         flags |= 0x1;
@@ -625,14 +695,8 @@ fn resolve_reference(
         water: water_floor,
     };
     let mut buf = Vec::new();
-    let r = benilla_collision::assemble::resolve(body, disp, ms, &mut buf, &mut q, |st, ms| {
-        let t = st.f78.wrapping_add(ms) as u32;
-        benilla_collision::gravity_fall::fall_displacement_ms_transport(
-            &reference_cm(st, t),
-            t,
-            st.pos[2],
-        ) as f32
-    });
+    let r =
+        benilla_collision::assemble::resolve(body, disp, ms, &mut buf, &mut q, reference_fall_drop);
     player.pos = wow_to_bevy(body.st.pos);
     let ground = r
         .ground_record
@@ -2416,6 +2480,53 @@ mod tests {
         assert!(
             (dropped - (SURFACE + HOVER_HEIGHT)).abs() < 1.0e-3,
             "a hovering water-walker dropped in from above stops on the hover line: {dropped}"
+        );
+    }
+
+    /// A swim stroke runs the reference body through the free-move resolver (`0x634640`): no
+    /// gravity, a dive stops on the lakebed and slides along it, and the probe under the feet
+    /// finds the bed as floor.
+    #[test]
+    fn a_swimmer_dives_onto_the_lakebed_and_slides_along_it() {
+        const BED: f32 = -3.0;
+        const FLAT: [(f32, f32); 2] = [(-20.0, BED), (20.0, BED)];
+        let (risen, dived, travelled, under) = world_from_profile(&FLAT)
+            .world_mut()
+            .run_system_once(|world: benilla_world::collision::WorldCollision| {
+                let dt = 1.0 / 60.0;
+                let mut riser = Player {
+                    pos: Vec3::new(0.0, -2.0, 0.0),
+                    ..Default::default()
+                };
+                for _ in 0..60 {
+                    resolve_swim(&mut riser, &world, dt, Vec3::new(0.0, 2.0, 0.0));
+                }
+                let mut diver = Player {
+                    pos: Vec3::new(-5.0, -1.0, 0.0),
+                    ..Default::default()
+                };
+                for _ in 0..90 {
+                    resolve_swim(&mut diver, &world, dt, Vec3::new(4.0, -4.0, 0.0));
+                }
+                let under = probe_down(&mut diver, &world, GROUND_PROBE).and_then(|(_, n)| n);
+                (riser.pos.y, diver.pos.y, diver.pos.x, under)
+            })
+            .unwrap();
+        assert!(
+            (risen - 0.0).abs() < 0.05,
+            "a stroke straight up rises at its speed, with no gravity: {risen}"
+        );
+        assert!(
+            (dived - BED).abs() < 0.01,
+            "the dive stops on the lakebed, not in it: {dived}"
+        );
+        assert!(
+            travelled > 0.0,
+            "after the bed stops the dive the stroke slides along it: x {travelled}"
+        );
+        assert!(
+            under.is_some_and(|n| n[2] >= GROUND_COS),
+            "the probe under the feet finds the bed as floor: {under:?}"
         );
     }
 
