@@ -169,10 +169,10 @@ pub fn spawn_model_entities(
         // variations independently, and a band scroll keeps step with the bones of the clip the
         // host plays. Without a host it shares and stays at the built seed.
         let stage1_moves = crate::doodad_anim::Stage1Loops::of(&sub.geometry).any();
-        let per_seq = crate::doodad_anim::UvLoops::of(sub)
-            .translation_only()
-            .follow_host()
-            || sub.rgb_seq.is_some();
+        // One read of the batch's UV loops serves the host key, the registration and the scan
+        // marker, so the three never judge different loops.
+        let loops = crate::doodad_anim::UvLoops::of(sub).translation_only();
+        let per_seq = loops.follow_host() || sub.rgb_seq.is_some();
         let seq_owner = per_seq.then_some(rig_root).flatten();
         let cutout = model_material(
             mat_cache,
@@ -429,7 +429,6 @@ pub fn spawn_model_entities(
         // Register both materials for the UV scroll of either stage (idempotent per material). A
         // per-sequence set replaces the shared loop when there is a host to read; a period-0 loop
         // is a constant the seed already wrote, so it stays out.
-        let loops = crate::doodad_anim::UvLoops::of(sub).translation_only();
         for id in [cutout.id(), blend.id()] {
             crate::doodad_anim::register_entity_uv(
                 uv_reg, anim_table, materials, id, &loops, seq_owner,
