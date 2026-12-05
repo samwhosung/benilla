@@ -69,8 +69,6 @@ pub(super) const GROUND_PROBE: f32 = 0.2;
 /// `0x6367b0` probes `travel · ratio + slack` below the moved body, plus the rise budget `H` only
 /// on a steep support (`0x4000000`, `0x636dfc`). The foot cone's waist (`0x631c0b`) shares it.
 pub(super) const STEP_SLOPE_RATIO: f32 = 1.849_399;
-/// The snap reach's fixed slack (yd), `[0x7ff9d0]` = 1/36.
-pub(super) const STEP_SNAP_SLACK: f32 = 0.027_777_8;
 /// The step-up rise ceiling (yd), the reference's `H`: `0x617430` returns `CMovement+0xb8`, the
 /// ratio `max(SCALE_X / CreatureModelScale, 1)`, which is 1.0 for the local player.
 pub(crate) const STEP_UP_HEIGHT: f32 = 1.0;
@@ -78,29 +76,9 @@ pub(crate) const STEP_UP_HEIGHT: f32 = 1.0;
 /// `0x5fa550`'s false leg of `0x617430`: a creature, a pet, or a charmed, possessed, feared,
 /// confused or rooted player.
 pub(crate) const CREATURE_STEP_UP_HEIGHT: f32 = 2.0;
-/// The step-up certify advance (yd), a floor under the frame's travel: the reference steps
-/// `max(H·tan50°, radius + 1/720)` into the face, 1.1918 yd at `H` = 1.0. The raised forward sweep
-/// is clipped by anything in the way, so the advance reaches only clear air.
-pub(super) const STEP_UP_ADVANCE: f32 = 1.191_753_6;
-/// The certify reach per yard of rise budget, `tan 50°` (`0x636147`-`0x636190`); a creature's 2.0
-/// reaches 2.38 yd.
-pub(super) const STEP_UP_ADVANCE_PER_YARD: f32 = STEP_UP_ADVANCE / STEP_UP_HEIGHT;
-/// The foot cone's height (yd). The reference's solid (`0x631440`) is a box over a cone whose
-/// bevels rise `radius · [0x80c740]` from a point at the foot, so an edge below this is ridden up
-/// the 61.6° skirt (`0x635c00`) and one above meets the box and takes the step-up. With the
-/// placeholder [`CAPSULE_RADIUS`] ours is 0.616 yd; a live human male's is 0.565, female's 0.385.
-pub(super) const FOOT_CONE_HEIGHT: f32 = CAPSULE_RADIUS * STEP_SLOPE_RATIO;
 /// The landing probe (yd): airborne, walk mode resumes only this close to the floor, so the arc
 /// ends where the slide contacts rather than [`GROUND_PROBE`] early.
 pub(super) const LAND_PROBE: f32 = 0.05;
-/// Stalled airborne frames (see [`WEDGE_STALL_RATIO`]) that count as resting wedged between two
-/// steep faces: the fall ends there, and nothing becomes walkable by it.
-pub(super) const WEDGE_STILL_FRAMES: u8 = 3;
-/// A frame stalls when its descent is under this fraction of gravity's intended `vel_y·dt` while
-/// falling faster than [`WEDGE_MIN_FALL`]: free fall achieves ~100%, a steep slide at least 75%.
-pub(super) const WEDGE_STALL_RATIO: f32 = 0.15;
-/// Fall speed (yd/s) before stalled frames count: a jump apex never qualifies, a wedge soon does.
-pub(super) const WEDGE_MIN_FALL: f32 = 1.0;
 /// The one-shot air nudge (yd/s) a standstill jump may steer by. The reference's is the live
 /// `min(walk, run)` (`0x7c4c90(1)`, `0x7c4d19`); this is the default walk speed, not the live one.
 pub(super) const AIR_NUDGE_SPEED: f32 = 2.5;
@@ -111,8 +89,6 @@ pub(super) const FALL_FAR_DROP: f32 = 0.111_11;
 /// The FALLINGFAR timer leg (s): a step-off fall (launch vz = 0) latches it after 500 ms airborne
 /// (`0x633240`, `0x1f4`), about 2.41 yd of free fall from rest.
 pub(super) const FALL_FAR_TIME: f32 = 0.5;
-/// Skin width (yd) kept between the capsule and geometry on casts.
-pub(super) const SKIN_WIDTH: f32 = 0.02;
 
 /// Seconds of stalled streaming before the post-snap hold gives up: the streamer pushes the
 /// deadline on while the world is stale or any load counter moves, so only a dead stream hits it.
@@ -427,11 +403,6 @@ pub(crate) struct Player {
     /// When the current airborne phase began (`Time::elapsed_secs`): the wire `fall_time`, and the
     /// take-off and landing edges that emit `MSG_MOVE_JUMP` and `MSG_MOVE_FALL_LAND`.
     pub(super) airborne_since: Option<f32>,
-    /// At rest wedged between steep faces: standing while a close down-probe still finds support,
-    /// until real ground, a jump or walking off into open air.
-    pub(super) wedged: bool,
-    /// Consecutive stalled airborne frames (see [`WEDGE_STALL_RATIO`]).
-    pub(super) wedge_still: u8,
     /// On a certified steep contact rather than a walkable floor, the reference's `0x4000000`:
     /// riding a low edge's foot cone up, or following a surface down off a ledge. Counts as
     /// standing, since the straight-down ground probe sees only the steep face; re-earned each
@@ -484,6 +455,16 @@ pub(crate) struct Player {
     /// own type, so `Player::default()` gives [`DEFAULT_COLLISION_HEIGHT`] rather than 0, which
     /// would swim on dry land.
     pub(crate) collision_height: crate::entities::CollisionHeight,
+    /// The driven body's half-width and step ratio (`CMovement+0xb0`, `+0xb8`), mirrored from its
+    /// [`crate::entities::CollisionBody`]: the reference mover's volume.
+    pub(crate) collision_body: crate::entities::CollisionBody,
+    /// The reference mover's own `CMovement` fields, kept across frames: the falling bit and the
+    /// steep-support bit with its anchor, the fall clock and arc, the locked heading
+    /// ([`super::mover::step`]).
+    pub(crate) ref_body: benilla_collision::assemble::Body,
+    /// The fraction of a millisecond the last frames left over: the resolver runs in whole
+    /// milliseconds, as the reference's tick does.
+    pub(crate) ms_carry: f32,
     /// The liquid surface over our feet as the last movement tick stored it (Bevy Y). The camera's
     /// water corridor reads this a frame late, as the reference's camera reads the tick's cache
     /// through the field accessor `0x670630`; the lag keeps its depth off a band edge.

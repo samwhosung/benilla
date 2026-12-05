@@ -10,13 +10,12 @@
 //! ([`cap_redirect`]). The way out through the top is the swim jump ([`breach_step`], `0x7c6230`);
 //! the way to rise is aiming up and swimming forward (`0x7c6f70`).
 
-use avian3d::prelude::*;
 use bevy::prelude::*;
 
 use benilla_world::world_point::{Subject, WorldPoint};
 
 use super::mover::Outcome;
-use super::{Player, CAPSULE_HEIGHT, GRAVITY, GROUND_COS, GROUND_PROBE, SKIN_WIDTH};
+use super::{Player, GRAVITY, GROUND_COS, GROUND_PROBE};
 use benilla_assets::coords::bevy_to_wow;
 
 /// Swim speed (yd/s), the stock `MOVE_SWIM` (vmangos `Unit.cpp:71`): the fallback until the
@@ -307,11 +306,12 @@ pub(super) fn breach_step(
     player: &mut Player,
     time: &Time,
     world: &benilla_world::collision::WorldCollision<'_, '_>,
-    capsule: &Collider,
 ) -> Outcome {
     player.vel_y = SWIM_JUMP_SPEED;
     // For the arc bookkeeping, or the jump tail sends `zspeed = 0` and observers see a step-off.
     player.launch_vz = SWIM_JUMP_SPEED;
+    // The reference body flies the leap's arc from here.
+    super::mover::start_reference_fall(player, SWIM_JUMP_SPEED, 0, player.pos.y);
     // The fresh arc's direction nibble seeds from the swim keys, as a ledge step-off's does.
     player.arc_dirs_set = player.horiz_vel.length_squared() > 0.0;
     player.knock_arc = false;
@@ -332,16 +332,10 @@ pub(super) fn breach_step(
             gated: true,
         };
     }
-    let half_h = Vec3::Y * (CAPSULE_HEIGHT * 0.5);
-    let out = world.slide_body(
-        capsule,
-        player.pos + half_h,
-        player.horiz_vel + Vec3::Y * player.vel_y,
-        time.delta(),
-        &MoveAndSlideConfig::default(),
-        |_hit| MoveAndSlideHitResponse::Accept,
-    );
-    player.pos = out.position - half_h;
+    // The leap's first frame through the reference body's fall (`0x635b00`), its vertical
+    // speed read back off the arc.
+    super::mover::resolve_reference(player, world, time.delta_secs(), false, None);
+    player.vel_y = -super::mover::reference_fall_speed(&player.ref_body.st);
     Outcome {
         held: false,
         grounded: false,
@@ -411,15 +405,12 @@ pub(super) fn swim_step(
     player: &mut Player,
     time: &Time,
     world: &benilla_world::collision::WorldCollision<'_, '_>,
-    capsule: &Collider,
     input_vel: Vec3,
     heading: Vec3,
     surface_y: Option<f32>,
     surface_at: impl Fn(Vec3) -> Option<f32>,
 ) -> SwimOutcome {
     let dt = time.delta_secs();
-    let half_h = Vec3::Y * (CAPSULE_HEIGHT * 0.5);
-    let center = player.pos + half_h;
 
     // Cap the upward velocity, not the position after the slide: a position clamp overrides the
     // lakebed's collision, so in the shallows the depth never drops below the leave threshold and
@@ -433,15 +424,8 @@ pub(super) fn swim_step(
     };
     let (vel, surface_pitch) = cap_redirect(input_vel, cap, heading);
 
-    let out = world.slide_body(
-        capsule,
-        center,
-        vel,
-        time.delta(),
-        &MoveAndSlideConfig::default(),
-        |_hit| MoveAndSlideHitResponse::Accept,
-    );
-    let mut c = out.position;
+    // The stroke through the reference body and the free-move resolver (`0x634640`).
+    super::mover::resolve_swim(player, world, dt, vel);
     // Satisfy the rest line, not only guard it: a swimmer mostly ends up above it by the surface
     // falling to meet them, and a river falling a tenth of a yard per yard sheds the 1/36-yd band
     // within a few frames, flapping the latch between swim and fall. The drop is swept, so a bank
@@ -449,23 +433,23 @@ pub(super) fn swim_step(
     // mover (`0x634100` test [esi+0x40],0x200f), and only under the rest line the cap reads, or GM
     // flight over a lake would drop onto the waterline.
     if surface_y.is_some() && input_vel != Vec3::ZERO {
-        if let Some(surface_now) = surface_at(c - half_h) {
-            let excess = settle_to_rest(c.y - half_h.y, surface_now, player.collision_height.0);
+        if let Some(surface_now) = surface_at(player.pos) {
+            let excess = settle_to_rest(player.pos.y, surface_now, player.collision_height.0);
             if excess > 0.0 {
-                let drop = world
-                    .cast_body(capsule, c, Vec3::NEG_Y * excess, SKIN_WIDTH)
-                    .map_or(excess, |h| h.distance.min(excess));
-                c.y -= drop;
+                // A query the world cannot answer yet holds the feet where they are.
+                let drop = super::mover::probe_down(player, world, excess)
+                    .map_or(0.0, |(t, _)| t.min(excess));
+                player.pos.y -= drop;
             }
         }
     }
-    player.pos = c - half_h;
     // Swim owns its vertical: a clean zero, so a fall out of the water starts from rest.
     player.vel_y = 0.0;
     player.horiz_vel = Vec3::new(vel.x, 0.0, vel.z);
 
-    let probe = world.cast_body(capsule, c, Vec3::NEG_Y * GROUND_PROBE, SKIN_WIDTH);
-    let grounded = probe.is_some_and(|h| h.normal1.y >= GROUND_COS);
+    let grounded = super::mover::probe_down(player, world, GROUND_PROBE)
+        .and_then(|(_, n)| n)
+        .is_some_and(|n| n[2] >= GROUND_COS);
     SwimOutcome {
         grounded,
         surface_pitch,
@@ -487,7 +471,6 @@ pub(super) fn drive_step(
     player: &mut Player,
     time: &Time,
     collide: &benilla_world::collision::WorldCollision<'_, '_>,
-    capsule: &Collider,
     world: &WorldPoint,
     surface_y: Option<f32>,
     basis: (Vec3, Vec3),
@@ -550,16 +533,9 @@ pub(super) fn drive_step(
     }
     // The level heading (`0x7c5a20`'s `h`): the facing turned by the direction keys.
     let heading = (basis.0 * swim_fwd + basis.1 * swim_side).normalize_or_zero();
-    let out = swim_step(
-        player,
-        time,
-        collide,
-        capsule,
-        stroke,
-        heading,
-        rest_line,
-        |feet| surface_over_feet(world, feet),
-    );
+    let out = swim_step(player, time, collide, stroke, heading, rest_line, |feet| {
+        surface_over_feet(world, feet)
+    });
     // After a surface redirect the pose and the wire show the travel pitch, while the raw aim
     // stays in `mover_pitch` so a nose-down dives at once.
     if let Some(p) = out.surface_pitch {

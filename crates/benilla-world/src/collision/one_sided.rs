@@ -9,11 +9,12 @@
 //! it, and every transform is a rotation. Convex colliders stay whole-shape, and camera and
 //! line-of-sight casts stay two-sided, as the reference's segment kernel is (`0x7c29f0`).
 //!
-//! Deviation: the slide, step and snap are avian's kinematic controller, with parry's edge-hit
-//! normals, not the reference's resolver, because pieces of that resolver grafted onto the
-//! controller left the mover in states the reference never reaches; only its face filters, the
-//! facing law and the backface band, are ported, the band on the reference's own volume standing
-//! at the capsule's feet ([`Band`]). A cast also reports the hit face's own normal, and every
+//! Deviation: for the remote dead-reckon and the creature path the slide, step and snap are
+//! avian's kinematic controller, with parry's edge-hit normals, not the reference's resolver; only
+//! its face filters, the facing law and the backface band, are ported, the band on the reference's
+//! own volume standing at the capsule's feet ([`Band`]), because the reference layer is assembled
+//! for the local mover first and these open-loop paths hold the server's pose. The local player
+//! resolves through the reference layer itself (`benilla-collision`, over [`super::reference`]). A cast also reports the hit face's own normal, and every
 //! class the reference takes from its face record reads it: the ground classify, the settle snap,
 //! the step trigger and the step-up's floor (`0x6334e6`, `0x636ecf`, `0x636592`), except on a
 //! shared edge ([`EDGE_TIE`]).
@@ -734,7 +735,7 @@ impl Band {
 }
 
 /// The local-frame box bounding a world AABB's eight corners.
-fn aabb_to_local(aabb: ColliderAabb, pos: Vec3, inv_rot: Quat) -> ParryAabb {
+pub(super) fn aabb_to_local(aabb: ColliderAabb, pos: Vec3, inv_rot: Quat) -> ParryAabb {
     let (mut mins, mut maxs) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
     for i in 0..8 {
         let corner = Vec3::new(

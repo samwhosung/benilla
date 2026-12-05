@@ -578,6 +578,13 @@ fn apply_self_move(
                 player.pos.y - (player.jump_zspeed * t - 0.5 * crate::player::GRAVITY * t * t);
             player.fall_far = player.move_flags & move_flags::FALLING_FAR != 0;
             player.airborne_dirs = player.move_flags & move_flags::ANY_MOVE;
+            // The reference mover flies the same arc on.
+            super::mover::start_reference_fall(
+                player,
+                player.jump_zspeed,
+                m.fall_time,
+                player.fall_start_y,
+            );
         }
         (true, false) => {
             // Ended by the server (`Unit.cpp:10073` strips `JUMPING|FALLINGFAR`), silently: the
@@ -585,17 +592,20 @@ fn apply_self_move(
             player.airborne_since = None;
             player.fall_far = false;
             player.vel_y = 0.0;
+            super::mover::stop_reference_fall(player);
         }
         (false, false) => {}
     }
-    player.wedged = false;
-    player.wedge_still = 0;
     // A teleport's apply, unlike a placing relay's, reloads a far destination (`0x6186b0` →
     // `0x617e90`), so the body waits for it as the ack's snap does.
     let (from, to) = deck_local.unwrap_or((from, player.pos));
     let now = time.elapsed_secs();
     if m.teleport && mark_world_reload(player, from, to, now) {
         hold_until_resident(player, now);
+    } else if m.teleport && !now_falling {
+        // A near teleport's arrival starts a fall from rest (`0x7c61e4` → `0x7c61c0`), which
+        // lands at once on a floor; a far one does so when the hold releases.
+        super::mover::start_reference_fall(player, 0.0, 0, player.pos.y);
     }
 }
 
@@ -693,7 +703,6 @@ mod session_end_tests {
         p.pos = Vec3::new(10.0, 20.0, 30.0);
         p.owes_worldport_ack = true;
         p.airborne_since = Some(4.0);
-        p.wedged = true;
         let mut lock = app.world_mut().resource_mut::<MoverLock>();
         lock.control_lost = true;
         lock.foreign_mover = Some(0xBB);
@@ -1219,7 +1228,7 @@ mod seat_tests {
                         Some((Vec3::new(-500.0, 0.0, 0.0), 0.0)),
                         Some(seat),
                     );
-                    super::super::ride::carry(&mut player, &mut cam, &transports, &index);
+                    super::super::ride::carry(&mut player, &mut cam, &transports, &index, None);
                     let ride = player
                         .ride
                         .as_ref()

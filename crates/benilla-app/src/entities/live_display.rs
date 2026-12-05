@@ -21,7 +21,9 @@ use bevy::prelude::*;
 
 use crate::net::{Guid, NetEntity, ObjectStore};
 
-use super::collision_height::{collision_height_for, CollisionHeight};
+use super::collision_height::{
+    collision_body_for, collision_height_for, CollisionBody, CollisionHeight,
+};
 use super::{Creatures, VisualAttached};
 
 /// The reference's scale-ease window: 2 s, cosine smoothstep (`0x614bbf`).
@@ -96,6 +98,7 @@ pub(super) fn refresh_live_display(
             &ObjectStore,
             &AppliedDisplay,
             Option<&CollisionHeight>,
+            Option<&CollisionBody>,
             &Transform,
         ),
         // A torn-down unit is freed, not rebuilt (`0x464920`).
@@ -140,7 +143,7 @@ pub(super) fn refresh_live_display(
             );
         }
     }
-    for (entity, guid, mut net, store, applied, height, tf) in &mut entities {
+    for (entity, guid, mut net, store, applied, height, body, tf) in &mut entities {
         // ── The display swap ─────────────────────────────────────────────────────────────────
         // A unit takes the row its update's rebuild resolved; only a unit's display is watched.
         if let Some(&(at, to)) = rebuilt.get(&entity) {
@@ -224,6 +227,12 @@ pub(super) fn refresh_live_display(
                 net.scale
             );
             commands.entity(entity).insert(h);
+        }
+        // The half-width and step ratio come from the same row but can change alone (two models
+        // of one collision height and different widths), so they are diffed on their own.
+        let b = collision_body_for(creatures.as_deref(), prism, net.scale);
+        if body != Some(&b) {
+            commands.entity(entity).insert(b);
         }
     }
 }

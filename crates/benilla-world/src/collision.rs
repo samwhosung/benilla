@@ -16,6 +16,7 @@ use bevy::ecs::system::ResMut;
 use bevy::math::{Dir3, Quat, Vec3};
 
 mod one_sided;
+pub mod reference;
 
 /// A body sweep's first hit: avian's hit data, whose `normal1` is the contact normal (at an edge or
 /// a vertex, the direction to the touched feature), and the hit face's own authored normal. The

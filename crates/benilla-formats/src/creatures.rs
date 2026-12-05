@@ -35,6 +35,8 @@ pub struct CreatureModel {
     pub blood_model: i32,
     /// `CreatureModelData.collisionHeight`, in raw model units.
     pub collision_height: f32,
+    /// `CreatureModelData.collisionWidth`, in raw model units.
+    pub collision_width: f32,
 }
 
 /// A character-model NPC's appearance, from `CreatureDisplayInfoExtra.dbc`. `skin` and `face` are
@@ -92,6 +94,8 @@ struct ModelRow {
     footprint_width: f32,
     /// `collisionHeight` (field 15), raw model units.
     collision_height: f32,
+    /// `collisionWidth` (field 14, record +0x38), raw model units.
+    collision_width: f32,
     /// `FoleyMaterialID` (field 10): the reference reads `[unit+0xb3c]+0x28`, field 10 of 16.
     foley_material: u32,
     /// `FootstepShakeSize`/`DeathThudShakeSize` (fields 11/12), `CameraShakes.dbc` ids; 0 = none.
@@ -281,6 +285,13 @@ impl CreatureCatalog {
         Some(self.models.get(&row.model_id)?.collision_height)
     }
 
+    /// `CreatureModelData.collisionWidth` (record +0x38): the mover's half-width `CMovement+0xb0`
+    /// is this × the prism scale × 0.5 (`0x60b270` → `0x6174b0`).
+    pub fn collision_width(&self, display_id: u32) -> Option<f32> {
+        let row = self.display.get(&display_id)?;
+        Some(self.models.get(&row.model_id)?.collision_width)
+    }
+
     /// A display's foley material (`Material.dbc`), the creature half of the footfall rustle:
     /// `0x623610` hands `[[unit+0xb3c]+0x28]` to `0x4584e0`, while a player reads its chest
     /// (`0x62fa30`). Every shipped row is 0, so an NPC's silent armor is the data, not a bug.
@@ -328,6 +339,7 @@ impl CreatureCatalog {
             blood_display: row.blood_level as i32,
             blood_model: model.blood,
             collision_height: model.collision_height,
+            collision_width: model.collision_width,
         })
     }
 
@@ -454,6 +466,7 @@ pub fn load_creature_catalog(chain: &mut Chain) -> Result<CreatureCatalog> {
                         footprint_length: f32_at(r, 7).unwrap_or(0.0),
                         footprint_width: f32_at(r, 8).unwrap_or(0.0),
                         collision_height: f32_at(r, 15).unwrap_or(0.0),
+                        collision_width: f32_at(r, 14).unwrap_or(0.0),
                         foley_material: u32_at(r, 10).unwrap_or(0),
                         footstep_shake: u32_at(r, 11).unwrap_or(0),
                         death_thud_shake: u32_at(r, 12).unwrap_or(0),
@@ -974,6 +987,24 @@ mod tests {
             .filter(|m| m.footstep_shake != 0)
             .count();
         assert_eq!(shakers, 25, "footstep-shake rows (schema alignment guard)");
+    }
+
+    #[test]
+    fn collision_width_is_a_plausible_body_width_for_every_race() {
+        // The column at record +0x38, the mover's half-width source (`0x60b270`): every playable
+        // race's display has one, between a gnome's and a tauren's.
+        let data = crate::wow_data_or_skip!();
+        let mut chain = crate::open_chain(&data).expect("open chain");
+        let cat = load_creature_catalog(&mut chain).expect("load creature catalog");
+        for display_id in [
+            49u32, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 1563, 1564, 1478, 1479,
+        ] {
+            let w = cat.collision_width(display_id).expect("collision width");
+            assert!(
+                (0.2..2.0).contains(&w),
+                "display {display_id}: collision width {w}"
+            );
+        }
     }
 
     #[test]

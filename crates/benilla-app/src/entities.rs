@@ -68,7 +68,7 @@ pub(crate) use scene_drawn::SceneDrawn;
 /// The per-unit collision height, the `h` the swim, wade, splash and foam depths are fractions of.
 mod collision_height;
 use collision_height::stamp_collision_heights;
-pub(crate) use collision_height::CollisionHeight;
+pub(crate) use collision_height::{CollisionBody, CollisionHeight};
 
 /// Spell missiles: the projectile a cast with a `Spell.dbc` Speed above 0 flies at each target.
 mod missile;
@@ -305,6 +305,11 @@ impl Creatures {
     /// A display's collision height in raw model units; [`CollisionHeight`] is the world value.
     pub(crate) fn collision_height(&self, display_id: u32) -> Option<f32> {
         self.catalog.collision_height(display_id)
+    }
+
+    /// A display's collision width in raw model units (`CreatureModelData` record +0x38).
+    pub(crate) fn collision_width(&self, display_id: u32) -> Option<f32> {
+        self.catalog.collision_width(display_id)
     }
 
     /// A display's footprint-decal parameters (yards, pre-scale); `None` leaves no prints.

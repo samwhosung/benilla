@@ -22,6 +22,8 @@ test-support = []
 [dependencies]
 avian3d = "0.6"
 benilla-assets = { path = "../benilla-assets", default-features = false }
+# The reference mover's resolution layer, fed by `collision::reference`.
+benilla-collision = { path = "../benilla-collision" }
 benilla-formats = { path = "../benilla-formats", default-features = false }
 # No `benilla-protocol`: the engine renders a world and does not speak the protocol.
 # For the portal audit, which re-parses a WMO group to check its decode against the file.
