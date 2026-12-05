@@ -7,10 +7,11 @@ use benilla_world::collision::BodyHit;
 use bevy::prelude::*;
 
 use super::{
-    move_trace, Player, CAPSULE_HEIGHT, FEATHER_TERMINAL_VELOCITY, FOOT_CONE_HEIGHT, GRAVITY,
-    GROUND_COS, GROUND_PROBE, HOVER_CLIMB_RATE, HOVER_HEIGHT, JUMP_SPEED, LAND_PROBE, SKIN_WIDTH,
-    STEP_SLOPE_RATIO, STEP_SNAP_SLACK, STEP_UP_ADVANCE_PER_YARD, STEP_UP_HEIGHT, TERMINAL_VELOCITY,
-    WATER_WALK_PITCH_FLOOR, WEDGE_MIN_FALL, WEDGE_STALL_RATIO, WEDGE_STILL_FRAMES,
+    move_trace, Player, CAPSULE_HEIGHT, CAPSULE_RADIUS, FEATHER_TERMINAL_VELOCITY,
+    FOOT_CONE_HEIGHT, GRAVITY, GROUND_COS, GROUND_PROBE, HOVER_CLIMB_RATE, HOVER_HEIGHT,
+    JUMP_SPEED, LAND_PROBE, SKIN_WIDTH, STEP_SLOPE_RATIO, STEP_SNAP_SLACK,
+    STEP_UP_ADVANCE_PER_YARD, STEP_UP_HEIGHT, TERMINAL_VELOCITY, WATER_WALK_PITCH_FLOOR,
+    WEDGE_MIN_FALL, WEDGE_STALL_RATIO, WEDGE_STILL_FRAMES,
 };
 
 /// The trace-mask arm `0x6315f0` as a predicate: the liquid surface [`step`] may stand on this
@@ -518,16 +519,42 @@ pub(crate) fn grounded_step(
     let speed = horiz_vel.length();
     let attempt = if speed > 1.0e-6 {
         let travel = speed * dt.as_secs_f32();
+        let dir = horiz_vel / speed;
         // The look-ahead is this frame's travel; the advance is the body's certify reach,
         // `rise · tan 50°`, or the travel when a long frame covers more.
-        step_up(
+        let far = step_up(
             &cast,
             center,
-            horiz_vel / speed,
+            dir,
             travel,
             travel.max(support.rise * STEP_UP_ADVANCE_PER_YARD),
             support.rise,
-        )
+        );
+        // An edge inside the foot cone is the skirt's to ride, which needs no certification in
+        // the reference (`0x635c00`); the far reach only stands in for it, and over a crest
+        // narrower than that reach it lands back at the floor's height and nets zero, or on a
+        // stair it settles on a steep cheek or riser beyond the first tread. Certify such an edge
+        // again at the reference's short reach, `radius + 1/720` (`0x636147`).
+        let low_edge = far
+            .contact
+            .is_some_and(|(p, _)| p.y - (center.y - CAPSULE_HEIGHT * 0.5) <= FOOT_CONE_HEIGHT);
+        if low_edge && !matches!(far.verdict, StepVerdict::Commit { .. }) {
+            let near = step_up(
+                &cast,
+                center,
+                dir,
+                travel,
+                travel.max(CAPSULE_RADIUS + 1.0 / 720.0),
+                support.rise,
+            );
+            if matches!(near.verdict, StepVerdict::Commit { .. }) {
+                near
+            } else {
+                far
+            }
+        } else {
+            far
+        }
     } else {
         StepAttempt {
             contact: None,
@@ -1852,6 +1879,47 @@ mod tests {
         assert!(foot_cone_ride(Vec3::new(-0.5, -0.866, 0.0).normalize(), v).is_none());
         // …and a face we are moving away from is not in the way at all.
         assert!(foot_cone_ride(Vec3::new(1.0, 0.0, 0.0), v).is_none());
+    }
+
+    #[test]
+    fn a_ridge_narrower_than_the_certify_reach_is_ridden() {
+        // Rut'theran's pier: a 0.17 yd plank edge, its top falling back to the deck within a yard,
+        // profiled from a `stup` scan at the spot. The 1.19 yd certify reach lands past the crest
+        // at a near-level `dy` and nets zero; the edge is inside the foot cone all the same.
+        const PROFILE: [(f32, f32); 5] = [
+            (-2.0, 0.0),
+            (0.30, 0.0),
+            (0.30, 0.17),
+            (1.25, 0.0),
+            (3.0, 0.0),
+        ];
+        let frames = walk_profile(world_from_profile(&PROFILE), 0.0, 6);
+        assert!(
+            frames.iter().any(|&(y, _, _, _)| y > 0.10),
+            "the body must get onto the ridge, not stand pressed against its edge: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn a_low_stair_whose_far_landing_is_steep_is_ridden() {
+        // Auberdine's house steps: a 0.17 yd riser, a short tread, a second riser, then a steep
+        // cheek, profiled from a `stup` scan at the spot. The 1.19 yd certify reach settles on the
+        // cheek and is refused as a steep floor; the first edge is inside the foot cone all the
+        // same.
+        const PROFILE: [(f32, f32); 7] = [
+            (-2.0, 0.0),
+            (0.30, 0.0),
+            (0.30, 0.17),
+            (0.90, 0.17),
+            (0.90, 0.37),
+            (1.10, 0.37),
+            (1.60, 1.20),
+        ];
+        let frames = walk_profile(world_from_profile(&PROFILE), 0.0, 6);
+        assert!(
+            frames.iter().any(|&(y, _, _, _)| y > 0.10),
+            "the body must get onto the first step, not stand pressed against it: {frames:?}"
+        );
     }
 
     #[test]
