@@ -574,13 +574,12 @@ pub fn spawn_model_entities(
                 .entity(entity)
                 .insert(crate::entity_shade::DoodadDefLit);
         }
-        // The scan marker, by the registration's own predicate, so `tick_anim_materials` visits
-        // only marked parts: a batch whose stage 1 alone scrolls is marked too, or its second
-        // texture sits at its seed. A batch whose colour alpha animates or dims gets its own
-        // sampler, which the visibility authority composes into the tag and the A ≤ 0 cull.
-        if crate::doodad_anim::UvLoops::of(sub)
-            .translation_only()
-            .animates()
+        // The scan marker, by the registration's own predicate on the same loops, so
+        // `tick_anim_materials` visits only marked parts: a batch whose stage 1 alone scrolls is
+        // marked too, or its second texture sits at its seed. A batch whose colour alpha animates
+        // or dims gets its own sampler, which the visibility authority composes into the tag and
+        // the A ≤ 0 cull.
+        if loops.animates()
             || sub.rgb_anim.as_ref().is_some_and(|a| a.period > 0.0)
             || seq_owner.is_some()
         {
