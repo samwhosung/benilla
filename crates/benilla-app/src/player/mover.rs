@@ -1,7 +1,7 @@
 //! The player's mover, one [`step`] a frame: the frame's commands (jump, knockback, air nudge,
 //! root, the settle hold, water walking) and the move itself through the reference's resolution
 //! layer (`benilla_collision::assemble`, `0x634040`) over the body's facets. The capsule walk below
-//! it ([`grounded_step`], [`airborne_step`]) moves the remote dead-reckon and the creature path.
+//! it ([`grounded_step`]) moves the creature path.
 
 use avian3d::prelude::*;
 use benilla_assets::coords::wow_to_bevy;
@@ -541,7 +541,7 @@ fn reference_cm(
 }
 
 /// `GetCurrentFallSpeed` (`0x7c5d70`): the arc's downward speed at the fall clock.
-pub(super) fn reference_fall_speed(st: &benilla_collision::resolve_integrator::IntegState) -> f32 {
+pub(crate) fn reference_fall_speed(st: &benilla_collision::resolve_integrator::IntegState) -> f32 {
     benilla_collision::gravity_fall::gravity_over_falltime(&reference_cm(st, st.f78 as u32))
 }
 
@@ -602,6 +602,31 @@ pub(super) fn resolve_swim(
     let mut buf = Vec::new();
     benilla_collision::assemble::resolve(body, disp, ms, &mut buf, &mut q, reference_fall_drop);
     player.pos = wow_to_bevy(body.st.pos);
+}
+
+/// `CMovement::ResolveDisplacement` (`0x634040`) for a mover other than the local player (a remote
+/// player's dead-reckoned step): `body` already holds its pose, flags and motion; `water` is the
+/// liquid surface (WoW z) a water-walker stands on.
+pub(crate) fn resolve_body(
+    body: &mut benilla_collision::assemble::Body,
+    world: &benilla_world::collision::WorldCollision<'_, '_>,
+    disp: [f32; 3],
+    ms: i32,
+    water: Option<f32>,
+) -> benilla_collision::assemble::Resolution {
+    let mut q = ReferenceWorld {
+        world,
+        mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS
+            | if water.is_some() {
+                benilla_world::collision::WorldCollision::WATER_WALK_CLASS
+            } else {
+                0
+            },
+        facets: Default::default(),
+        water,
+    };
+    let mut buf = Vec::new();
+    benilla_collision::assemble::resolve(body, disp, ms, &mut buf, &mut q, reference_fall_drop)
 }
 
 /// One sweep `0x632ba0` of the reference body straight down from the feet for `dist`: the travel
@@ -990,33 +1015,6 @@ pub(crate) fn fall_step(v0: f32, dt: f32, terminal: f32) -> (f32, f32) {
     (-terminal, displacement / dt)
 }
 
-/// One airborne step against the world: the arc's slide alone, with steep faces sheared
-/// ([`steep_contact_shear`]); gravity owns the height and the next ground probe the landing.
-/// Shared with the remote dead-reckon's arcs ([`crate::net::motion::remote`]).
-pub(crate) fn airborne_step(
-    world: &benilla_world::collision::WorldCollision<'_, '_>,
-    capsule: &Collider,
-    center: Vec3,
-    velocity: Vec3,
-    dt: std::time::Duration,
-) -> Vec3 {
-    world
-        .slide_mover(
-            capsule,
-            center,
-            velocity,
-            dt,
-            &MoveAndSlideConfig::default(),
-            |hit| {
-                if let Some(followed) = steep_contact_shear(**hit.normal, *hit.velocity) {
-                    *hit.velocity = followed;
-                }
-                MoveAndSlideHitResponse::Accept
-            },
-        )
-        .position
-}
-
 /// The overhang line, just below zero: an axis-aligned wall's normal has `y = ±0` by rounding, and
 /// both signs must read as a wall.
 const OVERHANG_EPS: f32 = -1.0e-4;
@@ -1225,14 +1223,6 @@ pub(crate) fn step_up(
 
 #[cfg(test)]
 mod tests {
-
-    /// The capsule walk's old wedge-rest thresholds, which its descent must stay clear of: a
-    /// frame stalls under 15% of gravity's intended drop while falling faster than 1 yd/s, and
-    /// three such frames read as resting wedged. The player mover no longer has a wedge rest; the
-    /// remote mover's capsule descent is still held to it.
-    const WEDGE_STILL_FRAMES: u8 = 3;
-    const WEDGE_STALL_RATIO: f32 = 0.15;
-    const WEDGE_MIN_FALL: f32 = 1.0;
 
     /// [`frame`] for the other test modules.
     pub(super) fn frame_for_tests(
@@ -3193,108 +3183,6 @@ mod tests {
         assert!(
             (stopped - line).abs() < 1.0e-4,
             "and stopping is not a rise, because nothing was lost: {stopped}"
-        );
-    }
-
-    /// An Elwynn hillside out of flat ground, a 55° face (`ny = +0.574`, read at WoW
-    /// `(-9236.8, -341.9, 101.6)`), too steep to stand on anywhere.
-    fn world_with_steep_hillside() -> App {
-        const P: [(f32, f32); 3] = [(-3.0, 0.0), (0.0, 0.0), (2.5, 3.570)];
-        world_from_profile(&P)
-    }
-
-    /// One airborne frame's readings: `(feet height, vertical velocity, fraction of the descent
-    /// gravity intended that the frame actually achieved)`.
-    type AirRow = (f32, f32, f32);
-
-    /// Jump from `start_feet`, flying the bare arc through [`airborne_step`] at a run along `dir`.
-    fn jump_into(mut world: App, start_feet: Vec3, dir: Vec3, frames: usize) -> Vec<AirRow> {
-        world
-            .world_mut()
-            .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
-                let dt = std::time::Duration::from_secs_f32(TRAVEL_60FPS / 7.0);
-                let secs = dt.as_secs_f32();
-                let mut center = start_feet + Vec3::Y * (CAPSULE_HEIGHT * 0.5);
-                let mut vel_y = JUMP_SPEED;
-                (0..frames)
-                    .map(|_| {
-                        vel_y = (vel_y - GRAVITY * secs).max(-TERMINAL_VELOCITY);
-                        let before = center.y;
-                        center = airborne_step(
-                            &world,
-                            &capsule,
-                            center,
-                            dir * 7.0 + Vec3::Y * vel_y,
-                            dt,
-                        );
-                        let intent = vel_y * secs;
-                        let achieved = center.y - before;
-                        // Only a descent has a stall to measure; a rise reports 1.0.
-                        let frac = if intent < 0.0 { achieved / intent } else { 1.0 };
-                        (center.y - CAPSULE_HEIGHT * 0.5, vel_y, frac)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap()
-    }
-
-    #[test]
-    fn a_jump_into_a_steep_hillside_banks_no_height() {
-        let arc = jump_into(
-            world_with_steep_hillside(),
-            Vec3::new(-0.6, 0.0, 0.0),
-            Vec3::X,
-            150,
-        );
-        let peak = arc.iter().map(|r| r.0).fold(f32::MIN, f32::max);
-        let end = arc.last().unwrap().0;
-        assert!(
-            peak > 1.0,
-            "the jump must actually leave the ground: {peak:.3}"
-        );
-        assert!(
-            end < 0.05,
-            "the arc must end back at the foot of the slope, not banked part-way up it: \
-             ended at {end:.3} (peak {peak:.3})"
-        );
-        // Nor may the descent stall into a wedge rest, which would stand the body up part-way.
-        let (mut run, mut worst_run) = (0u8, 0u8);
-        for r in arc.iter().filter(|r| r.0 > 0.2) {
-            run = if r.1 < -WEDGE_MIN_FALL && r.2 < WEDGE_STALL_RATIO {
-                run + 1
-            } else {
-                0
-            };
-            worst_run = worst_run.max(run);
-        }
-        assert!(
-            worst_run < WEDGE_STILL_FRAMES,
-            "the descent must never stall long enough to read as a wedge rest: \
-             {worst_run} consecutive stalled frames"
-        );
-    }
-
-    #[test]
-    fn a_steep_face_never_cancels_a_fall() {
-        // A plane clip turns a run into the hill into lift (`v'.y - v.y = -(v·n)·n.y`), which all
-        // but cancels a fall against a 55° face.
-        let arc = jump_into(
-            world_with_steep_hillside(),
-            Vec3::new(-0.6, 0.0, 0.0),
-            Vec3::X,
-            150,
-        );
-        // Only frames clear of the flat ground, which the bare arc has no ground probe to stand on.
-        let worst = arc
-            .iter()
-            .filter(|r| r.1 < -WEDGE_MIN_FALL && r.0 > 0.2)
-            .map(|r| r.2)
-            .fold(f32::MAX, f32::min);
-        assert!(
-            worst > 0.98,
-            "a falling frame against the face keeps ALL of its descent — the reference's response \
-             is horizontal only: worst was {worst:.2} of intent"
         );
     }
 
