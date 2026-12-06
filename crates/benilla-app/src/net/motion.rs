@@ -27,7 +27,7 @@ pub(in crate::net) use remote::{
     apply_move, arrival_snap, catch_up, trace_relay, MoverWorld, RelayOutcome,
 };
 pub(super) use remote::{drain_pending_moves, extrapolate_remote_units};
-pub(crate) use remote::{FallHeight, MoveTick, RemoteMotion};
+pub(crate) use remote::{FallHeight, MoveTick, RemoteBody, RemoteMotion};
 pub(crate) use spline::grounded_y;
 pub(super) use spline::{
     create_spline, far_stop, ground_clamp_creatures, mark_swimming_creatures, monster_move_spline,

@@ -826,6 +826,29 @@ pub(in crate::net) fn fall_arc_step(
     }
 }
 
+#[cfg(test)]
+impl RemoteMotion {
+    /// A mover standing at `wow_pos` with no motion bits and no packets queued, for other
+    /// modules' tests.
+    pub(crate) fn standing_for_test(wow_pos: [f32; 3]) -> Self {
+        Self {
+            wow_pos,
+            orientation: 0.0,
+            flags: 0,
+            pitch: 0.0,
+            speed: 0.0,
+            vertical_velocity: 0.0,
+            jump_xy_vel: [0.0; 2],
+            fall_start: None,
+            pending: std::collections::VecDeque::new(),
+            relay: RelayChain::default(),
+            last_apply_ms: 0.0,
+            last_apply_pos: wow_pos,
+            fired_at_ms: None,
+        }
+    }
+}
+
 impl RemoteMotion {
     /// Whether a scheduled move applies at arrival: due by the movement clock the last tick
     /// stamped ([`MoveTick`]), and the queue empty. The due test (`@0x618dd2`) reads that clock,

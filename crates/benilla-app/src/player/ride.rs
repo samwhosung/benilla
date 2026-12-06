@@ -40,11 +40,7 @@ pub(super) fn carry(
                 own.push(entity);
                 let want = (world_pos - from).length();
                 if let Some(t) = super::mover::carrier_push(player, world, from, world_pos, &own) {
-                    // Deviation: a contact at the start of the sweep (travel under 1/720 yd) does
-                    // not push, where the reference stops the rider there, because benilla's
-                    // world can overlap a deck at its berth (a pier's collision through a docked
-                    // boat's rail), which would push the rider off on every frame of the docking.
-                    if t > 1.0 / 720.0 && t + 1.0e-4 < want {
+                    if super::mover::carrier_stops(t, want) {
                         world_pos = from + (world_pos - from).normalize_or_zero() * t;
                         pushed_off = true;
                         benilla_assets::trace::line(

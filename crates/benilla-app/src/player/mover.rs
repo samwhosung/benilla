@@ -648,15 +648,36 @@ pub(super) fn carrier_push(
     deck: &[Entity],
 ) -> Option<f32> {
     use benilla_assets::coords::bevy_to_wow;
-    let delta = bevy_to_wow(to - from);
-    let dist = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
-    if dist < 1.0e-6 {
-        return Some(dist);
-    }
     let player_pos = player.pos;
     player.pos = from;
     shape_reference_body(player);
     player.pos = player_pos;
+    carrier_sweep(
+        &player.ref_body,
+        world,
+        bevy_to_wow(from),
+        bevy_to_wow(to),
+        deck,
+    )
+}
+
+/// The carrier push's sweep (`0x6343b0`) for any carried body: `body`'s volume from `from` to
+/// `to` (WoW axes) against the world without the transport's colliders `deck`. The travel allowed,
+/// `None` when the world under the box is not loaded.
+pub(crate) fn carrier_sweep(
+    body: &benilla_collision::assemble::Body,
+    world: &benilla_world::collision::WorldCollision<'_, '_>,
+    from: [f32; 3],
+    to: [f32; 3],
+    deck: &[Entity],
+) -> Option<f32> {
+    let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let dist = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+    if dist < 1.0e-6 {
+        return Some(dist);
+    }
+    let mut swept = *body;
+    swept.st.pos = from;
     let mut q = ReferenceWorld {
         world,
         mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS,
@@ -665,7 +686,17 @@ pub(super) fn carrier_push(
         excluded: deck.to_vec(),
     };
     let u = [delta[0] / dist, delta[1] / dist, delta[2] / dist];
-    benilla_collision::assemble::sweep_body(&player.ref_body, u, dist, &mut q).map(|(t, _)| t)
+    benilla_collision::assemble::sweep_body(&swept, u, dist, &mut q).map(|(t, _)| t)
+}
+
+/// Whether a carrier push that allowed `t` of the deck's `want` yd stops the rider.
+///
+/// Deviation: a contact at the start of the sweep (travel under 1/720 yd) does not push, where the
+/// reference stops the rider there, because benilla's world can overlap a deck at its berth (a
+/// pier's collision through a docked boat's rail), which would push the rider off on every frame
+/// of the docking.
+pub(crate) fn carrier_stops(t: f32, want: f32) -> bool {
+    t > 1.0 / 720.0 && t + 1.0e-4 < want
 }
 
 /// One sweep `0x632ba0` of the reference body straight down from the feet for `dist`: the travel
