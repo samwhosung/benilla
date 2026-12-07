@@ -57,6 +57,7 @@ impl PluginGroup for WorldPlugins {
             // The skin palette: every rig's joint matrices, skinned in `wow_model.wgsl` in place of
             // Bevy's `SkinnedMesh`.
             .add(crate::rig_palette::plugin)
+            .add(crate::rig_release::plugin)
             // The rig machinery the palette reads: pose evaluation, composition and the global
             // sequences; the game decides which clip plays.
             .add(crate::rig_anim::plugin)

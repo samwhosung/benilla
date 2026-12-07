@@ -263,8 +263,8 @@ const HEAL_MIN_BONES: u32 = 512;
 /// Rebuilds per frame, so a starved stream-in burst heals over a second or two, not in one spike.
 const HEAL_PER_FRAME: usize = 2;
 
-/// Rebuild units whose attach was denied a palette rig (`RigStarved`), which otherwise stay at bind
-/// pose: the display swap's teardown, fade-skipped; a table full again re-marks them.
+/// Rebuild drawn units whose attach was denied a palette rig (`RigStarved`), which otherwise stay at
+/// bind pose: the display swap's teardown, fade-skipped; a table full again re-marks them.
 #[allow(clippy::type_complexity)] // one query's two-marker filter
 pub(super) fn heal_rig_starved(
     mut commands: Commands,
@@ -275,6 +275,9 @@ pub(super) fn heal_rig_starved(
             With<benilla_world::rig_palette::RigStarved>,
             With<VisualAttached>,
             Without<benilla_world::model_fade::DespawnFade>,
+            // A parked body is neither drawn nor animated (`0x683dd0`): it heals when it wakes,
+            // not into a table that would release it again.
+            Without<benilla_world::rig_anim::AnimParked>,
         ),
     >,
     mut fx: super::spell_fx::RebuildFx,

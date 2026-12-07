@@ -944,6 +944,7 @@ fn census_rig_palettes(
         Has<crate::world_unit::WorldUnit>,
     )>,
     probes: Res<crate::lighting::PropProbes>,
+    released: Query<(), With<crate::rig_release::RigReleased>>,
     mut palettes: ResMut<RigPalettes>,
     mut next: Local<f32>,
 ) {
@@ -985,7 +986,7 @@ fn census_rig_palettes(
         "[rig-census] slots={s}/{} bones={b}/{MAX_PALETTE_BONES} peak={ps}/{pb} | \
          doodad={}({}) parked={}({}) unit={}({}) other={}({}) | \
          bones/slot ≤2:{} 3-4:{} 5-8:{} 9-16:{} 17-32:{} 33+:{} | \
-         denied +{denied} | probes {p_live}/{p_peak} of {}",
+         denied +{denied} | released {} | probes {p_live}/{p_peak} of {}",
         RIG_SLOT_CAPACITY,
         doodad.0,
         doodad.1,
@@ -1001,6 +1002,7 @@ fn census_rig_palettes(
         hist[3],
         hist[4],
         hist[5],
+        crate::rig_release::released_count(&released),
         crate::lighting::MAX_PROP_PROBES,
     );
 }

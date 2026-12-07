@@ -497,7 +497,7 @@ fn blend_lambda(t: f32) -> f32 {
 /// to the arm's shared-clock phase. Runs before [`AnimationSystems`], so the seek lands the same
 /// frame.
 #[allow(clippy::type_complexity)] // one Bevy system's full input set
-fn gate_doodad_anim(
+pub(crate) fn gate_doodad_anim(
     time: Res<Time>,
     mut hosts: Query<(
         Entity,

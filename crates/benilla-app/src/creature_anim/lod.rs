@@ -137,7 +137,13 @@ pub(super) fn gate_rig_animation(
 
 /// Register [`gate_rig_animation`] before the frame's pose evaluation.
 pub(super) fn plugin(app: &mut App) {
-    app.add_systems(PostUpdate, gate_rig_animation.before(AnimationSystems));
+    // Before the rig release, so a wake re-claims its palette rig the same frame.
+    app.add_systems(
+        PostUpdate,
+        gate_rig_animation
+            .before(AnimationSystems)
+            .before(benilla_world::rig_release::RigReleaseSystems),
+    );
 }
 
 #[cfg(test)]

@@ -108,7 +108,7 @@ fn demote_lazy_rig(
             continue;
         };
         mesh.0 = twin.stat.clone();
-        tag.0 = crate::mesh_tag::without_rig(tag.0, probe);
+        tag.0 = crate::mesh_tag::without_rig(tag.0, Some(probe));
     }
     // A host despawned this frame already freed its slot; `entity(root)` would panic.
     commands.queue(move |world: &mut bevy::ecs::world::World| {

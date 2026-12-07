@@ -209,6 +209,12 @@ impl InteriorLit {
 
     /// The probe-table slot of the Bake law, `None` on any other. A slotted part's tag has no room
     /// for it, so `rig_palette` publishes it on the part's rig slot.
+    /// Puts a part on the Bake law of `probe`, as the classifier would.
+    #[cfg(test)]
+    pub(crate) fn set_bake_for_tests(&mut self, probe: u16) {
+        self.applied = Some(AppliedLaw::Bake(probe));
+    }
+
     pub(crate) fn bake_probe(&self) -> Option<u16> {
         match self.applied {
             Some(AppliedLaw::Bake(slot)) => Some(slot),

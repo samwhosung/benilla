@@ -157,16 +157,22 @@ pub(crate) fn static_probe_of(tag: u32) -> u16 {
     ((tag & PROBE_MASK) >> PROBE_SHIFT) as u16
 }
 
-/// The lazy-rig promote: a slotless tag takes `slot`, keeping its flags and alpha. Its payload
-/// does not fit beside the slot, so the caller moves its probe ([`static_probe_of`]) to the slot.
+/// A slot's claim (the lazy doodad promote, a unit's re-claim): the tag takes `slot`, keeping its
+/// flags, alpha and bits 6..=13, an exterior part's shade byte. A probe payload does not fit
+/// beside the slot, so the caller moves it ([`static_probe_of`]) to the slot; its low byte left
+/// in 6..=13 is unread, as the shader takes no shade on an interior material.
 pub(crate) fn with_rig(tag: u32, slot: u16) -> u32 {
-    (tag & (HIGHLIGHT_BIT | INTERIOR_FOG_BIT | ALPHA_MASK)) | rig_bits(slot)
+    (tag & (HIGHLIGHT_BIT | INTERIOR_FOG_BIT | ALPHA_MASK | SHADE_MASK)) | rig_bits(slot)
 }
 
-/// The lazy-rig demote, [`with_rig`]'s inverse: the slot leaves and `probe`, which the slot
-/// carried, returns to bits 6..=18.
-pub(crate) fn without_rig(tag: u32, probe: u16) -> u32 {
-    (tag & (HIGHLIGHT_BIT | INTERIOR_FOG_BIT | ALPHA_MASK)) | (u32::from(probe) << PROBE_SHIFT)
+/// A slot's release, [`with_rig`]'s inverse: `Some(probe)`, which the slot carried, returns to
+/// bits 6..=18; `None` (an exterior part) keeps the shade byte.
+pub(crate) fn without_rig(tag: u32, probe: Option<u16>) -> u32 {
+    let kept = tag & (HIGHLIGHT_BIT | INTERIOR_FOG_BIT | ALPHA_MASK);
+    match probe {
+        Some(probe) => kept | (u32::from(probe) << PROBE_SHIFT),
+        None => kept | (tag & SHADE_MASK),
+    }
 }
 
 /// A fade alpha as tag bits; a zero or negative alpha writes `1` (1/63), since a `0` tag is the
@@ -376,10 +382,17 @@ mod tests {
             rigged & (HIGHLIGHT_BIT | INTERIOR_FOG_BIT),
             HIGHLIGHT_BIT | INTERIOR_FOG_BIT
         );
-        assert_eq!(without_rig(rigged, probe), spawn);
+        assert_eq!(without_rig(rigged, Some(probe)), spawn);
         // An exterior static's payload is 0 both ways.
         let ext_static = alpha_bits(1.0);
-        assert_eq!(without_rig(with_rig(ext_static, 40), 0), ext_static);
+        assert_eq!(without_rig(with_rig(ext_static, 40), Some(0)), ext_static);
+        // An exterior unit keeps its MCSH shade byte across a release and a re-claim.
+        let shaded = with_shade(rig_bits(4100) | alpha_bits(0.5), 191, ext());
+        let released = without_rig(shaded, None);
+        assert_eq!((rig_of(released), shade_of(released, ext())), (0, 191));
+        let reclaimed = with_rig(released, 77);
+        assert_eq!((rig_of(reclaimed), shade_of(reclaimed, ext())), (77, 191));
+        assert_eq!(reclaimed & ALPHA_MASK, alpha_bits(0.5));
     }
 
     #[test]
