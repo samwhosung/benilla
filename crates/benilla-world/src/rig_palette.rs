@@ -19,10 +19,11 @@ use bevy::render::{Render, RenderApp, RenderSystems};
 use crate::mesh_tag::{FIRST_RIG_SLOT, MAX_RIG_SLOTS, RIG_SLOT_CAPACITY};
 use crate::vis_chain::VisChainOnly;
 
-/// Bone capacity across every live rig, the GPU region's fixed size: a thousand-unit crowd took
-/// ~116 k (`[rig-census]`, ~119 bones a unit) and starved here at 131 k, so twice that. Mirrored
-/// by `wow_model.wgsl`'s region declaration: keep in sync.
-pub(crate) const MAX_PALETTE_BONES: usize = 262_144;
+/// Bone capacity across every live rig, the GPU region's fixed size: about twice a Lower
+/// Blackrock Spire census (~61 k). A larger crowd (~116 k for 975 units) fits by
+/// [`crate::rig_release`] handing back the rigs of units parked out of sight. Mirrored by
+/// `wow_model.wgsl`'s region declaration: keep in sync.
+pub(crate) const MAX_PALETTE_BONES: usize = 131_072;
 
 /// Bones the CPU rows hold at boot and never shrink below; they double as rigs claim higher
 /// ranges, up to [`MAX_PALETTE_BONES`], so a quiet scene never holds (or copies) the whole slab.
