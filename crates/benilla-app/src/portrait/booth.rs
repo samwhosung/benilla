@@ -894,7 +894,7 @@ mod tests {
     fn the_booth_alpha_writer_preserves_the_rig_slot() {
         let mut app = App::new();
         app.add_systems(Update, push_booth_mat_alpha);
-        let rig_slot = 7u16;
+        let rig_slot = 77u16;
         let anim = MatAnim::driving_tag(constant_alpha(0.55), 0.0, None);
         let part = app
             .world_mut()

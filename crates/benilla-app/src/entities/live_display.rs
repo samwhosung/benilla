@@ -256,6 +256,10 @@ pub(super) struct ShownRebuild;
 /// makes room first; rebuilding into a tight table would starve again.
 const HEAL_MIN_HEADROOM: usize = 128;
 
+/// Contiguous bones the healer waits for, a few character skeletons: with slots free but the bone
+/// slab exhausted, a rebuild is denied again and the healer would tear bodies down for nothing.
+const HEAL_MIN_BONES: u32 = 512;
+
 /// Rebuilds per frame, so a starved stream-in burst heals over a second or two, not in one spike.
 const HEAL_PER_FRAME: usize = 2;
 
@@ -275,7 +279,10 @@ pub(super) fn heal_rig_starved(
     >,
     mut fx: super::spell_fx::RebuildFx,
 ) {
-    if starved.is_empty() || palettes.slot_headroom() < HEAL_MIN_HEADROOM {
+    if starved.is_empty()
+        || palettes.slot_headroom() < HEAL_MIN_HEADROOM
+        || palettes.bone_headroom() < HEAL_MIN_BONES
+    {
         return;
     }
     for (entity, guid) in starved.iter().take(HEAL_PER_FRAME) {
@@ -338,7 +345,7 @@ mod tests {
             let mut palettes = app
                 .world_mut()
                 .resource_mut::<benilla_world::rig_palette::RigPalettes>();
-            (0..(benilla_world::mesh_tag::MAX_RIG_SLOTS - 1 - HEAL_MIN_HEADROOM / 2))
+            (0..(benilla_world::mesh_tag::RIG_SLOT_CAPACITY - HEAL_MIN_HEADROOM / 2))
                 .filter_map(|_| {
                     benilla_world::rig_palette::RigSkin::allocate_bones(
                         &mut palettes,

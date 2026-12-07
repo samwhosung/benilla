@@ -916,8 +916,11 @@ pub(crate) mod schedule_tests {
     }
 
     /// `PostUpdate`'s undeclared-order pairs on the declared graph; `GlobalTransform` and the
-    /// particle `EffectQuads` are most of it.
-    const POST_UPDATE_CEILING: usize = 370;
+    /// particle `EffectQuads` are most of it. Three are `rig_palette::compute_rig_palettes`'
+    /// `MeshTag` read (the rig slot a Bake probe is published on) against the tag writers
+    /// `target::highlight::apply_highlight`, `zfill::sync_zfill_twins` and
+    /// `straddle::sync_straddle_twins`, which write flags and alpha and never the rig field.
+    const POST_UPDATE_CEILING: usize = 373;
     const POST_UPDATE_SLACK: usize = 20;
     /// The actionable pairs in `Update`: conflicting access, no declared order, and nothing
     /// [`Classes`] explains, so the executor orders them however the graph falls. The count may
