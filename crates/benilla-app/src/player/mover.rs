@@ -428,7 +428,7 @@ pub(super) fn step(
 
 /// The reference mover's flags: FALLING, the steep-support bit, the falling-far latch, slow fall,
 /// hover, swimming.
-const FALLING_BIT: u32 = 0x2000;
+pub(super) const FALLING_BIT: u32 = 0x2000;
 const SWIMMING_BIT: u32 = 0x0020_0000;
 const STEEP_SUPPORT_BIT: u32 = 0x0400_0000;
 const FALLING_FAR_BIT: u32 = 0x4000;
@@ -519,7 +519,7 @@ impl benilla_collision::assemble::World for ReferenceWorld<'_, '_, '_> {
 
 /// `StartFalling(0)` (`0x7c61f0(0)`) on the reference body: FALLING set, 0x200000 and 0x4000000
 /// cleared, the fall clock zeroed, the arc launched at 0 from the current height.
-fn arm_reference_fall(player: &mut Player) {
+pub(super) fn arm_reference_fall(player: &mut Player) {
     let body = &mut player.ref_body;
     body.st.radius = player.collision_body.radius;
     body.st.flags = (body.st.flags & 0xfbdf_ffff) | FALLING_BIT;
