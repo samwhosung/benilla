@@ -16,12 +16,22 @@ use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::renderer::RenderQueue;
 use bevy::render::{Render, RenderApp, RenderSystems};
 
-use crate::mesh_tag::MAX_RIG_SLOTS;
+use crate::mesh_tag::{FIRST_RIG_SLOT, MAX_RIG_SLOTS, RIG_SLOT_CAPACITY};
 use crate::vis_chain::VisChainOnly;
 
-/// Bone capacity across every live rig, about twice a Lower Blackrock Spire census (~61 k).
-/// Mirrored by `wow_model.wgsl`'s region declaration: keep in sync.
+/// Bone capacity across every live rig, the GPU region's fixed size: about twice a Lower
+/// Blackrock Spire census (~61 k). A larger crowd (~116 k for 975 units) fits by
+/// [`crate::rig_release`] handing back the rigs of units parked out of sight. Mirrored by
+/// `wow_model.wgsl`'s region declaration: keep in sync.
 pub(crate) const MAX_PALETTE_BONES: usize = 131_072;
+
+/// Bones the CPU rows hold at boot and never shrink below; they double as rigs claim higher
+/// ranges, up to [`MAX_PALETTE_BONES`], so a quiet scene never holds (or copies) the whole slab.
+const INITIAL_ROW_BONES: usize = 8_192;
+
+/// The rows shrink, to twice the watermark, once they are this many times past it: the slack
+/// keeps a crowd streaming in and out from regrowing every frame.
+const ROW_SHRINK_RATIO: usize = 4;
 
 /// Bytes a bone: 3 `vec4` rows of the affine.
 const BONE_BYTES: u64 = 48;
@@ -36,7 +46,7 @@ pub(crate) fn rig_origin_region_offset() -> u64 {
     crate::instance_tint::region_offset() + crate::instance_tint::region_bytes()
 }
 
-/// Bytes the origin table adds (32 KB at 2048 slots).
+/// Bytes the origin table adds (128 KB at 8192 slots).
 pub(crate) fn rig_origin_region_bytes() -> u64 {
     MAX_RIG_SLOTS as u64 * 16
 }
@@ -60,13 +70,15 @@ pub(crate) fn palette_regions_bytes() -> u64 {
 /// The main-world palette table: `Arc`-shared rows and slot table, the slot and bone-range slabs.
 #[derive(Resource)]
 pub struct RigPalettes {
-    /// `3 × MAX_PALETTE_BONES` rows, the CPU mirror the mouseover picker reads.
+    /// 3 rows a bone, the CPU mirror the mouseover picker reads; covers every allocated range and
+    /// grows with them ([`INITIAL_ROW_BONES`]).
     rows: Arc<Vec<[f32; 4]>>,
     /// The row buffer retired by the last clone (`rows_make_mut`), reused once unshared.
     spare: Option<Arc<Vec<[f32; 4]>>>,
     /// Slot → base bone index. Slot 0 is the tag's "no rig" sentinel and never allocated.
     table: Arc<Vec<u32>>,
-    /// Slot → the world position its rows are measured from, written with the rows.
+    /// Slot → the world position its rows are measured from (`xyz`), written with the rows, and
+    /// in `.w` the slot's interior probe ([`Self::set_probe`]), which its tags have no room for.
     origins: Arc<Vec<[f32; 4]>>,
     origin_generation: u64,
     /// Bumped only for a mirrored slot's origin, so world traffic skips the booth buffers.
@@ -99,7 +111,7 @@ pub struct RigPalettes {
 impl Default for RigPalettes {
     fn default() -> Self {
         Self {
-            rows: Arc::new(vec![[0.0; 4]; 3 * MAX_PALETTE_BONES]),
+            rows: Arc::new(vec![[0.0; 4]; 3 * INITIAL_ROW_BONES]),
             spare: None,
             table: Arc::new(vec![0; MAX_RIG_SLOTS]),
             origins: Arc::new(vec![[0.0; 4]; MAX_RIG_SLOTS]),
@@ -108,7 +120,9 @@ impl Default for RigPalettes {
             slot_len: vec![0; MAX_RIG_SLOTS],
             mirrored: vec![false; MAX_RIG_SLOTS],
             free_slots: Vec::new(),
-            slot_high: 1, // slot 0 = the "no rig" tag sentinel
+            // Slot 0 is the "no rig" tag sentinel, and the field reads under `FIRST_RIG_SLOT` as
+            // a slotless tag's probe bits.
+            slot_high: FIRST_RIG_SLOT as usize,
             free_ranges: vec![(0, MAX_PALETTE_BONES as u32)],
             dirty: Vec::new(),
             table_generation: 0,
@@ -141,7 +155,8 @@ fn rows_make_mut<'a>(
 ) -> &'a mut Vec<[f32; 4]> {
     if Arc::strong_count(rows) > 1 || Arc::weak_count(rows) > 0 {
         let t = std::time::Instant::now();
-        let live = 3 * watermark_bones as usize;
+        // `alloc` asks with its new range already counted, which the rows grow to cover after.
+        let live = (3 * watermark_bones as usize).min(rows.len());
         // Reuse the buffer retired two publishes ago once the render world lets go; its stale
         // tail is never uploaded, and `alloc` zeroes a range before use.
         let mut new = match spare.take().and_then(|a| Arc::try_unwrap(a).ok()) {
@@ -220,7 +235,10 @@ impl RigPalettes {
             &mut self.cost_copies,
             &mut self.cost_copy_us,
         );
-        let r1 = r1.min(rows.len());
+        if rows.len() < r1 {
+            let grown = (2 * rows.len()).max(r1).min(3 * MAX_PALETTE_BONES);
+            rows.resize(grown, [0.0; 4]);
+        }
         rows[r0..r1].fill([0.0; 4]);
         Arc::make_mut(&mut self.table)[slot as usize] = base;
         self.slot_len[slot as usize] = bones;
@@ -228,9 +246,7 @@ impl RigPalettes {
         self.table_generation += 1;
         self.live_bones += bones;
         self.peak_bones = self.peak_bones.max(self.live_bones);
-        self.peak_slots = self
-            .peak_slots
-            .max(self.slot_high - 1 - self.free_slots.len());
+        self.peak_slots = self.peak_slots.max(self.live_slots());
         Some((slot, base))
     }
 
@@ -259,6 +275,7 @@ impl RigPalettes {
         rows[3 * base as usize..3 * (base + len) as usize].fill([0.0; 4]);
         self.dirty.push((base, len, self.mirrored[s]));
         self.set_origin(slot, Vec3::ZERO);
+        self.set_probe(slot, 0);
         // Insert sorted and coalesce with both neighbours.
         let i = self.free_ranges.partition_point(|&(b, _)| b < base);
         self.free_ranges.insert(i, (base, len));
@@ -276,16 +293,37 @@ impl RigPalettes {
                 self.free_ranges.remove(i);
             }
         }
+        self.shrink_rows();
+    }
+
+    /// Give back the CPU rows far above the watermark, the down half of the growth in `alloc`.
+    /// The GPU region keeps its fixed size; a freed range past the new end still uploads as
+    /// zeros (`upload_rig_palettes`).
+    fn shrink_rows(&mut self) {
+        let need = 3 * (self.bone_watermark() as usize).max(INITIAL_ROW_BONES);
+        if self.rows.len() < ROW_SHRINK_RATIO * need {
+            return;
+        }
+        let keep = 2 * need;
+        if let Some(rows) = Arc::get_mut(&mut self.rows) {
+            rows.truncate(keep);
+            rows.shrink_to_fit();
+        } else {
+            // Shared with the extract: a fresh short copy of the live prefix, not a full clone.
+            self.rows = Arc::new(self.rows[..keep].to_vec());
+            self.cost_copies += 1;
+        }
+        // A spare sized for the old length would never be reused; drop its memory now.
+        self.spare = None;
     }
 
     /// Publish a slot's origin, called by each row writer with the origin it subtracted.
     fn set_origin(&mut self, slot: u16, origin: Vec3) {
         let s = slot as usize;
-        let word = [origin.x, origin.y, origin.z, 0.0];
-        match self.origins.get(s) {
-            Some(&cur) if cur != word => {}
+        let word = match self.origins.get(s) {
+            Some(&cur) if cur[..3] != origin.to_array() => [origin.x, origin.y, origin.z, cur[3]],
             _ => return,
-        }
+        };
         Arc::make_mut(&mut self.origins)[s] = word;
         self.origin_generation += 1;
         if self.mirrored[s] {
@@ -384,9 +422,7 @@ impl RigPalettes {
             [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z],
         ];
         let r0 = 3 * base as usize;
-        let origin_word = self.origins.get(s).copied();
-        let unchanged = self.rows[r0..r0 + 3] == want
-            && origin_word == Some([origin.x, origin.y, origin.z, 0.0]);
+        let unchanged = self.rows[r0..r0 + 3] == want && self.slot_origin(slot) == Some(origin);
         if unchanged {
             return;
         }
@@ -406,6 +442,29 @@ impl RigPalettes {
         }
         let mirrored = self.mirrored.get(s).copied().unwrap_or(false);
         self.dirty.push((base, len, mirrored));
+    }
+
+    /// Publish the interior SH-probe slot ([`crate::lighting::PropProbes`]) the parts tagged with
+    /// `slot` light from on the Bake law: a slotted `MeshTag` has no room for it, so it rides the
+    /// origin row's `.w`, which `wow_model.wgsl` reads in its place. Written by the lazy-rig edges
+    /// and, for classified entity parts, by [`compute_rig_palettes`]; cleared when the slot frees.
+    pub(crate) fn set_probe(&mut self, slot: u16, probe: u16) {
+        let s = slot as usize;
+        let w = f32::from(probe);
+        match self.origins.get(s) {
+            Some(cur) if s != 0 && cur[3] != w => {}
+            _ => return,
+        }
+        Arc::make_mut(&mut self.origins)[s][3] = w;
+        self.origin_generation += 1;
+        if self.mirrored[s] {
+            self.origin_mirror_generation += 1;
+        }
+    }
+
+    /// The probe slot [`Self::set_probe`] published on `slot`, `0` when none.
+    pub(crate) fn probe(&self, slot: u16) -> u16 {
+        self.origins.get(slot as usize).map_or(0, |o| o[3] as u16)
     }
 
     /// Flag a booth rig's rows to also reach the mirror buffers ([`RigPaletteMirrors`]).
@@ -488,10 +547,14 @@ impl RigPalettes {
             .count()
     }
 
+    fn live_slots(&self) -> usize {
+        self.slot_high - FIRST_RIG_SLOT as usize - self.free_slots.len()
+    }
+
     /// Live and peak occupancy: `(slots, bones, peak_slots, peak_bones)`.
     pub fn occupancy(&self) -> (usize, u32, usize, u32) {
         (
-            self.slot_high - 1 - self.free_slots.len(),
+            self.live_slots(),
             self.live_bones,
             self.peak_slots,
             self.peak_bones,
@@ -502,6 +565,16 @@ impl RigPalettes {
     /// [`crate::doodad_anim::REAP_LOW_WATER`], and the unit heal waits for room.
     pub fn slot_headroom(&self) -> usize {
         MAX_RIG_SLOTS - self.slot_high + self.free_slots.len()
+    }
+
+    /// The largest bone range still allocatable: the unit heal also waits on it, since a rebuild
+    /// into an exhausted bone slab is denied again however many slots are free.
+    pub fn bone_headroom(&self) -> u32 {
+        self.free_ranges
+            .iter()
+            .map(|&(_, len)| len)
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -614,14 +687,25 @@ pub(crate) struct RigJoint(pub(crate) Entity);
 pub struct RigPart(pub Entity);
 
 /// PostUpdate, after the billboard joint pass (the last joint-world writer): rewrite the rows of
-/// every rig with a joint whose `GlobalTransform` changed.
-fn compute_rig_palettes(
+/// every rig with a joint whose `GlobalTransform` changed, and publish the Bake probe of every
+/// slotted part whose interior law the classifier rewrote this frame ([`RigPalettes::set_probe`]).
+#[allow(clippy::type_complexity)] // one query's change filter
+pub(crate) fn compute_rig_palettes(
     changed: Query<&RigJoint, Changed<GlobalTransform>>,
     rigs: Query<&RigSkin>,
     worlds: Query<Ref<GlobalTransform>>,
     ibps: Res<Assets<SkinnedMeshInverseBindposes>>,
+    relit: Query<
+        (&bevy::mesh::MeshTag, &crate::interior::InteriorLit),
+        Changed<crate::interior::InteriorLit>,
+    >,
     mut palettes: ResMut<RigPalettes>,
 ) {
+    for (tag, lit) in &relit {
+        if let Some(probe) = lit.bake_probe() {
+            palettes.set_probe(crate::mesh_tag::rig_of(tag.0), probe);
+        }
+    }
     let dirty_rigs: HashSet<Entity> = changed.iter().map(|j| j.0).collect();
     for root in dirty_rigs {
         let Ok(rig) = rigs.get(root) else {
@@ -648,6 +732,8 @@ struct RigPaletteExtract {
     rows: Arc<Vec<[f32; 4]>>,
     table: Arc<Vec<u32>>,
     origins: Arc<Vec<[f32; 4]>>,
+    /// One past the highest slot ever claimed: the tables' live prefix, all the upload writes.
+    slot_high: usize,
     dirty: Arc<Vec<(u32, u32, bool)>>,
     table_generation: u64,
     origin_generation: u64,
@@ -660,6 +746,7 @@ impl Default for RigPaletteExtract {
             rows: Arc::new(Vec::new()),
             table: Arc::new(Vec::new()),
             origins: Arc::new(Vec::new()),
+            slot_high: 0,
             dirty: Arc::new(Vec::new()),
             // != RigPalettes' initial 0, so the first publish uploads even an empty table.
             table_generation: u64::MAX,
@@ -691,6 +778,7 @@ fn publish_rig_palettes(mut palettes: ResMut<RigPalettes>, mut out: ResMut<RigPa
     out.rows = Arc::clone(&p.rows);
     out.table = Arc::clone(&p.table);
     out.origins = Arc::clone(&p.origins);
+    out.slot_high = p.slot_high;
     out.dirty = Arc::new(std::mem::take(&mut p.dirty));
     out.table_generation = p.table_generation;
     out.origin_generation = p.origin_generation;
@@ -726,7 +814,7 @@ fn upload_rig_palettes(
     let dirty_ptr = Arc::as_ptr(&data.dirty) as u64;
     let table_new = last.table != Some(data.table_generation);
     let dirty_new = last.dirty != dirty_ptr && !data.dirty.is_empty();
-    // The 32 KB origin table is written whole; the mirrors gate on their own generation.
+    // The origin table's live prefix is written whole; the mirrors gate on their own generation.
     let origin_new = last.origin != Some(data.origin_generation) && !data.origins.is_empty();
     let origin_mirror_new =
         last.origin_mirror != Some(data.origin_mirror_generation) && !data.origins.is_empty();
@@ -756,12 +844,14 @@ fn upload_rig_palettes(
         .iter()
         .map(|s| (&s.0, false))
         .chain(mirrors.iter().flat_map(|m| m.0.values().map(|b| (b, true))));
+    // Slots past the high-water mark were never claimed and hold their zeroed boot contents.
+    let live = data.slot_high.min(data.table.len()).min(data.origins.len());
     for (buffer, mirror_only) in targets {
         if table_new && !data.table.is_empty() {
             queue.write_buffer(
                 buffer,
                 rig_table_region_offset(),
-                bytemuck::cast_slice(&data.table),
+                bytemuck::cast_slice(&data.table[..live]),
             );
         }
         if if mirror_only {
@@ -772,21 +862,30 @@ fn upload_rig_palettes(
             queue.write_buffer(
                 buffer,
                 rig_origin_region_offset(),
-                bytemuck::cast_slice(&data.origins),
+                bytemuck::cast_slice(&data.origins[..live]),
             );
             cost_calls += 1;
-            cost_bytes += rig_origin_region_bytes();
+            cost_bytes += live as u64 * 16;
         }
         if dirty_new {
             let ranges = if mirror_only { &mirrored_only } else { &all };
             for &(base, len) in ranges {
-                let rows = &data.rows[3 * base as usize..3 * (base + len) as usize];
-                queue.write_buffer(
-                    buffer,
-                    palette_region_offset() + base as u64 * BONE_BYTES,
-                    bytemuck::cast_slice(rows),
-                );
-                cost_calls += 1;
+                let (start, end) = (3 * base as usize, 3 * (base + len) as usize);
+                let have = end.min(data.rows.len()).max(start);
+                let offset = palette_region_offset() + base as u64 * BONE_BYTES;
+                if have > start {
+                    let rows = &data.rows[start..have];
+                    queue.write_buffer(buffer, offset, bytemuck::cast_slice(rows));
+                    cost_calls += 1;
+                }
+                // Past the shrunk CPU rows: a freed range, zeroed so a stale tag reads a collapsed
+                // matrix, as `free` promises.
+                if end > have {
+                    let zeros = vec![[0.0f32; 4]; end - have];
+                    let at = offset + ((have - start) / 3) as u64 * BONE_BYTES;
+                    queue.write_buffer(buffer, at, bytemuck::cast_slice(&zeros));
+                    cost_calls += 1;
+                }
                 cost_bytes += len as u64 * BONE_BYTES;
             }
         }
@@ -846,6 +945,7 @@ fn census_rig_palettes(
         Has<crate::world_unit::WorldUnit>,
     )>,
     probes: Res<crate::lighting::PropProbes>,
+    released: Query<(), With<crate::rig_release::RigReleased>>,
     mut palettes: ResMut<RigPalettes>,
     mut next: Local<f32>,
 ) {
@@ -887,8 +987,8 @@ fn census_rig_palettes(
         "[rig-census] slots={s}/{} bones={b}/{MAX_PALETTE_BONES} peak={ps}/{pb} | \
          doodad={}({}) parked={}({}) unit={}({}) other={}({}) | \
          bones/slot ≤2:{} 3-4:{} 5-8:{} 9-16:{} 17-32:{} 33+:{} | \
-         denied +{denied} | probes {p_live}/{p_peak} of {}",
-        MAX_RIG_SLOTS - 1,
+         denied +{denied} | released {} | probes {p_live}/{p_peak} of {}",
+        RIG_SLOT_CAPACITY,
         doodad.0,
         doodad.1,
         doodad_parked.0,
@@ -903,6 +1003,7 @@ fn census_rig_palettes(
         hist[3],
         hist[4],
         hist[5],
+        crate::rig_release::released_count(&released),
         crate::lighting::MAX_PROP_PROBES,
     );
 }
@@ -979,7 +1080,10 @@ mod tests {
         let (s1, b1) = p.alloc(10).unwrap();
         let (s2, b2) = p.alloc(20).unwrap();
         let (s3, b3) = p.alloc(30).unwrap();
-        assert!(s1 >= 1, "slot 0 is the no-rig sentinel");
+        assert!(
+            s1 >= FIRST_RIG_SLOT,
+            "slot 0 is the no-rig sentinel, the rest probe bits"
+        );
         assert_eq!((b1, b2, b3), (0, 10, 30));
         p.free(s2);
         assert_eq!(p.occupancy().0, 2);
@@ -1072,6 +1176,46 @@ mod tests {
         );
     }
 
+    /// The rows start small and grow to cover a high range, keeping the live rows below it.
+    #[test]
+    fn the_rows_grow_to_cover_every_allocated_range() {
+        let mut p = RigPalettes::default();
+        assert_eq!(p.rows.len(), 3 * INITIAL_ROW_BONES);
+        let (low, base) = p.alloc(1).unwrap();
+        Arc::make_mut(&mut p.rows)[3 * base as usize] = [5.0; 4];
+        let _held = p.rows.clone(); // the extract's reference: the growth goes through the COW
+        let (_, high) = p.alloc(INITIAL_ROW_BONES as u32).unwrap();
+        assert!(p.rows.len() >= 3 * (high as usize + INITIAL_ROW_BONES));
+        assert!(p.rows.len() <= 3 * MAX_PALETTE_BONES);
+        assert_eq!(p.rows[3 * base as usize], [5.0; 4], "the live rig survived");
+        assert!(p.rig_rows(low, 1).is_some());
+        let (big, _) = p
+            .alloc((MAX_PALETTE_BONES - 1 - INITIAL_ROW_BONES) as u32)
+            .unwrap();
+        assert_eq!(
+            p.rows.len(),
+            3 * MAX_PALETTE_BONES,
+            "capped at the GPU region"
+        );
+        p.free(big);
+        assert!(
+            p.rows.len() < 3 * MAX_PALETTE_BONES / 4,
+            "the crowd left: the rows shrank back"
+        );
+        assert!(p.rows.len() >= 3 * INITIAL_ROW_BONES);
+        assert_eq!(
+            p.rows[3 * base as usize],
+            [5.0; 4],
+            "the live rig survived the shrink"
+        );
+        // A shrink while the extract holds the rows copies the prefix instead.
+        let (big, _) = p.alloc((MAX_PALETTE_BONES / 2) as u32).unwrap();
+        let held = p.rows.clone();
+        p.free(big);
+        assert!(p.rows.len() < held.len());
+        assert_eq!(p.rows[3 * base as usize], [5.0; 4]);
+    }
+
     #[test]
     fn alloc_fails_gracefully_at_capacity() {
         let mut p = RigPalettes::default();
@@ -1079,7 +1223,7 @@ mod tests {
         assert!(p.alloc(1).is_none(), "no bones left");
         p.free(big);
         // Slot exhaustion, separately from bone exhaustion.
-        let taken: Vec<u16> = (0..MAX_RIG_SLOTS - 1)
+        let taken: Vec<u16> = (0..RIG_SLOT_CAPACITY)
             .map(|_| p.alloc(1).unwrap().0)
             .collect();
         assert!(p.alloc(1).is_none(), "no slots left");
@@ -1170,8 +1314,27 @@ mod tests {
         let (slot, _) = p.alloc(4).unwrap();
         p.set_origin(slot, Vec3::new(-9464.31, 62.17, 56.91));
         assert_ne!(p.origins[slot as usize], [0.0; 4]);
+        p.set_probe(slot, 6660);
         p.free(slot);
-        assert_eq!(p.origins[slot as usize], [0.0; 4]);
+        assert_eq!(p.origins[slot as usize], [0.0; 4], "the probe clears too");
+    }
+
+    /// The probe rides the origin's `.w` and survives every origin write.
+    #[test]
+    fn a_slot_probe_survives_origin_writes() {
+        let mut p = RigPalettes::default();
+        let (slot, _) = p.alloc(1).unwrap();
+        p.set_probe(slot, 8191);
+        p.set_origin(slot, Vec3::new(-9464.31, 62.17, 56.91));
+        p.write_rider(slot, Affine3A::IDENTITY, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(p.probe(slot), 8191);
+        assert_eq!(p.slot_origin(slot), Some(Vec3::new(1.0, 2.0, 3.0)));
+        let generation = p.origin_generation;
+        p.set_probe(slot, 8191);
+        assert_eq!(
+            p.origin_generation, generation,
+            "an unchanged probe is free"
+        );
     }
 
     #[test]
@@ -1241,9 +1404,9 @@ mod tests {
                 + crate::straddle::region_bytes()
                 + (MAX_PALETTE_BONES as u64) * BONE_BYTES
         );
-        // One `vec4` a slot: the shader declares `array<vec4<f32>, 2048>`.
+        // One `vec4` a slot: the shader declares `array<vec4<f32>, 8192>`.
         assert_eq!(rig_origin_region_bytes(), (MAX_RIG_SLOTS * 16) as u64);
-        // One word a slot: the shader declares `array<u32, 2048>` for both tables.
+        // One word a slot: the shader declares `array<u32, 8192>` for both tables.
         assert_eq!(
             crate::instance_tint::region_bytes(),
             (MAX_RIG_SLOTS * 4) as u64

@@ -406,7 +406,10 @@ impl Plugin for TargetPlugin {
             )
             // PostUpdate: the brighten sets MeshTag bit 31 after every Update writer that
             // overwrites the whole tag.
-            .add_systems(PostUpdate, highlight::apply_highlight)
+            .add_systems(
+                PostUpdate,
+                highlight::apply_highlight.after(benilla_world::rig_release::RigReleaseSystems),
+            )
             // The ring's stream push, after the frame's stream clear.
             .add_systems(
                 PostUpdate,

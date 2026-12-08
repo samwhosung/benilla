@@ -41,7 +41,7 @@ pub type ClipWord = [f32; 2];
 /// The no-clip word; zero, so a zeroed region (a studio buffer's) is inert.
 pub const NO_CLIP: ClipWord = [0.0, 0.0];
 
-/// Bytes per slot: two `f32`, `wow_model.wgsl`'s `array<vec2<f32>, 2048>`.
+/// Bytes per slot: two `f32`, `wow_model.wgsl`'s `array<vec2<f32>, 8192>`.
 const SLOT_BYTES: u64 = 8;
 
 /// The clip region's offset in a `wow_light` buffer: after the mat-anim table, before the palette
@@ -50,7 +50,7 @@ pub(crate) fn region_offset() -> u64 {
     crate::mat_anim_table::region_offset() + crate::mat_anim_table::region_bytes()
 }
 
-/// Bytes this region adds to every `wow_light`-layout buffer (16 KB at 2048 slots).
+/// Bytes this region adds to every `wow_light`-layout buffer (64 KB at 8192 slots).
 pub(crate) fn region_bytes() -> u64 {
     MAX_RIG_SLOTS as u64 * SLOT_BYTES
 }
@@ -567,7 +567,7 @@ mod tests {
         assert_eq!(c.generation, 2, "an out-of-range slot is dropped");
     }
 
-    /// The shader's `array<vec2<f32>, 2048>` sits between two `vec4` arrays: it ends on 16 bytes.
+    /// The shader's `array<vec2<f32>, 8192>` sits between two `vec4` arrays: it ends on 16 bytes.
     #[test]
     fn the_region_is_one_vec2_per_slot_on_a_vec4_boundary() {
         assert_eq!(region_bytes(), (MAX_RIG_SLOTS * 8) as u64);

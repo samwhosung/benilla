@@ -98,18 +98,19 @@ struct WowLight {
     prop_probes: array<vec4<f32>, 57344>,
     // Per rig slot (sizes mirrored in rig_palette.rs): the base bone index into `palettes`, whose
     // 3 rows per bone are `rig_from_joint × inverse_bindpose` from the rig's own origin.
-    rig_table: array<u32, 2048>,
+    rig_table: array<u32, 8192>,
     // Per rig slot: the CM2 body tint (`model+0x184/188/18c`) packed `0xFFRRGGBB` like the
     // reference's node value (`0x60d840`: `param | 0xff000000`); 0 is identity.
-    rig_tint: array<u32, 2048>,
-    // Per rig slot: the world origin its palette rows are measured from.
-    rig_origin: array<vec4<f32>, 2048>,
+    rig_tint: array<u32, 8192>,
+    // Per rig slot: xyz the world origin its palette rows are measured from; w the interior probe
+    // slot a slotted tag has no room for (`RigPalettes::set_probe`).
+    rig_origin: array<vec4<f32>, 8192>,
     // The mat-anim rows (size mirrored in mat_anim_table.rs), row 0 zero: a UV-scroll delta (xy),
     // a tint delta (xyz), a texture-transform affine `[cos − 1, sin, sx − 1, sy − 1]` or a UI cell.
     matanim: array<vec4<f32>, 2048>,
     // Per rig slot, the straddle waterline (size mirrored in straddle.rs): x = its world height
     // (Bevy Y), y = the side the near copy keeps (+1 above, −1 below, 0 not straddling).
-    water_clip: array<vec2<f32>, 2048>,
+    water_clip: array<vec2<f32>, 8192>,
     palettes: array<vec4<f32>>,
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(90) var<storage, read> wow_light: WowLight;
@@ -319,9 +320,16 @@ struct WowVertex {
 #endif
 }
 
+// The tag's rig slot (bits 14..=29), 0 for none: a value under 32 (`mesh_tag::FIRST_RIG_SLOT`) is
+// a slotless tag's probe high bits. In sync with `mesh_tag::rig_of`.
+fn wow_tag_rig(tag: u32) -> u32 {
+    let field = (tag >> 14u) & 0xffffu;
+    return select(0u, field, field >= 32u);
+}
+
 #ifdef WOW_RIG_SKIN
 fn wow_rig_slot(instance_index: u32) -> u32 {
-    return (mesh_functions::get_tag(instance_index) >> 19u) & 0x7ffu;
+    return wow_tag_rig(mesh_functions::get_tag(instance_index));
 }
 
 // Blends the four weighted bones' palette rows into `rig_from_local`, which replaces the mesh's
@@ -377,7 +385,7 @@ fn wow_skin_normals(frame_from_local: mat4x4<f32>, normal: vec3<f32>) -> vec3<f3
 // material ambient+diffuse colour (gx SetState(1), GL_COLOR_MATERIAL), so it multiplies the light
 // sum inside the clamp, never the emission.
 fn body_tint(fade_tag: u32) -> vec3<f32> {
-    let tint_word = wow_light.rig_tint[(fade_tag >> 19u) & 0x7ffu];
+    let tint_word = wow_light.rig_tint[wow_tag_rig(fade_tag)];
     return select(
         vec3<f32>(
             f32((tint_word >> 16u) & 0xffu),
@@ -646,7 +654,13 @@ fn vertex(vertex: WowVertex) -> WowVsOut {
     // A merged blob bakes the probe slot per vertex; its tag carries only fog and alpha.
     let probe_slot = vertex.merged_slot;
 #else
-    let probe_slot = ((raw_tag & 0x3fffffffu) >> 6u) & 0x1fffu;
+    // A slotted tag's probe rides its slot's origin row; a slotless one carries it in bits 6..=18.
+    let tag_rig = wow_tag_rig(raw_tag);
+    let probe_slot = select(
+        ((raw_tag & 0x3fffffffu) >> 6u) & 0x1fffu,
+        u32(wow_light.rig_origin[tag_rig].w),
+        tag_rig != 0u,
+    );
 #endif
     out.primary = vertex_light(out.world_normal, point_lit, vcol, probe_slot, raw_tag);
     return out;
@@ -676,7 +690,7 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
     // The straddle split: a translucent model crossing its water plane draws on each side of the
     // water pass (the far copy has `clutter_fade.z` bit 11) and each copy keeps its half, the
     // reference's `M2UseClipPlanes` plane at the waterline. In sync with `straddle::keeps`.
-    let water_clip = wow_light.water_clip[(mesh_functions::get_tag(in.instance_index) >> 19u) & 0x7ffu];
+    let water_clip = wow_light.water_clip[wow_tag_rig(mesh_functions::get_tag(in.instance_index))];
     if (water_clip.y != 0.0) {
         let far_copy = (u32(m.clutter_fade.z) & 2048u) != 0u;
         let keep_side = select(water_clip.y, -water_clip.y, far_copy);
@@ -781,8 +795,9 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
     }
 
     // The MeshTag (mesh_tag.rs): bit 31 = highlight, bit 30 = interior fog; payload bits 0-5 = the
-    // fade alpha (a zero payload is untagged, opaque), 19-29 = the rig slot, 6-13 = the ground
-    // shade (0 lit, 255 MCSH-shadowed) or, on an interior-prop material, 6-18 = the SH-probe slot.
+    // fade alpha (a zero payload is untagged, opaque), 14-29 = the rig slot (from 32), 6-13 = the
+    // ground shade (0 lit, 255 MCSH-shadowed) or, slotless on an interior-prop material, 6-18 = the
+    // SH-probe slot.
     let raw_tag = mesh_functions::get_tag(in.instance_index);
     let interior_fogged = (raw_tag & 0x40000000u) != 0u;
     let fade_tag = raw_tag & 0x3fffffffu;

@@ -349,10 +349,15 @@ impl UnitPicker<'_, '_> {
             let worn = held.map_or(&[][..], |h| h.spawned_slots().as_slice());
             // Membership in `faithful` is decided before the broad phase rejects; the parts are
             // collected below, for the survivors only.
-            if !children.iter().any(|c| parts.contains(c)) && worn.iter().all(Option::is_none) {
+            let posed_body = children.iter().any(|c| parts.contains(c));
+            if !posed_body && worn.iter().all(Option::is_none) {
                 continue; // static/cube unit → the AABB fallback below
             }
-            faithful.insert(entity);
+            // Only a posed body leaves the box fallback: a body drawn static (a rig the palette
+            // table denied, `RigStarved`) keeps its box while what it holds is tested posed.
+            if posed_body {
+                faithful.insert(entity);
+            }
             // Broad phase: the playing sequence's bounds sphere, scaled by `OBJECT_FIELD_SCALE_X`.
             // An unauthored radius passes (the reference uses the header sphere), as does a mounted
             // unit (the reference sizes it from the mount's box).
@@ -1769,6 +1774,21 @@ mod tests {
     /// The exclusion asks for the flag, then for us: an owned unit that is not possessed, a unit
     /// someone else possesses, and one whose charmer is another even where its creator is us, all
     /// stay candidates.
+    /// A unit the palette table denied a rig draws its body static, so its body takes the box
+    /// test; holding a weapon must not move it to the posed pick, which has no body to test.
+    #[test]
+    fn a_static_body_holding_an_item_keeps_its_box_pick() {
+        let mut world = unit_pick_world();
+        let unit = unit_at(&mut world, 10, 0.0, foe());
+        let weapon = world.spawn_empty().id();
+        let mut worn = [None; 8];
+        worn[0] = Some(weapon);
+        world
+            .entity_mut(unit)
+            .insert(HeldAttached::with_spawned(worn));
+        assert_eq!(pick_under(&mut world, None).target, Some(unit));
+    }
+
     #[test]
     fn a_unit_you_do_not_possess_keeps_the_pick() {
         let possessed = crate::target::UNIT_FLAG_POSSESSED;

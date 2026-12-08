@@ -118,9 +118,11 @@ fn setup_skinned_instance(
             let slot = rig.slot;
             // `RigStarved` means slot-less: a rebuild that lands a slot clears it, or the healer
             // loops.
+            // Releasable: a pass-2 body is neither drawn nor animated (`0x683dd0`), so while
+            // parked its rig goes back to the table under pressure (`rig_release`).
             commands
                 .entity(entity)
-                .insert(rig)
+                .insert((rig, benilla_world::rig_release::ReleasableRig))
                 .remove::<benilla_world::rig_palette::RigStarved>();
             slot
         }

@@ -207,6 +207,21 @@ impl InteriorLit {
         matches!(self.applied, Some(AppliedLaw::Bake(_)))
     }
 
+    /// The probe-table slot of the Bake law, `None` on any other. A slotted part's tag has no room
+    /// for it, so `rig_palette` publishes it on the part's rig slot.
+    /// Puts a part on the Bake law of `probe`, as the classifier would.
+    #[cfg(test)]
+    pub(crate) fn set_bake_for_tests(&mut self, probe: u16) {
+        self.applied = Some(AppliedLaw::Bake(probe));
+    }
+
+    pub(crate) fn bake_probe(&self) -> Option<u16> {
+        match self.applied {
+            Some(AppliedLaw::Bake(slot)) => Some(slot),
+            _ => None,
+        }
+    }
+
     /// The steady material for the current law, which the fade writers settle onto: the bake
     /// variant on the Bake law, else the exterior one (a matte-kind part has no bake variant).
     pub(crate) fn steady_material(&self) -> &Handle<WowModelMaterial> {
@@ -1415,5 +1430,29 @@ mod tests {
             live_before - 1,
             "the orphan slot is released, not leaked"
         );
+    }
+
+    /// A slotted part's tag has no room for its Bake probe: the palette compute publishes it on
+    /// the part's rig slot, where the shader reads it.
+    #[test]
+    fn a_slotted_parts_bake_probe_reaches_its_rig_slot() {
+        use crate::rig_palette::{compute_rig_palettes, RigPalettes};
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<RigPalettes>();
+        world.insert_resource(
+            Assets::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>::default(),
+        );
+        let (slot, _) = world.resource_mut::<RigPalettes>().alloc(1).unwrap();
+        let mut lit = InteriorLit::new(InteriorKind::Matte, Handle::default());
+        lit.applied = Some(AppliedLaw::Bake(6660));
+        let tag = crate::mesh_tag::spawn_tag(slot, 1.0);
+        let part = world.spawn((MeshTag(tag), lit)).id();
+        world.run_system_once(compute_rig_palettes).unwrap();
+        assert_eq!(world.resource::<RigPalettes>().probe(slot), 6660);
+        // Back outdoors: the probe is left as is, unread off the interior material.
+        world.get_mut::<InteriorLit>(part).unwrap().applied = Some(AppliedLaw::Exterior);
+        world.run_system_once(compute_rig_palettes).unwrap();
+        assert_eq!(world.resource::<RigPalettes>().probe(slot), 6660);
     }
 }

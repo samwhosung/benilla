@@ -86,19 +86,29 @@ pub(super) fn promote_lazy_rig(
             continue;
         };
         mesh.0 = twin.skinned.clone();
+        // The placement's one probe (every part spawned with it) moves to the slot, out of the
+        // payload bits the slot takes.
+        palettes.set_probe(slot, crate::mesh_tag::static_probe_of(tag.0));
         tag.0 = crate::mesh_tag::with_rig(tag.0, slot);
     }
     true
 }
 
-/// The promote's inverse; removing the [`RigSkin`] frees the slot through its hook.
-fn demote_lazy_rig(commands: &mut Commands, root: Entity, lazy: &LazyRig, parts: &mut TwinParts) {
+/// The promote's inverse, the slot's probe back in the payload; removing the [`RigSkin`] frees
+/// the slot through its hook.
+fn demote_lazy_rig(
+    commands: &mut Commands,
+    root: Entity,
+    lazy: &LazyRig,
+    probe: u16,
+    parts: &mut TwinParts,
+) {
     for &part in &lazy.parts {
         let Ok((mut mesh, mut tag, twin)) = parts.get_mut(part) else {
             continue;
         };
         mesh.0 = twin.stat.clone();
-        tag.0 = crate::mesh_tag::with_rig(tag.0, 0);
+        tag.0 = crate::mesh_tag::without_rig(tag.0, Some(probe));
     }
     // A host despawned this frame already freed its slot; `entity(root)` would panic.
     commands.queue(move |world: &mut bevy::ecs::world::World| {
@@ -113,7 +123,7 @@ fn demote_lazy_rig(commands: &mut Commands, root: Entity, lazy: &LazyRig, parts:
 pub(super) fn reap_parked_rigs(
     time: Res<Time>,
     palettes: Res<RigPalettes>,
-    hosts: Query<(Entity, &DoodadAnimHost, &LazyRig), With<RigSkin>>,
+    hosts: Query<(Entity, &DoodadAnimHost, &LazyRig, &RigSkin)>,
     mut parts: TwinParts,
     mut commands: Commands,
 ) {
@@ -123,15 +133,21 @@ pub(super) fn reap_parked_rigs(
     let now = time.elapsed_secs();
     let mut parked: Vec<(f32, Entity)> = hosts
         .iter()
-        .filter(|(_, host, _)| !host.active && now - host.parked_at >= REAP_MIN_PARKED_SECS)
-        .map(|(root, host, _)| (host.parked_at, root))
+        .filter(|(_, host, _, _)| !host.active && now - host.parked_at >= REAP_MIN_PARKED_SECS)
+        .map(|(root, host, _, _)| (host.parked_at, root))
         .collect();
     parked.sort_by(|a, b| a.0.total_cmp(&b.0));
     for &(_, root) in parked.iter().take(REAP_PER_FRAME) {
-        let Ok((_, _, lazy)) = hosts.get(root) else {
+        let Ok((_, _, lazy, rig)) = hosts.get(root) else {
             continue;
         };
-        demote_lazy_rig(&mut commands, root, lazy, &mut parts);
+        demote_lazy_rig(
+            &mut commands,
+            root,
+            lazy,
+            palettes.probe(rig.slot),
+            &mut parts,
+        );
         // Headroom moves only when the queued removals apply, so the batch size is the cap.
     }
 }
@@ -308,9 +324,17 @@ mod tests {
     fn pressure_reaps_the_parked_and_the_next_wake_re_rigs() {
         let mut app = app();
         let (host, part) = lazy_host(&mut app, true);
+        // A lit interior prop: its probe must ride the slot while rigged and come back after.
+        let spawn_tag = crate::mesh_tag::probe_bits(6660);
+        app.world_mut().entity_mut(part).insert(MeshTag(spawn_tag));
         app.update();
         app.update(); // the second drawn frame promotes
-        assert!(rig_slot(&app, host).is_some(), "drawn ⇒ rigged");
+        let slot = rig_slot(&app, host).expect("drawn ⇒ rigged");
+        assert_eq!(
+            app.world().resource::<RigPalettes>().probe(slot),
+            6660,
+            "the probe moved to the slot"
+        );
 
         // Park and age past the hysteresis: with headroom, the slot stays.
         *app.world_mut()
@@ -332,7 +356,7 @@ mod tests {
         // Choke the table below the low-water mark.
         let _hoard: Vec<RigSkin> = {
             let mut palettes = app.world_mut().resource_mut::<RigPalettes>();
-            (0..(crate::mesh_tag::MAX_RIG_SLOTS - 1 - REAP_LOW_WATER))
+            (0..(crate::mesh_tag::RIG_SLOT_CAPACITY - REAP_LOW_WATER))
                 .filter_map(|_| RigSkin::allocate_bones(&mut palettes, 1, Handle::default()))
                 .collect()
         };
@@ -355,6 +379,11 @@ mod tests {
             "the part demoted to its static form"
         );
         assert_eq!(tag_rig, 0, "and its tag's rig field cleared");
+        assert_eq!(
+            app.world().entity(part).get::<MeshTag>().unwrap().0,
+            spawn_tag,
+            "the probe is back in the payload"
+        );
 
         // Re-wake: the reaped slot is free again, and two drawn frames re-promote.
         *app.world_mut()
