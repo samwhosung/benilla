@@ -626,6 +626,9 @@ pub(crate) struct LandmarkReads<'w, 's> {
     poi_marker: Option<Res<'w, crate::poi_marker::PoiMarker>>,
     pois: Option<Res<'w, crate::area_poi::AreaPoiRes>>,
     world_states: Option<Res<'w, crate::world_state::WorldStates>>,
+    /// The catalog and the stored zone the resolver reads at `SetMapToCurrentZone`'s call.
+    data: Option<Res<'w, WorldMapUiData>>,
+    committed: Option<Res<'w, crate::area::CommittedZone>>,
 }
 
 /// The 64 dwords of `PLAYER_EXPLORED_ZONES` as the store holds them.
@@ -723,6 +726,18 @@ impl LandmarkReads<'_, '_> {
         }
     }
 
+    /// The resolver's answer for the active player now (`0x4a6650`), off its map and the stored
+    /// zone, `None` without the map or the catalog: a handler of the zone events that calls
+    /// `SetMapToCurrentZone` lands on the zone just committed, as `0x494780` stores it first.
+    fn player_selection(&self) -> Option<benilla_ui::script::PlayerMapSelection> {
+        let sel = resolve_player_selection(
+            self.data.as_deref()?,
+            self.map.as_deref()?.0,
+            self.committed.as_deref().and_then(|c| c.0),
+        );
+        Some((sel.zone, sel.direct))
+    }
+
     /// The sources as the state stands now, `None` without the map and the area table: what the
     /// setter reads where the gossip marker's set or clear runs it ([`LandmarkLane`]).
     pub(crate) fn sources_now(&self) -> Option<Vec<WorldMapLandmarkSource>> {
@@ -741,6 +756,7 @@ impl crate::script_calls::live::LiveFamily for LandmarkReads<'_, '_> {
             Some(benilla_ui::script::MapSetterReads {
                 explored: self.explored(),
                 sources: self.sources_now(),
+                player: self.player_selection(),
             })
         })
     }

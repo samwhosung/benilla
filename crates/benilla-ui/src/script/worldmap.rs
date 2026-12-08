@@ -309,12 +309,19 @@ impl super::live::LiveQuery for CorpseMapPointQuery {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapSetterQuery;
 
+/// The resolver's answer for the active player (`0x4a6650`): its `(continent, zone)`, and its
+/// instance map's `WorldMapArea` row.
+pub type PlayerMapSelection = (Option<(u32, u32)>, Option<u32>);
+
 /// [`MapSetterQuery`]'s answer, each half `None` where the host lacks it (no active player, no
 /// map data), which leaves what the VM holds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MapSetterReads {
     pub explored: Option<Vec<u32>>,
     pub sources: Option<Vec<WorldMapLandmarkSource>>,
+    /// The resolver's answer for the active player now, off its map and the zone the last commit
+    /// stored (`0xb4e314`), which `0x494780` stores before it signals the zone events.
+    pub player: Option<PlayerMapSelection>,
 }
 
 impl super::live::LiveQuery for MapSetterQuery {
@@ -332,6 +339,10 @@ fn read_setter_inputs(lua: &Lua, model: &mut Model) {
     }
     if let Some(sources) = reads.sources {
         model.worldmap.landmark_sources = sources;
+    }
+    if let Some((zone, direct)) = reads.player {
+        model.worldmap.player_zone = zone;
+        model.worldmap.player_direct_area = direct;
     }
 }
 
