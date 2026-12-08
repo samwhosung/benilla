@@ -459,6 +459,16 @@ fn snap_near_teleport(player: &mut Player, cam_yaw: &mut f32, t: &TeleportMessag
     hold_until_resident(player, now);
     // Voids any self ride: `drive_self_ride` drops it rather than mirror the stale pose over this.
     player.ride_abort = true;
+    // `0x617e90` ends the spline (`0x619e80`) and then starts a fall from rest itself
+    // (`0x7c61c0`), refused while swimming, rooted or already falling (`0x7c61d6`). Armed here,
+    // not left to the mover's hold frame, which a ride still running this frame skips: a taxi
+    // ends in this snap onto its node, above the floor.
+    if !player.swimming
+        && !player.modes.rooted
+        && player.ref_body.st.flags & super::mover::FALLING_BIT == 0
+    {
+        super::mover::arm_reference_fall(player);
+    }
 }
 
 /// The teleport apply `0x617e90`'s reload, for every teleport that reaches it (the ack's snap and
@@ -963,6 +973,22 @@ mod teleport_tests {
         assert_eq!(player.pos, wow_to_bevy(t.position));
         assert_eq!((player.face_yaw, cam_yaw), (1.25, 1.25));
         assert!(player.settling && player.ride_abort && player.world_stale);
+        assert!(
+            player.ref_body.st.flags & super::super::mover::FALLING_BIT != 0
+                && player.ref_body.st.fa0 == 0.0,
+            "`0x617e90` starts a fall from rest (`0x7c61c0`)"
+        );
+        let mut swimmer = Player {
+            active: true,
+            swimming: true,
+            ..Default::default()
+        };
+        snap_near_teleport(&mut swimmer, &mut cam_yaw, &t, 10.0);
+        assert_eq!(
+            swimmer.ref_body.st.flags & super::super::mover::FALLING_BIT,
+            0,
+            "refused while swimming (`0x7c61d6`)"
+        );
     }
 
     /// `0x617e90` reloads the world only for `d² > 900` of the unit the camera follows
