@@ -1135,6 +1135,7 @@ fn a_marker_change_rebuilds_then_signals_in_place() {
         reads: MapSetterReads {
             explored: None,
             sources: Some(Vec::new()),
+            player: None,
         },
         ..Default::default()
     };
@@ -1198,6 +1199,7 @@ fn the_setter_reads_the_bytes_and_the_sources_at_its_run() {
         reads: MapSetterReads {
             explored: Some(northshire),
             sources: Some(vec![inn]),
+            player: None,
         },
         ..Default::default()
     };
@@ -1209,6 +1211,47 @@ fn the_setter_reads_the_bytes_and_the_sources_at_its_run() {
     let mut lacking = Setter::default();
     s.hosted(&mut lacking, |s| s.run("SetMapZoom(2, 1)").unwrap());
     assert_eq!(counts(&s), (1, 1), "a host lacking both leaves the copies");
+}
+
+/// `SetMapToCurrentZone` resolves the active player at the call (`0x4a7e20` → `0x4a6650`), off
+/// its map and the zone `0x494780` stored before it signalled the zone events: a handler of those
+/// events lands on the new map even when the frame's feed still holds the old one, and a host that
+/// lacks the answer leaves the fed copy.
+#[test]
+fn set_map_to_current_zone_resolves_the_player_at_the_call() {
+    let mut s = script();
+    push_catalog(&mut s);
+    push_direct_areas(&mut s);
+    s.set_world_map_explored(vec![u32::MAX; 64]);
+    s.set_world_map_landmark_sources(Vec::new());
+    // The feed's copy: the player still in Elwynn, as the frame before the worldport left it.
+    s.set_world_map_feed(Some((2, 1)), None, None);
+    let info = |s: &UiScript| {
+        s.eval::<(Option<String>, i64)>("return GetMapInfo(), GetCurrentMapContinent()")
+            .unwrap()
+    };
+    let mut lacking = Setter::default();
+    s.hosted(&mut lacking, |s| s.run("SetMapToCurrentZone()").unwrap());
+    assert_eq!(
+        info(&s),
+        (Some("Elwynn".into()), 2),
+        "control: the fed copy"
+    );
+
+    let mut host = Setter {
+        reads: MapSetterReads {
+            explored: None,
+            sources: None,
+            player: Some((None, Some(443))),
+        },
+        ..Default::default()
+    };
+    s.hosted(&mut host, |s| s.run("SetMapToCurrentZone()").unwrap());
+    assert_eq!(
+        info(&s),
+        (Some("WarsongGulch".into()), -1),
+        "the player's map now, not the fed copy"
+    );
 }
 
 /// `GetCorpseMapPosition` reads the corpse cache at the call (`0x4a86df` → `0x4a7960` →
