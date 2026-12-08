@@ -60,6 +60,9 @@ impl Growth {
 /// the largest log node count (`setnodevector`, `0x6fa5e2`).
 const MAXBITS: u32 = 24;
 
+/// Sentinel for [`Table::index_table`] meaning no cached table-valued `__index` metamethod.
+const NO_INDEX_TABLE: u32 = u32::MAX;
+
 /// Aligned to a cache line, which makes it two lines long: the heap reaches a table by index,
 /// and a power-of-two size turns that index into a shift instead of a multiply.
 #[derive(Clone, Debug)]
@@ -76,6 +79,10 @@ pub struct Table {
     pub meta: Option<TableRef>,
     /// 5.0's `flags`: a set bit caches "this metamethod is absent" (`luaT_gettm`).
     pub flags: u8,
+    /// Cached table-valued `__index` entry when this table is used as a metatable, or
+    /// [`NO_INDEX_TABLE`] when absent, non-table, or not yet populated. Cleared on any hash write
+    /// or weak-value removal so it can never dangle or go stale.
+    index_table: std::cell::Cell<u32>,
     /// The size `table.setn` remembered, 5.0's `n`-less `getn` (the client's `getsizes` store,
     /// `0x6f4fc0`), negative as given.
     pub setn: Option<i32>,
@@ -209,6 +216,7 @@ impl Table {
             firstfree: 0,
             meta: None,
             flags: 0,
+            index_table: std::cell::Cell::new(NO_INDEX_TABLE),
             setn: None,
             weak: 0,
             owner: 0,
@@ -232,6 +240,7 @@ impl Table {
             firstfree: 0,
             meta: None,
             flags: 0,
+            index_table: std::cell::Cell::new(NO_INDEX_TABLE),
             setn: None,
             weak: 0,
             owner: 0,
@@ -267,6 +276,8 @@ impl Table {
             n.dead = false;
         }
         self.hint_key.set(Value::Nil);
+        self.flags = 0;
+        self.index_table.set(NO_INDEX_TABLE);
     }
 
     /// The hash part is the dummy node: 5.0 shares one, which never keeps a key.
@@ -373,8 +384,25 @@ impl Table {
     pub fn slot_mut(&mut self, s: Slot) -> &mut Value {
         match s {
             Slot::Array(i) => &mut self.array[i],
-            Slot::Node(i) => &mut self.node[i].val,
+            Slot::Node(i) => {
+                self.flags = 0;
+                self.index_table.set(NO_INDEX_TABLE);
+                &mut self.node[i].val
+            }
         }
+    }
+
+    /// Cached table-valued `__index` metamethod when this table is used as a metatable.
+    #[inline(always)]
+    pub(crate) fn cached_index_table(&self) -> Option<TableRef> {
+        let raw = self.index_table.get();
+        (raw != NO_INDEX_TABLE).then_some(TableRef(raw))
+    }
+
+    /// Populate the cached table-valued `__index` entry for this metatable.
+    #[inline(always)]
+    pub(crate) fn set_cached_index_table(&self, tr: TableRef) {
+        self.index_table.set(tr.0);
     }
 
     /// A raw read.
@@ -487,6 +515,7 @@ impl Table {
     /// found.
     pub fn slot_for(&mut self, key: Value) -> Result<Slot, KeyError> {
         self.flags = 0;
+        self.index_table.set(NO_INDEX_TABLE);
         match self.find(key) {
             Some(Slot::Node(i)) if self.node[i].dead => {}
             Some(s) => return Ok(s),

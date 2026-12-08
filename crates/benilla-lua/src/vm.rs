@@ -1144,17 +1144,24 @@ impl Vm {
             let Some(m) = self.heap.table(tr).meta else {
                 return Some(Value::Nil);
             };
-            match (self.heap.table(m).get_ref(&Value::Str(self.names.index))).unpack() {
-                V::Nil => return Some(Value::Nil),
-                V::Table(next) => {
-                    let v = self.heap.table(next).get_ref(key);
-                    if !v.is_nil() {
-                        return Some(v);
+            let mt = self.heap.table(m);
+            let next = if let Some(next) = mt.cached_index_table() {
+                next
+            } else {
+                match mt.get_str(Value::Str(self.names.index)).unpack() {
+                    V::Nil => return Some(Value::Nil),
+                    V::Table(next) => {
+                        mt.set_cached_index_table(next);
+                        next
                     }
-                    tr = next;
+                    _ => return None,
                 }
-                _ => return None,
+            };
+            let v = self.heap.table(next).get_ref(key);
+            if !v.is_nil() {
+                return Some(v);
             }
+            tr = next;
         }
         None
     }
@@ -2791,9 +2798,22 @@ impl Vm {
                     match self.heap.table(tr).meta {
                         None => Some(Value::Nil),
                         Some(m) => {
-                            let idx = self.heap.table(m).get_str(Value::Str(self.names.index));
-                            match idx.as_table() {
-                                Some(t2) => {
+                            let mt = self.heap.table(m);
+                            let idx_tab = if let Some(t2) = mt.cached_index_table() {
+                                Some(Some(t2))
+                            } else {
+                                let idx = mt.get_str(Value::Str(self.names.index));
+                                match idx.as_table() {
+                                    Some(t2) => {
+                                        mt.set_cached_index_table(t2);
+                                        Some(Some(t2))
+                                    }
+                                    None if idx.is_nil() => Some(None),
+                                    None => None,
+                                }
+                            };
+                            match idx_tab {
+                                Some(Some(t2)) => {
                                     let v = self.heap.table(t2).get_str(key);
                                     if !v.is_nil() {
                                         Some(v)
@@ -2801,7 +2821,7 @@ impl Vm {
                                         self.index_meta_fast(tr, &key)
                                     }
                                 }
-                                None if idx.is_nil() => Some(Value::Nil),
+                                Some(None) => Some(Value::Nil),
                                 None => None,
                             }
                         }
