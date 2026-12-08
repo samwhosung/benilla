@@ -18,13 +18,51 @@ use crate::player::Player;
 use crate::ui_taxi::TaxiState;
 use benilla_assets::{LockRecover, WorldAssets};
 
-/// The flight under test: Stormwind (node 2) to Sentinel Hill (node 4), TaxiPath 6.
-const SRC_NODE: u32 = 2;
-const DEST_NODE: u32 = 4;
-const TAXI_PATH: u32 = 6;
-/// Dungar Longdrink's spawn (vmangos `creature` guid 79658, entry 352, map 0); the flight master
-/// is then found in the streamed world by his npc flag.
-const FLIGHTMASTER_AT: [f32; 3] = [-8835.8, 490.1, 109.7];
+/// The flight under test: Stormwind (node 2) to Sentinel Hill (node 4), TaxiPath 6, from Dungar
+/// Longdrink's spawn (vmangos `creature` guid 79658, entry 352, map 0); the flight master is then
+/// found in the streamed world by his npc flag. `WOW_PROBE_TAXI_ROUTE=src,dest,path,x,y,z` flies
+/// another route from another spot (`,map` appended for another map than 0).
+#[derive(Clone, Copy)]
+struct Route {
+    src: u32,
+    dest: u32,
+    path: u32,
+    at: [f32; 3],
+    map: u32,
+}
+
+impl Route {
+    fn from_env() -> Self {
+        let stock = Route {
+            src: 2,
+            dest: 4,
+            path: 6,
+            at: [-8835.8, 490.1, 109.7],
+            map: 0,
+        };
+        let Ok(spec) = std::env::var("WOW_PROBE_TAXI_ROUTE") else {
+            return stock;
+        };
+        let v: Vec<f32> = spec
+            .split(',')
+            .filter_map(|p| p.trim().parse().ok())
+            .collect();
+        match v[..] {
+            [src, dest, path, x, y, z] | [src, dest, path, x, y, z, _] => Route {
+                src: src as u32,
+                dest: dest as u32,
+                path: path as u32,
+                at: [x, y, z],
+                map: v.get(6).map_or(0, |&m| m as u32),
+            },
+            _ => {
+                warn!("PROBE taxi: WOW_PROBE_TAXI_ROUTE={spec:?} is not src,dest,path,x,y,z[,map]");
+                stock
+            }
+        }
+    }
+}
+
 /// `UNIT_NPC_FLAG_FLIGHTMASTER` (bit 3).
 const NPC_FLAG_FLIGHTMASTER: u32 = 0x8;
 /// vmangos `PLAYER_FLIGHT_SPEED` in yd/s (`WaypointMovementGenerator.cpp:390`).
@@ -61,6 +99,7 @@ struct Expectations {
 /// (riding the spline), `PostLand`, `Done`.
 #[derive(Resource, Default)]
 struct TaxiProbe {
+    route: Option<Route>,
     expect: Expectations,
     phase: Phase,
 }
@@ -102,17 +141,19 @@ enum Phase {
 }
 
 fn load_expectations(mut probe: ResMut<TaxiProbe>, world_assets: Option<Res<WorldAssets>>) {
+    let route = Route::from_env();
+    probe.route = Some(route);
     let Some(world_assets) = world_assets else {
         return;
     };
     let mut chain = world_assets.chain.lock_recover();
     match load_taxi_nodes(&mut chain) {
-        Ok(nodes) => probe.expect.dest_pos = nodes.get(DEST_NODE).map(|n| n.pos),
+        Ok(nodes) => probe.expect.dest_pos = nodes.get(route.dest).map(|n| n.pos),
         Err(e) => warn!("PROBE taxi: TaxiNodes.dbc unavailable ({e:#}) — arrival check off"),
     }
     match load_taxi_path_nodes(&mut chain) {
         Ok(paths) => {
-            probe.expect.path_len = paths.path(TAXI_PATH).map(|nodes| {
+            probe.expect.path_len = paths.path(route.path).map(|nodes| {
                 nodes
                     .windows(2)
                     .map(|w| {
@@ -153,10 +194,12 @@ fn taxi_probe(
         return;
     };
     let now = time.elapsed_secs_f64();
+    let route = probe.route.unwrap_or_else(Route::from_env);
+    let (src_node, dest_node, taxi_path) = (route.src, route.dest, route.path);
     match probe.phase {
         Phase::Wait => {
-            let [x, y, z] = FLIGHTMASTER_AT;
-            info!("PROBE taxi: hopping to the Stormwind flight master at ({x}, {y}, {z})");
+            let [x, y, z] = route.at;
+            info!("PROBE taxi: hopping to the flight master at ({x}, {y}, {z})");
             // The fare comes from the character's purse; a NOT_ENOUGH_MONEY reply means it is
             // empty (`.modify money` refills it).
             let _ = net
@@ -164,7 +207,7 @@ fn taxi_probe(
                 .send(ClientCommand::SetSelection { guid: self_guid.0 });
             for text in [
                 ".taxicheat on".to_string(),
-                format!(".go xyz {x} {y} {z} 0"),
+                format!(".go xyz {x} {y} {z} {}", route.map),
             ] {
                 let _ = net.0.send(ClientCommand::Chat {
                     kind: crate::net::ChatKind::Say,
@@ -181,12 +224,38 @@ fn taxi_probe(
                 return;
             }
             let me = player.pos;
+            // The hop has landed only once the body stands near the route's start; a login at
+            // another flight master would otherwise be taken for it.
+            let start = benilla_assets::coords::wow_to_bevy(route.at);
+            if me.distance(start) > 60.0 {
+                if now - sent_at > 15.0 {
+                    error!("PROBE taxi: FAILURE — the hop never reached the route's start");
+                    probe.phase = Phase::Done;
+                }
+                return;
+            }
             let fm = units.iter().find(|(_, net_e, store, tf)| {
                 net_e.kind == benilla_protocol::EntityKind::Unit
                     && store.0.unit_npc_flags() & NPC_FLAG_FLIGHTMASTER != 0
                     && tf.translation.distance(me) < 15.0
             });
-            if let Some((guid, ..)) = fm {
+            if let Some((guid, _, _, tf)) = fm.filter(|(.., tf)| tf.translation.distance(me) > 4.0)
+            {
+                // The query answers only within interaction range (`GetNPCIfCanInteractWith`):
+                // a node's position is not its flight master's, so stand at the NPC first.
+                let [x, y, z] = bevy_to_wow(tf.translation);
+                info!(
+                    "PROBE taxi: flight master {:#x} out of reach — hopping beside it",
+                    guid.0
+                );
+                let _ = net.0.send(ClientCommand::Chat {
+                    kind: crate::net::ChatKind::Say,
+                    target: None,
+                    text: format!(".go xyz {x} {y} {z} {}", route.map),
+                    language: None,
+                });
+                probe.phase = Phase::Hopped { sent_at: now };
+            } else if let Some((guid, ..)) = fm {
                 info!(
                     "PROBE taxi: flight master {:#x} in range — querying nodes",
                     guid.0
@@ -214,17 +283,17 @@ fn taxi_probe(
                      nodes",
                     open.flightmaster, open.nearest_node
                 );
-                if open.nearest_node != SRC_NODE {
+                if open.nearest_node != src_node {
                     warn!(
-                        "PROBE taxi: nearest node {} != expected {SRC_NODE} (flying anyway)",
+                        "PROBE taxi: nearest node {} != expected {src_node} (flying anyway)",
                         open.nearest_node
                     );
                 }
-                info!("PROBE taxi: activating {SRC_NODE} -> {DEST_NODE} (TaxiPath {TAXI_PATH})");
+                info!("PROBE taxi: activating {src_node} -> {dest_node} (TaxiPath {taxi_path})");
                 let _ = net.0.send(ClientCommand::ActivateTaxi {
                     guid: flightmaster,
                     source_node: open.nearest_node,
-                    dest_node: DEST_NODE,
+                    dest_node,
                 });
                 probe.phase = Phase::Activated { sent_at: now };
             } else if now - sent_at > 2.0 && !retried {
@@ -347,7 +416,7 @@ fn taxi_probe(
             };
             let level_ok = |ok: bool| if ok { "ok" } else { "MISMATCH" };
             info!(
-                "PROBE taxi: {verdict} — landed at ({:.1}, {:.1}, {:.1}); dist to node {DEST_NODE} \
+                "PROBE taxi: {verdict} — landed at ({:.1}, {:.1}, {:.1}); dist to node {dest_node} \
                  {} ({}); flight {flew_for:.1}s vs predicted {} ({}); in-flight anims 91/135 ({}); \
                  max pitch {max_pitch:.2} rad ({}); max bank {max_bank:.2} rad ({})",
                 wow[0],
