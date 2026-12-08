@@ -678,7 +678,7 @@ impl Table {
     /// table (`invalid key for 'next'`).
     pub fn next(&self, key: Value) -> Result<Option<(Value, Value)>, InvalidKey> {
         // `luaH_index`, or where the last step stopped.
-        let mut i: i64 = match key {
+        let i: i64 = match key {
             Value::Nil => -1,
             k if k == self.hint_key.get() => self.hint_pos.get() as i64,
             _ => match arrayindex(key) {
@@ -690,26 +690,29 @@ impl Table {
                 },
             },
         };
-        i += 1;
-        while (i as usize) < self.array.len() {
-            let v = self.array[i as usize];
-            if !v.is_nil() {
-                let k = Value::Num((i + 1) as f64);
-                self.hint_key.set(k);
-                self.hint_pos.set(i as u32);
-                return Ok(Some((k, v)));
+        let start = (i + 1) as usize;
+        let arr_len = self.array.len();
+        if start < arr_len {
+            for (off, &v) in self.array[start..].iter().enumerate() {
+                if !v.is_nil() {
+                    let idx = start + off;
+                    let k = Value::Num((idx + 1) as f64);
+                    self.hint_key.set(k);
+                    self.hint_pos.set(idx as u32);
+                    return Ok(Some((k, v)));
+                }
             }
-            i += 1;
         }
-        let mut n = i as usize - self.array.len();
-        while n < self.node.len() {
-            let node = &self.node[n];
-            if !node.val.is_nil() {
-                self.hint_key.set(node.key);
-                self.hint_pos.set((n + self.array.len()) as u32);
-                return Ok(Some((node.key, node.val)));
+        let n_start = start.saturating_sub(arr_len);
+        if n_start < self.node.len() {
+            for (off, node) in self.node[n_start..].iter().enumerate() {
+                if !node.val.is_nil() {
+                    let n = n_start + off;
+                    self.hint_key.set(node.key);
+                    self.hint_pos.set((n + arr_len) as u32);
+                    return Ok(Some((node.key, node.val)));
+                }
             }
-            n += 1;
         }
         Ok(None)
     }
