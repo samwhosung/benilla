@@ -290,7 +290,11 @@ impl Table {
     }
 
     /// `hashmod`: modulo an odd number, for numbers and pointers.
+    #[inline(always)]
     fn hashmod(&self, h: u32) -> usize {
+        if self.lsizenode <= 1 {
+            return 0;
+        }
         (h % (((self.sizenode() - 1) as u32) | 1)) as usize
     }
 
@@ -417,9 +421,13 @@ impl Table {
     /// `get` for a key known to be a string: the hash chain alone.
     #[inline(always)]
     pub fn get_str(&self, key: Value) -> Value {
-        let mut i = key.str_hash_bits() as usize & (self.node.len() - 1);
+        let nodes = self.node.as_slice();
+        debug_assert!(!nodes.is_empty());
+        let mut i = key.str_hash_bits() as usize & (nodes.len() - 1);
         loop {
-            let n = &self.node[i];
+            // SAFETY: `nodes.len()` is a non-zero power of two, and every non-negative `next` link
+            // in a live table is `< nodes.len()`.
+            let n = unsafe { nodes.get_unchecked(i) };
             if n.key == key {
                 return n.val;
             }
@@ -442,9 +450,29 @@ impl Table {
                 }
             }
             V::Str(s) => {
-                let mut i = s.hash as usize & (self.node.len() - 1);
+                let nodes = self.node.as_slice();
+                debug_assert!(!nodes.is_empty());
+                let mut i = s.hash as usize & (nodes.len() - 1);
                 loop {
-                    let n = &self.node[i];
+                    // SAFETY: as `get_str`.
+                    let n = unsafe { nodes.get_unchecked(i) };
+                    if n.key == *key {
+                        return n.val;
+                    }
+                    if n.next < 0 {
+                        return Value::Nil;
+                    }
+                    i = n.next as usize;
+                }
+            }
+            V::Table(r) => {
+                let nodes = self.node.as_slice();
+                debug_assert!(!nodes.is_empty());
+                let mut i = self.hashmod(r.0);
+                loop {
+                    // SAFETY: `hashmod` returns `< 2^lsizenode == nodes.len()`, and every
+                    // non-negative `next` link in a live table is `< nodes.len()`.
+                    let n = unsafe { nodes.get_unchecked(i) };
                     if n.key == *key {
                         return n.val;
                     }
@@ -508,6 +536,53 @@ impl Table {
         };
         *self.slot_mut(s) = val;
         Ok(())
+    }
+
+    /// `luaH_set` for a key known to be a string: walks the hash chain directly without array-index
+    /// or nil/NaN checks.
+    #[inline(always)]
+    pub fn set_str(&mut self, key: Value, val: Value) -> Result<(), KeyError> {
+        debug_assert!(matches!(key.unpack(), V::Str(_)));
+        self.flags = 0;
+        self.index_table.set(NO_INDEX_TABLE);
+        let mut i = key.str_hash_bits() as usize & (self.node.len() - 1);
+        loop {
+            let n = &mut self.node[i];
+            if n.key == key {
+                if !n.dead {
+                    n.val = val;
+                    return Ok(());
+                }
+                break;
+            }
+            if n.next < 0 {
+                break;
+            }
+            i = n.next as usize;
+        }
+        let s = self.newkey(key)?;
+        *self.slot_mut(s) = val;
+        Ok(())
+    }
+
+    /// Find an existing live hash slot for a key known to be a string.
+    #[inline(always)]
+    pub fn find_str(&self, key: Value) -> Option<usize> {
+        debug_assert!(matches!(key.unpack(), V::Str(_)));
+        let nodes = self.node.as_slice();
+        debug_assert!(!nodes.is_empty());
+        let mut i = key.str_hash_bits() as usize & (nodes.len() - 1);
+        loop {
+            // SAFETY: as `get_str`.
+            let n = unsafe { nodes.get_unchecked(i) };
+            if n.key == key {
+                return (!n.dead).then_some(i);
+            }
+            if n.next < 0 {
+                return None;
+            }
+            i = n.next as usize;
+        }
     }
 
     /// `luaH_set`: the slot for `key`, made if absent. 5.0 makes a key even to store `nil`. A
