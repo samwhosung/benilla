@@ -587,7 +587,8 @@ fn gate_doodad_anim(
         } else {
             // Meshed: the fade and cull authorities' `Hidden` carries their verdicts, and the
             // frustum term is the one Bevy's culling (`ViewVisibility`) never writes here; the
-            // reference animates only the worklist, which passes the 6-plane test (`0x683700`).
+            // reference animates only the worklist, which passes the terrain-band and map-object
+            // group 6-plane tests (`0x683700` and `0x6838f0`).
             host.meshes
                 .iter()
                 .any(|&e| vis.get(e).is_ok_and(|v| *v != Visibility::Hidden))
@@ -1571,7 +1572,7 @@ mod tests {
 
     /// A transport's prop builds its sphere in the transport's frame; the gate judges it where the
     /// prop is this frame, as the tick re-poses the map object's defs before the def cull
-    /// (`0x698f50` → `0x6a2070` → `0x6a81d0`, then `0x683700`), and re-judges it as the ship moves under a
+    /// (`0x698f50` → `0x6a2070` → `0x6a81d0`, then `0x6838f0`), and re-judges it as the ship moves under a
     /// still camera.
     #[test]
     fn a_carried_host_is_culled_where_its_mover_has_it() {
