@@ -243,6 +243,9 @@ pub struct Vm {
     /// instead of capturing it, so a cloned VM's closures reach the clone's host. Weak, so the
     /// host owning this VM makes no cycle.
     pub host: Option<std::rc::Weak<dyn std::any::Any>>,
+    /// Cached raw pointer to the embedding host's state alongside [`Self::host`], letting host
+    /// callbacks avoid `Weak::upgrade` and `Rc::downcast` on every call while `host` is live.
+    pub host_ptr: *const (),
     /// How the host runs its own code against this VM from inside it (`Vm::as_host`): it makes
     /// the `&mut Vm` it is handed the one its API reaches, as for a callback.
     pub reentry: Option<Reentry>,
@@ -495,6 +498,7 @@ impl Vm {
             abort: None,
             profile: None,
             host: None,
+            host_ptr: std::ptr::null(),
             reentry: None,
             rand: crate::lib_math::CrtRand::from_clock(),
             identity: Default::default(),
