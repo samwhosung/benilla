@@ -2,8 +2,8 @@
 //! (same source commit as the crate): the 3×3 determinant, adjugate and inverse
 //! (`systems/collision/airborne.md#crease-helpers`), `TransformPoint` and `__ftol`.
 
-/// `0x7bc040`'s Sarrus form as `0x7bd820`'s caller reads it: three positive products summed and
-/// three negative ones subtracted, in the order below, rounded to `f32`.
+/// `Matrix3Determinant` (`0x7be0e0`): the rule of Sarrus, three positive products summed and three
+/// negative ones subtracted, in the order below, rounded to `f32`.
 #[must_use]
 pub fn det3b(m: &[f32; 9]) -> f32 {
     let f = f64::from;

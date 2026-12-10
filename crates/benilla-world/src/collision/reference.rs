@@ -552,12 +552,11 @@ mod chest_rock {
 
     #[test]
     fn a_jump_against_the_chest_rock_does_not_walk_on_up_it() {
-        // The live probe that found a level-glide lookahead: from (5911.1, 607.9), heading
-        // 2.607 rad, one jump 0.45 s into the run lands against the rock's face, and the walk
-        // goes on into it. The step-up probe asks the fall-away lookahead (`0x635f80`) whether a
-        // fall from the steep landing carries the body clear; it must simulate a real fall,
-        // `(+0x68, +0x6c, −D)`, or it certifies the face and the body walks up the rock (to 5.8
-        // live).
+        // From (5911.1, 607.9), heading 2.607 rad, one jump 0.45 s into the run lands against
+        // the rock's face, and the walk goes on into it. The step-up probe asks the fall-away
+        // lookahead (`0x635f80`) whether a fall from the steep landing carries the body clear; it
+        // must simulate a real fall, `(+0x68, +0x6c, −D)`, or it certifies the face and the body
+        // walks up the rock.
         let Some(tris) = rock_world() else {
             return;
         };
@@ -580,8 +579,8 @@ mod chest_rock {
 
     #[test]
     fn the_chest_rock_is_climbed_only_at_a_few_spots() {
-        // Thorsten, 2026-12-04: in the original client the rock is climbed with two quick jumps,
-        // and only at a few spots. A night elf female's body (half-width 0.278, height 2.25) runs
+        // In the original client the rock is climbed with two quick jumps, and only at a few
+        // spots. A night elf female's body (half-width 0.278, height 2.25) runs
         // in from 32 directions, aimed at the chest and 1.5 and 3 yd to either side, jumping at
         // one of 11 moments and again as she next stands (at once, a little later, or never).
         // The walk's step-up probe certifies a steep landing only when the fall-away lookahead
@@ -616,7 +615,6 @@ mod chest_rock {
                 (climbs, runs, spots)
             })
             .unwrap();
-        eprintln!("CHEST ROCK: {climbs} of {runs} approaches stand on top, at {spots:?}");
         assert!(climbs > 0, "the rock can be climbed from somewhere");
         assert!(
             climbs * 20 < runs,
