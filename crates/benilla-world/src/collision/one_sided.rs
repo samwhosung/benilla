@@ -1,41 +1,31 @@
-//! One-sided movement collision. The reference gathers faces at their file winding (`0x671cc0`)
+//! One-sided movement casts. The reference gathers faces at their file winding (`0x671cc0`)
 //! and its resolver skips any with `n·dir > −1e-5` (`0x632700`) for every caller of `0x632ba0`:
 //! falling, walking, step-up, ground settle, transports and the water surface, so a floor is
 //! filtered exactly like a wall.
 //!
 //! parry's trimesh is two-sided, and a first-hit cast cannot yield the front face behind a
-//! backface, so this re-runs avian's `move_and_slide` over its public pieces and gates each
-//! triangle in its own BVH walk. The winding seen is the authored one: `Collider::trimesh` keeps
-//! it, and every transform is a rotation. Convex colliders stay whole-shape, and camera and
-//! line-of-sight casts stay two-sided, as the reference's segment kernel is (`0x7c29f0`).
+//! backface, so the casts here gate each triangle in their own BVH walk. The winding seen is the
+//! authored one: `Collider::trimesh` keeps it, and every transform is a rotation. Convex colliders
+//! stay whole-shape, and camera and line-of-sight casts stay two-sided, as the reference's segment
+//! kernel is (`0x7c29f0`).
 //!
-//! Deviation: for the remote dead-reckon and the creature path the slide, step and snap are
-//! avian's kinematic controller, with parry's edge-hit normals, not the reference's resolver; only
-//! its face filters, the facing law and the backface band, are ported, the band on the reference's
-//! own volume standing at the capsule's feet ([`Band`]), because the reference layer is assembled
-//! for the local mover first and these open-loop paths hold the server's pose. The local player
-//! resolves through the reference layer itself (`benilla-collision`, over [`super::reference`]). A cast also reports the hit face's own normal, and every
-//! class the reference takes from its face record reads it: the ground classify, the settle snap,
-//! the step trigger and the step-up's floor (`0x6334e6`, `0x636ecf`, `0x636592`), except on a
-//! shared edge ([`EDGE_TIE`]).
+//! Every mover resolves through the reference layer (`benilla-collision`, over
+//! [`super::reference`]). Here are the probes beside it: the one-sided ray ([`cast_ray`]) and the
+//! shape cast ([`cast_move`]), which carries the facing law and the backface band on the
+//! reference's own volume standing at the shape's feet ([`Band`]) and reports the hit face's own
+//! normal, except on a shared edge ([`EDGE_TIE`]).
 //!
 //! There is no depenetration: the reference's resolver (`0x634040`) is a sweep with no push-out, so
 //! a body inside geometry, such as a player the server seats inside a chair's box, walks out
 //! through the faces wound away from it instead of being shoved sideways.
 
-use avian3d::character_controller::move_and_slide::{
-    MoveAndSlide, MoveAndSlideConfig, MoveAndSlideHitData, MoveAndSlideHitResponse,
-    MoveAndSlideOutput, MoveHitData,
-};
+use avian3d::character_controller::move_and_slide::{MoveAndSlide, MoveHitData};
 use avian3d::parry::bounding_volume::Aabb as ParryAabb;
 use avian3d::parry::math::Pose3;
-use avian3d::parry::query::{
-    cast_shapes, contact, Ray, RayCast, ShapeCastOptions, ShapeCastStatus,
-};
+use avian3d::parry::query::{cast_shapes, Ray, RayCast, ShapeCastOptions, ShapeCastStatus};
 use avian3d::parry::shape::Triangle;
 use avian3d::prelude::*;
 use bevy::prelude::*;
-use core::time::Duration;
 
 use super::BodyHit;
 
@@ -299,203 +289,6 @@ pub(crate) fn cast_ray(
     best
 }
 
-/// One-sided [`MoveAndSlide::move_and_slide`]: avian's sweep, plane collection and velocity
-/// projection over the gated faces, without its depenetration; `on_hit` keeps avian's contract.
-pub(crate) fn move_and_slide(
-    ms: &MoveAndSlide<'_, '_>,
-    shape: &Collider,
-    shape_position: Vec3,
-    mut velocity: Vec3,
-    delta_time: Duration,
-    config: &MoveAndSlideConfig,
-    filter: &SpatialQueryFilter,
-    mut on_hit: impl FnMut(MoveAndSlideHitData) -> MoveAndSlideHitResponse,
-) -> MoveAndSlideOutput {
-    let mut position = shape_position;
-    let mut time_left = delta_time.as_secs_f32();
-    let skin_width = ms.length_unit.0 * config.skin_width;
-
-    for _ in 0..config.move_and_slide_iterations {
-        let sweep = time_left * velocity;
-        let Ok((vel_dir, distance)) = Dir3::new_and_length(sweep) else {
-            break;
-        };
-        const MIN_DISTANCE: f32 = 1e-4;
-        if distance < MIN_DISTANCE {
-            break;
-        }
-
-        let Some(sweep_hit) = cast_move(ms, shape, position, sweep, skin_width, filter) else {
-            position += sweep;
-            break;
-        };
-
-        time_left -= time_left * (sweep_hit.distance / distance);
-        position += *vel_dir * sweep_hit.distance;
-
-        let mut planes: Vec<Dir3> = config.planes.clone();
-        let mut first_normal = Dir3::new_unchecked(sweep_hit.normal1);
-        let hit_response = on_hit(MoveAndSlideHitData {
-            entity: sweep_hit.entity,
-            point: sweep_hit.point2,
-            normal: &mut first_normal,
-            collision_distance: sweep_hit.collision_distance,
-            distance: sweep_hit.distance,
-            position: &mut position,
-            velocity: &mut velocity,
-        });
-        if hit_response == MoveAndSlideHitResponse::Accept {
-            planes.push(first_normal);
-        } else if hit_response == MoveAndSlideHitResponse::Abort {
-            break;
-        }
-
-        // avian's contact-plane pass, gated with the velocity as the motion.
-        let mut aborted = false;
-        for_each_contact(
-            ms,
-            shape,
-            position,
-            skin_width * 2.0,
-            filter,
-            velocity,
-            (time_left * velocity).length(),
-            |entity, point, normal, _dist| {
-                let mut normal = Dir3::new_unchecked(normal);
-                // Prune nearly-parallel planes, keeping the most blocking version (avian's rule).
-                for existing in planes.iter_mut() {
-                    if normal.dot(**existing) >= config.plane_similarity_dot_threshold {
-                        if normal.dot(velocity) < existing.dot(velocity) {
-                            *existing = normal;
-                        }
-                        return true;
-                    }
-                }
-                if planes.len() >= config.max_planes {
-                    return false;
-                }
-                let hit_response = on_hit(MoveAndSlideHitData {
-                    entity,
-                    point,
-                    normal: &mut normal,
-                    collision_distance: sweep_hit.collision_distance,
-                    distance: sweep_hit.distance,
-                    position: &mut position,
-                    velocity: &mut velocity,
-                });
-                match hit_response {
-                    MoveAndSlideHitResponse::Accept => {
-                        planes.push(normal);
-                        true
-                    }
-                    MoveAndSlideHitResponse::Ignore => true,
-                    MoveAndSlideHitResponse::Abort => {
-                        aborted = true;
-                        false
-                    }
-                }
-            },
-        );
-
-        velocity = MoveAndSlide::project_velocity(velocity, &planes);
-
-        if aborted {
-            break;
-        }
-    }
-
-    MoveAndSlideOutput {
-        position,
-        projected_velocity: velocity,
-    }
-}
-
-/// Visits each contact of `shape` within `prediction` for the slide's planes: a triangle counts
-/// when its authored normal opposes `motion` and the mover is on its front side, and an overlapped
-/// one only inside the band of a `sweep_len` sweep. The callback gets
-/// `(entity, point, normal toward the mover, distance, negative when penetrating)` and returns
-/// `false` to stop; convex colliders are ungated.
-#[allow(clippy::too_many_arguments)]
-fn for_each_contact(
-    ms: &MoveAndSlide<'_, '_>,
-    shape: &Collider,
-    position: Vec3,
-    prediction: f32,
-    filter: &SpatialQueryFilter,
-    motion: Vec3,
-    sweep_len: f32,
-    mut callback: impl FnMut(Entity, Vec3, Vec3, f32) -> bool,
-) {
-    let Ok(motion_dir) = Dir3::new(motion) else {
-        return; // a zero velocity has nothing to clip
-    };
-    let band = Band::new(shape, position, motion_dir, sweep_len);
-    let a = shape.aabb(position, Quat::IDENTITY);
-    let grown = ColliderAabb {
-        min: a.min - Vec3::splat(prediction),
-        max: a.max + Vec3::splat(prediction),
-    };
-    'outer: for entity in ms.spatial_query.aabb_intersections_with_aabb(grown) {
-        let Ok((collider, pos, rot, layers)) = ms.colliders.get(entity) else {
-            continue;
-        };
-        if !filter.test(entity, layers.copied().unwrap_or_default()) {
-            continue;
-        }
-
-        if let Some(trimesh) = collider.shape_scaled().as_trimesh() {
-            let inv_rot = rot.0.inverse();
-            let local_pose = Pose3::from_parts(inv_rot * (position - pos.0), inv_rot);
-            let local_dir = inv_rot * *motion_dir;
-            for tri_id in trimesh
-                .bvh()
-                .intersect_aabb(&aabb_to_local(grown, pos.0, inv_rot))
-            {
-                let tri = trimesh.triangle(tri_id);
-                let Some(n) = tri.normal() else {
-                    continue;
-                };
-                if n.dot(local_dir) > FACING_EPS {
-                    continue;
-                }
-                let Ok(Some(c)) = contact(
-                    &Pose3::IDENTITY,
-                    &tri,
-                    &local_pose,
-                    shape.shape_scaled().as_ref(),
-                    prediction,
-                ) else {
-                    continue;
-                };
-                // Front side only: behind a face, its plane does not exist for movement.
-                if c.normal1.dot(n) <= 0.0 {
-                    continue;
-                }
-                // A face passed beyond the band is no slide plane, as the sweep never reports it.
-                if c.dist < 0.0 && !band.keeps_local(&tri, pos.0, rot.0) {
-                    continue;
-                }
-                if !callback(entity, pos.0 + rot.0 * c.point1, rot.0 * c.normal1, c.dist) {
-                    break 'outer;
-                }
-            }
-        } else {
-            let Ok(Some(c)) = contact(
-                &Pose3::from_parts(pos.0, rot.0),
-                collider.shape_scaled().as_ref(),
-                &Pose3::from_parts(position, Quat::IDENTITY),
-                shape.shape_scaled().as_ref(),
-                prediction,
-            ) else {
-                continue;
-            };
-            if !callback(entity, c.point1, c.normal1, c.dist) {
-                break 'outer;
-            }
-        }
-    }
-}
-
 /// A plane `n·q + d`, with `q` inside at or below zero, as the reference stores its planes.
 #[derive(Clone, Copy)]
 struct Plane {
@@ -750,76 +543,6 @@ pub(super) fn aabb_to_local(aabb: ColliderAabb, pos: Vec3, inv_rot: Quat) -> Par
     ParryAabb::new(mins, maxs)
 }
 
-/// One collision triangle near a point, as the movement law sees it, for the step-up probe.
-pub struct FaceProbe {
-    pub entity: Entity,
-    /// World-space normal at the authored winding, the vector the gate tests.
-    pub normal: Vec3,
-    /// World-space vertices.
-    pub(crate) verts: [Vec3; 3],
-}
-
-impl FaceProbe {
-    /// Whether this face may block a sweep heading `dir`: [`cast_move`]'s gate.
-    pub fn blocks(&self, dir: Vec3) -> bool {
-        self.normal.dot(dir) <= FACING_EPS
-    }
-
-    /// World centroid, where a face's distance ahead is measured from.
-    pub fn centroid(&self) -> Vec3 {
-        (self.verts[0] + self.verts[1] + self.verts[2]) / 3.0
-    }
-}
-
-/// Every trimesh face in the box `at ± half` that `filter` reaches, nearest centroid first. A
-/// diagnostic, ungated on purpose: it shows the faces the law rejects beside those it keeps.
-pub(crate) fn faces_near(
-    ms: &MoveAndSlide<'_, '_>,
-    at: Vec3,
-    half: Vec3,
-    filter: &SpatialQueryFilter,
-    limit: usize,
-) -> Vec<FaceProbe> {
-    let box_aabb = ColliderAabb {
-        min: at - half,
-        max: at + half,
-    };
-    let mut out = Vec::new();
-    for entity in ms.spatial_query.aabb_intersections_with_aabb(box_aabb) {
-        let Ok((collider, pos, rot, layers)) = ms.colliders.get(entity) else {
-            continue;
-        };
-        if !filter.test(entity, layers.copied().unwrap_or_default()) {
-            continue;
-        }
-        let Some(trimesh) = collider.shape_scaled().as_trimesh() else {
-            continue;
-        };
-        let inv_rot = rot.0.inverse();
-        for tri_id in trimesh
-            .bvh()
-            .intersect_aabb(&aabb_to_local(box_aabb, pos.0, inv_rot))
-        {
-            let tri = trimesh.triangle(tri_id);
-            let Some(n) = tri.normal() else {
-                continue;
-            };
-            out.push(FaceProbe {
-                entity,
-                normal: rot.0 * n,
-                verts: [tri.a, tri.b, tri.c].map(|v| pos.0 + rot.0 * v),
-            });
-        }
-    }
-    out.sort_by(|a, b| {
-        a.centroid()
-            .distance_squared(at)
-            .total_cmp(&b.centroid().distance_squared(at))
-    });
-    out.truncate(limit);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1036,33 +759,6 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(hit.is_some(), expect_block, "winding up={up} from below");
-        }
-    }
-
-    #[test]
-    fn the_slide_falls_through_a_backface_and_rests_on_a_floor() {
-        for (up, expect_above) in [(true, true), (false, false)] {
-            let end = world_with_quad(up)
-                .world_mut()
-                .run_system_once(|ms: MoveAndSlide| {
-                    move_and_slide(
-                        &ms,
-                        &capsule(),
-                        Vec3::new(0.0, 3.0, 0.0),
-                        Vec3::NEG_Y * 10.0,
-                        Duration::from_secs(1),
-                        &MoveAndSlideConfig::default(),
-                        &SpatialQueryFilter::default(),
-                        |_| MoveAndSlideHitResponse::Accept,
-                    )
-                    .position
-                })
-                .unwrap();
-            if expect_above {
-                assert!((end.y - 0.9).abs() < 0.1, "rests on the floor, got {end}");
-            } else {
-                assert!(end.y < -6.0, "falls straight through, got {end}");
-            }
         }
     }
 }

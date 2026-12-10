@@ -4,10 +4,7 @@
 //! walks under. avian cannot filter one trimesh per face, so each WMO bakes one collider per
 //! audience; terrain, doodads and GameObjects sit on the default layer, which both see.
 
-use avian3d::character_controller::move_and_slide::{
-    MoveAndSlide, MoveAndSlideConfig, MoveAndSlideHitData, MoveAndSlideHitResponse,
-    MoveAndSlideOutput, MoveHitData,
-};
+use avian3d::character_controller::move_and_slide::{MoveAndSlide, MoveHitData};
 use avian3d::prelude::*;
 use bevy::ecs::component::Component;
 use bevy::ecs::lifecycle::RemovedComponents;
@@ -126,7 +123,8 @@ pub struct GroundDecalSurface;
 pub struct PickOccluder;
 
 /// Colliders the local mover's trace skips this frame (the game's half of the reference's
-/// per-trace mask), applied by [`WorldCollision::cast_mover`]; empty on an ordinary frame.
+/// per-trace mask), applied by [`WorldCollision::query_facets_excluding`]; empty on an ordinary
+/// frame.
 #[derive(Resource, Default)]
 pub struct MoverTraceExclusions(pub bevy::ecs::entity::EntityHashSet);
 
@@ -218,20 +216,14 @@ impl WorldCollision<'_, '_> {
         movement: Vec3,
         skin_width: f32,
     ) -> Option<BodyHit> {
-        self.cast_body_with(shape, from, movement, skin_width, &Self::body_filter())
-    }
-
-    /// [`cast_body`](Self::cast_body) against a caller-supplied filter: the mover's own trace mask,
-    /// which the shared [`body_filter`](Self::body_filter) must not carry.
-    fn cast_body_with(
-        &self,
-        shape: &Collider,
-        from: Vec3,
-        movement: Vec3,
-        skin_width: f32,
-        filter: &SpatialQueryFilter,
-    ) -> Option<BodyHit> {
-        one_sided::cast_move(&self.ms, shape, from, movement, skin_width, filter)
+        one_sided::cast_move(
+            &self.ms,
+            shape,
+            from,
+            movement,
+            skin_width,
+            &Self::body_filter(),
+        )
     }
 
     /// Sweeps the camera boom: how far along `movement` the arm may reach, `None` when clear.
@@ -260,96 +252,6 @@ impl WorldCollision<'_, '_> {
     /// A one-sided ray against the body's world.
     pub fn ray_body(&self, origin: Vec3, dir: Dir3, max_distance: f32) -> Option<RayHitData> {
         one_sided::cast_ray(&self.ms, origin, dir, max_distance, &Self::body_filter())
-    }
-
-    /// Move `shape` by `velocity` for `delta_time`, sliding along what it hits.
-    pub fn slide_body(
-        &self,
-        shape: &Collider,
-        shape_position: Vec3,
-        velocity: Vec3,
-        delta_time: std::time::Duration,
-        config: &MoveAndSlideConfig,
-        on_hit: impl FnMut(MoveAndSlideHitData) -> MoveAndSlideHitResponse,
-    ) -> MoveAndSlideOutput {
-        self.slide_body_with(
-            shape,
-            shape_position,
-            velocity,
-            delta_time,
-            config,
-            &Self::body_filter(),
-            on_hit,
-        )
-    }
-
-    /// [`slide_body`](Self::slide_body) against a caller-supplied filter.
-    fn slide_body_with(
-        &self,
-        shape: &Collider,
-        shape_position: Vec3,
-        velocity: Vec3,
-        delta_time: std::time::Duration,
-        config: &MoveAndSlideConfig,
-        filter: &SpatialQueryFilter,
-        on_hit: impl FnMut(MoveAndSlideHitData) -> MoveAndSlideHitResponse,
-    ) -> MoveAndSlideOutput {
-        one_sided::move_and_slide(
-            &self.ms,
-            shape,
-            shape_position,
-            velocity,
-            delta_time,
-            config,
-            filter,
-            on_hit,
-        )
-    }
-
-    /// [`cast_body`](Self::cast_body) with this frame's [`MoverTraceExclusions`]. In the reference
-    /// the mover's trace mask gains `0x8000` when it drives a player in ghost form (`0x631658`),
-    /// and the GameObject candidacy virtual `0x5f85f0` then drops every DOOR (type 0) from the
-    /// gather: a ghost walks through closed doors. Only the mover's own sweeps take it; the
-    /// shared [`body_filter`](Self::body_filter) keeps its doors.
-    pub fn cast_mover(
-        &self,
-        shape: &Collider,
-        from: Vec3,
-        movement: Vec3,
-        skin_width: f32,
-    ) -> Option<BodyHit> {
-        self.cast_body_with(shape, from, movement, skin_width, &self.mover_filter())
-    }
-
-    /// [`slide_body`](Self::slide_body) with this frame's [`MoverTraceExclusions`].
-    pub fn slide_mover(
-        &self,
-        shape: &Collider,
-        shape_position: Vec3,
-        velocity: Vec3,
-        delta_time: std::time::Duration,
-        config: &MoveAndSlideConfig,
-        on_hit: impl FnMut(MoveAndSlideHitData) -> MoveAndSlideHitResponse,
-    ) -> MoveAndSlideOutput {
-        self.slide_body_with(
-            shape,
-            shape_position,
-            velocity,
-            delta_time,
-            config,
-            &self.mover_filter(),
-            on_hit,
-        )
-    }
-
-    /// [`body_filter`](Self::body_filter) minus this frame's exclusions; no allocation when empty.
-    fn mover_filter(&self) -> SpatialQueryFilter {
-        Self::body_filter().with_excluded_entities(self.exclusions.0.iter().copied())
-    }
-
-    /// Every front-facing triangle in a box around `at`: the step probe's face gather.
-    pub fn faces_near_body(&self, at: Vec3, half: Vec3, limit: usize) -> Vec<one_sided::FaceProbe> {
-        one_sided::faces_near(&self.ms, at, half, &Self::body_filter(), limit)
     }
 }
 

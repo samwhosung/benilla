@@ -285,9 +285,8 @@ pub(super) fn control(
         // The loot window's move-start close (`0x60e990`), run where its guard does.
         crate::ui_loot::MoveStartClose,
     ),
-    mut speed_capsule: (
+    mut frame_inputs: (
         Res<MoveSpeed>,
-        Res<PlayerCapsule>,
         // What the frame's mouse input handed on ([`sample_look`]).
         Res<LookSample>,
         Res<crate::ui_script::UiKeyboardCapture>,
@@ -352,18 +351,11 @@ pub(super) fn control(
     let mouse_motion = &pointer.0;
     let look_cfg = *pointer.1;
     let zoom_max = pointer.2.max;
-    // The capsule stays in the system's inputs for the remote movers' shared resource; the local
-    // player moves on the reference body.
-    let (move_speed, _capsule, sample, ui_capture) = (
-        &speed_capsule.0,
-        &speed_capsule.1 .0,
-        &speed_capsule.2,
-        &speed_capsule.3,
-    );
-    let binds = &speed_capsule.4;
-    let view_subject = &speed_capsule.5;
-    let self_guid = speed_capsule.6 .0;
-    let scoped = &speed_capsule.7;
+    let (move_speed, sample, ui_capture) = (&frame_inputs.0, &frame_inputs.1, &frame_inputs.2);
+    let binds = &frame_inputs.3;
+    let view_subject = &frame_inputs.4;
+    let self_guid = frame_inputs.5 .0;
+    let scoped = &frame_inputs.6;
     // The aura's start and end, each a selected view (`0x5ff462`, `0x61236e` → `0x50d320`), and
     // the arrival's end, whose own create's `PostInit` may have made the start (`0x5deb44`).
     if scoped.active() != rig.scoped || scoped.arrival_end {
@@ -419,13 +411,13 @@ pub(super) fn control(
         mover,
     } = body_gates(
         body.single().ok().and_then(|(.., store, _, _, _, _)| store),
-        speed_capsule
-            .9
+        frame_inputs
+            .8
             .single()
             .is_some_and(|(.., embodied)| embodied),
-        &speed_capsule.11,
+        &frame_inputs.10,
         &world_q.6,
-        &speed_capsule.12,
+        &frame_inputs.11,
     );
     // `0x5145b0` now, for the key turn; its translate sibling waits for this frame's root edge.
     let may_turn = mover.may_turn(stunned);
@@ -700,13 +692,13 @@ pub(super) fn control(
         walk::update(&mut player, &body, binds);
         // The stand state and the sheath toggle, which interlock; returns the committed stand.
         let reads = posture::PlayerReads {
-            control_lost: speed_capsule.8 .0,
+            control_lost: frame_inputs.7 .0,
         };
         let stand_now = posture::update(
             &mut player,
-            &mut speed_capsule.11,
+            &mut frame_inputs.10,
             &body,
-            &speed_capsule.9,
+            &frame_inputs.8,
             binds,
             &net.0,
             &mut commands,
@@ -714,7 +706,7 @@ pub(super) fn control(
             &mut net.13,
             &mut net.9,
             reads,
-            speed_capsule.10.as_deref().map(|t| &t.0),
+            frame_inputs.9.as_deref().map(|t| &t.0),
             moving,
             turned,
         );
@@ -808,7 +800,7 @@ pub(super) fn control(
         // Its run wrote the latch the calls read (`0x5147fa` unable to turn, else `0x515010`
         // swimming under no TurnOrAction bit).
         if !may_turn || (swimming && follow_command & camera::follow_cmd::RIGHT_MOUSE == 0) {
-            if let Some(call) = speed_capsule.13.as_deref_mut() {
+            if let Some(call) = frame_inputs.12.as_deref_mut() {
                 call.frame_wrote();
             }
         }
@@ -865,7 +857,7 @@ pub(super) fn control(
                 drunk,
             );
             swim::hand_off_pitch(&mut player, pitch);
-            if let Some(call) = speed_capsule.13.as_deref_mut() {
+            if let Some(call) = frame_inputs.12.as_deref_mut() {
                 call.frame_wrote();
             }
         }
@@ -882,7 +874,7 @@ pub(super) fn control(
                 swimming,
             };
             if swim::level_swim_pitch(&mut player, band, &dynamics.options, gates) {
-                if let Some(call) = speed_capsule.13.as_deref_mut() {
+                if let Some(call) = frame_inputs.12.as_deref_mut() {
                     call.frame_wrote();
                 }
             }

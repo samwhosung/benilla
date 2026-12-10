@@ -1,6 +1,5 @@
 //! Startup: spawns the world camera and seeds the avatar resources [`super::control`] drives.
 
-use avian3d::prelude::*;
 use bevy::camera::{CameraOutputMode, PerspectiveProjection, Projection};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::prelude::*;
@@ -12,10 +11,7 @@ use benilla_assets::{RenderConfig, WorldAssets};
 use benilla_world::terrain_stream::SPAWN_XY;
 use benilla_world::view::{world_fovy, WorldCamera, CAM_FAR, NEARCLIP_DEFAULT};
 
-use super::{
-    CameraControl, FlyCam, MoveSpeed, Player, PlayerCapsule, CAM_DIST_DEFAULT, CAPSULE_HEIGHT,
-    CAPSULE_RADIUS,
-};
+use super::{CameraControl, FlyCam, MoveSpeed, Player, CAM_DIST_DEFAULT};
 
 /// The stock run speed, `MOVE_RUN` 7.0 yd/s, until the server's speeds stream in.
 const DEFAULT_MOVE_SPEED: f32 = 7.0;
@@ -66,11 +62,6 @@ pub(super) fn setup_player(
         env_override: env_speed.is_some(),
     });
     commands.insert_resource(Player::default());
-    // Avian's capsule length is the segment between the hemisphere centres.
-    commands.insert_resource(PlayerCapsule(Collider::capsule(
-        CAPSULE_RADIUS,
-        CAPSULE_HEIGHT - 2.0 * CAPSULE_RADIUS,
-    )));
     commands.insert_resource(CameraControl {
         distance: CAM_DIST_DEFAULT,
         target_distance: CAM_DIST_DEFAULT,

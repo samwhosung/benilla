@@ -116,10 +116,9 @@ pub(crate) use approach::{
 pub(crate) use posture::{stand_up_for_attack, stand_up_refused, SheathToggle, StandSetter};
 pub(crate) use press::{CallAutorun, Called, CommandSteps, TickLegs};
 pub(crate) use state::{
-    view_is_out, MoverInput, MoverLock, OwnControlLost, Player, PlayerCapsule, StandPending,
-    CAPSULE_HEIGHT, CAPSULE_RADIUS, CREATURE_STEP_UP_HEIGHT, DEFAULT_COLLISION_HEIGHT,
-    FEATHER_TERMINAL_VELOCITY, GRAVITY, HOVER_CLIMB_RATE, HOVER_HEIGHT, SETTLE_TIMEOUT,
-    STEP_UP_HEIGHT, TERMINAL_VELOCITY,
+    view_is_out, MoverInput, MoverLock, OwnControlLost, Player, StandPending, CAPSULE_HEIGHT,
+    CAPSULE_RADIUS, CREATURE_STEP_UP_HEIGHT, DEFAULT_COLLISION_HEIGHT, FEATHER_TERMINAL_VELOCITY,
+    GRAVITY, HOVER_CLIMB_RATE, HOVER_HEIGHT, SETTLE_TIMEOUT, STEP_UP_HEIGHT, TERMINAL_VELOCITY,
 };
 use state::{
     MoveSpeed, PlayerRide, AIR_NUDGE_SPEED, FALL_FAR_DROP, FALL_FAR_TIME, GROUND_COS, GROUND_PROBE,

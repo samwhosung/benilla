@@ -1,6 +1,5 @@
 //! The avatar's state, [`Player`] and its resources, and the movement constants; no systems.
 
-use avian3d::prelude::*;
 use benilla_protocol::{JumpInfo, MoveMode};
 use bevy::prelude::*;
 
@@ -98,12 +97,6 @@ pub(super) const FALL_FAR_TIME: f32 = 0.5;
 /// such release; the timeout exists because without one a model that never loads would freeze our
 /// body for good.
 pub(crate) const SETTLE_TIMEOUT: f32 = 6.0;
-
-/// The player body's collision capsule, swept by avian's `MoveAndSlide`: origin at its centre, the
-/// player's `pos` at its feet. Every player body sweeps it, remote ones too, as the reference runs
-/// every mover through one controller (`0x616620`); the reference sizes each from its model.
-#[derive(Resource)]
-pub(crate) struct PlayerCapsule(pub(crate) Collider);
 
 /// The run-speed fallback, the stock 7.0 until the server's speeds stream in, or the
 /// `$WOW_MOVE_SPEED` dev override (`env_override`), which replaces the server's speeds outright.

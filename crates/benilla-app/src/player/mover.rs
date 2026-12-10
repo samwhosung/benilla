@@ -1,7 +1,7 @@
 //! The player's mover, one [`step`] a frame: the frame's commands (jump, knockback, air nudge,
 //! root, the settle hold, water walking) and the move itself through the reference's resolution
-//! layer (`benilla_collision::assemble`, `0x634040`) over the body's facets. The capsule walk below
-//! it ([`grounded_step`]) moves the creature path.
+//! layer (`benilla_collision::assemble`, `0x634040`) over the body's facets. Remote movers and
+//! path walkers resolve their own bodies through [`resolve_body`].
 
 use benilla_assets::coords::wow_to_bevy;
 use bevy::prelude::*;
@@ -1213,7 +1213,7 @@ mod tests {
                 });
                 let half = Vec3::Y * (CAPSULE_HEIGHT * 0.5);
                 let drop = world
-                    .cast_mover(&capsule, player.pos + half, Vec3::NEG_Y, 0.02)
+                    .cast_body(&capsule, player.pos + half, Vec3::NEG_Y, 0.02)
                     .map_or(0.0, |h| h.distance);
                 player.pos.y -= drop;
                 let rest = player.pos.y;

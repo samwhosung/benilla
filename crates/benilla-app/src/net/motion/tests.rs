@@ -1155,10 +1155,6 @@ fn a_flag_still_remote_is_left_where_the_wire_put_it() {
     benilla_world::world_point::init_world_point_resources(app.world_mut());
     app.finish();
     app.cleanup();
-    app.insert_resource(crate::player::PlayerCapsule(Collider::capsule(
-        crate::player::CAPSULE_RADIUS,
-        crate::player::CAPSULE_HEIGHT - 2.0 * crate::player::CAPSULE_RADIUS,
-    )));
     app.add_systems(Update, super::remote::extrapolate_remote_units);
     // A 10x10 up-wound floor at z = 0.
     let verts = vec![

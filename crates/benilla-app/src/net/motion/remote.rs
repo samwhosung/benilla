@@ -980,7 +980,6 @@ mod under_floor {
 
     use super::{extrapolate_remote_units, RelayChain, RemoteMotion};
     use crate::creature_anim::move_flags;
-    use crate::player::{PlayerCapsule, CAPSULE_HEIGHT, CAPSULE_RADIUS};
     use benilla_world::collision::ColliderEpoch;
 
     /// A building in Auberdine: terrain, the floor above it, and a wire Z a hair over the floor.
@@ -1040,10 +1039,6 @@ mod under_floor {
         app.init_asset::<Mesh>().init_resource::<ColliderEpoch>();
         // An empty liquid world: no water anywhere.
         benilla_world::world_point::init_world_point_resources(app.world_mut());
-        app.insert_resource(PlayerCapsule(Collider::capsule(
-            CAPSULE_RADIUS,
-            CAPSULE_HEIGHT - 2.0 * CAPSULE_RADIUS,
-        )));
         // `update()` never runs plugin `finish()`, where avian seats its diagnostics resources.
         app.finish();
         app.cleanup();
