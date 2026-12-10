@@ -386,6 +386,28 @@ impl Table {
         self.find(key).map_or(Value::Nil, |s| self.slot(s))
     }
 
+    /// Fast path for reading key `0` (the widget handle slot `t[0]`): skips array-index checks
+    /// and float math (`0.0 + 1.0 == 1.0`, hash `0x3ff0_0000`).
+    #[inline(always)]
+    pub fn get_zero(&self) -> Value {
+        const ZERO_HASH: u32 = 0x3ff0_0000;
+        let nodes = self.node.as_slice();
+        debug_assert!(!nodes.is_empty());
+        let mut i = self.hashmod(ZERO_HASH);
+        loop {
+            // SAFETY: `hashmod` returns `< 2^lsizenode == nodes.len()`, and every non-negative
+            // `next` link in a live table is `< nodes.len()`.
+            let n = unsafe { nodes.get_unchecked(i) };
+            if n.key.as_num() == Some(0.0) {
+                return n.val;
+            }
+            if n.next < 0 {
+                return Value::Nil;
+            }
+            i = n.next as usize;
+        }
+    }
+
     /// `get` for a key known to be a string: the hash chain alone.
     #[inline(always)]
     pub fn get_str(&self, key: Value) -> Value {

@@ -22,6 +22,7 @@ pub(crate) mod anchor_args;
 mod events_regions;
 pub(crate) use events_regions::{broken_handler, xml_title_region};
 mod frame_state;
+pub(super) use frame_state::type_chain;
 mod layout_methods;
 pub(crate) use layout_methods::{eff_scale, layout_scale};
 pub(in crate::script) use layout_methods::{settle_frame, settle_region};
@@ -51,6 +52,35 @@ pub(crate) fn decode_id(this: &Table) -> mlua::Result<u32> {
     match this.raw_get::<Value>(0)? {
         Value::LightUserData(l) => Ok(l.0 as usize as u32),
         _ => Err(mlua::Error::runtime(ERR_NO_OBJECT)),
+    }
+}
+
+/// Resolve argument 1 of a [`mlua::Lua::create_app_function`] call to a live [`FrameHandle`]
+/// using the exact member prologue error lines, without rooting the table in `RootTable`.
+#[inline]
+pub(super) fn raw_frame_handle(
+    model: &Model,
+    vm: &mlua::benilla_lua::vm::Vm,
+    nargs: usize,
+) -> mlua::Result<FrameHandle> {
+    match Lua::receiver_of(vm, nargs) {
+        mlua::Receiver::NotTable => Err(mlua::Error::runtime(ERR_NON_TABLE)),
+        mlua::Receiver::NoObject => Err(mlua::Error::runtime(ERR_NO_OBJECT)),
+        mlua::Receiver::Object(p) => model
+            .id_to_frame
+            .get(&(p as u32))
+            .copied()
+            .ok_or_else(|| mlua::Error::runtime(ERR_WRONG_TYPE)),
+    }
+}
+
+/// Encode a 1.12 boolean predicate result (`1` or `nil`) directly as a raw VM value.
+#[inline]
+pub(super) fn raw_flag(v: bool) -> mlua::benilla_lua::Value {
+    if v {
+        mlua::benilla_lua::Value::Num(1.0)
+    } else {
+        mlua::benilla_lua::Value::Nil
     }
 }
 
@@ -127,6 +157,77 @@ const NO_PROLOGUE: &[(&str, &str)] = &[
     ), // 0x793070: 0x793078
 ];
 
+/// Fast-path methods built with [`Lua::create_app_function`] that already run the exact member
+/// prologue inline, so [`guard_receivers`] leaves them unwrapped to avoid a double dispatch.
+const PREGUARDED: &[(&str, &str)] = &[
+    (REG_FRAME_METHODS, "IsShown"),
+    (REG_FRAME_METHODS, "IsVisible"),
+    (REG_FRAME_METHODS, "GetID"),
+    (REG_FRAME_METHODS, "GetFrameLevel"),
+    (REG_FRAME_METHODS, "GetScale"),
+    (REG_FRAME_METHODS, "GetAlpha"),
+    (REG_FRAME_METHODS, "GetEffectiveScale"),
+    (super::statusbar::REG_STATUSBAR_METHODS, "GetMinMaxValues"),
+    (super::statusbar::REG_STATUSBAR_METHODS, "GetValue"),
+    (
+        super::scrollframe::REG_SCROLLFRAME_METHODS,
+        "GetVerticalScroll",
+    ),
+    (
+        super::scrollframe::REG_SCROLLFRAME_METHODS,
+        "GetVerticalScrollRange",
+    ),
+    (
+        super::scrollframe::REG_SCROLLFRAME_METHODS,
+        "GetHorizontalScroll",
+    ),
+    (
+        super::scrollframe::REG_SCROLLFRAME_METHODS,
+        "GetHorizontalScrollRange",
+    ),
+    (
+        super::messageframe::REG_SCROLLINGMESSAGEFRAME_METHODS,
+        "AtTop",
+    ),
+    (
+        super::messageframe::REG_SCROLLINGMESSAGEFRAME_METHODS,
+        "AtBottom",
+    ),
+    (
+        super::messageframe::REG_SCROLLINGMESSAGEFRAME_METHODS,
+        "GetCurrentLine",
+    ),
+    (
+        super::messageframe::REG_SCROLLINGMESSAGEFRAME_METHODS,
+        "GetCurrentScroll",
+    ),
+    (
+        super::messageframe::REG_SCROLLINGMESSAGEFRAME_METHODS,
+        "GetNumLinesDisplayed",
+    ),
+    (
+        super::messageframe::REG_SCROLLINGMESSAGEFRAME_METHODS,
+        "GetMaxLines",
+    ),
+    (
+        super::messageframe::REG_SCROLLINGMESSAGEFRAME_METHODS,
+        "GetNumMessages",
+    ),
+    (
+        super::messageframe::REG_SCROLLINGMESSAGEFRAME_METHODS,
+        "GetFading",
+    ),
+    (
+        super::messageframe::REG_SCROLLINGMESSAGEFRAME_METHODS,
+        "GetTimeVisible",
+    ),
+    (
+        super::messageframe::REG_SCROLLINGMESSAGEFRAME_METHODS,
+        "GetFadeDuration",
+    ),
+    (super::tooltip::REG_TOOLTIP_METHODS, "NumLines"),
+];
+
 /// Put the member prologue in front of every host method of every widget method table: a
 /// receiver that is no table (`0x847ef8`), holds no object (`0x847ec0`) or fails the table's
 /// [`Class`] (`0x847e98`) raises its line before the method converts an argument. Left as they
@@ -174,25 +275,29 @@ pub(super) fn guard_receivers(lua: &Lua) -> mlua::Result<()> {
             }
             if let Value::String(n) = &name {
                 let n = n.to_string_lossy();
-                if NO_PROLOGUE.iter().any(|&(t, m)| t == key && m == n) {
+                if NO_PROLOGUE.iter().any(|&(t, m)| t == key && m == n)
+                    || PREGUARDED.iter().any(|&(t, m)| t == key && m == n)
+                {
                     continue;
                 }
             }
             let Value::Function(method) = method else {
                 continue;
             };
-            let guarded = lua.guard_receiver(&method, move |lua, receiver| match receiver {
-                mlua::Receiver::NotTable => Err(mlua::Error::runtime(ERR_NON_TABLE)),
-                mlua::Receiver::NoObject => Err(mlua::Error::runtime(ERR_NO_OBJECT)),
-                mlua::Receiver::Object(p) => {
-                    let model = lua.app_data_ref::<Model>().expect("model app_data");
-                    if class.admits(&model, p as u32) {
-                        Ok(())
-                    } else {
-                        Err(mlua::Error::runtime(ERR_WRONG_TYPE))
+            let guarded = lua.guard_receiver_with::<Model, _>(
+                &method,
+                move |model, receiver| match receiver {
+                    mlua::Receiver::NotTable => Err(mlua::Error::runtime(ERR_NON_TABLE)),
+                    mlua::Receiver::NoObject => Err(mlua::Error::runtime(ERR_NO_OBJECT)),
+                    mlua::Receiver::Object(p) => {
+                        if class.admits(model, p as u32) {
+                            Ok(())
+                        } else {
+                            Err(mlua::Error::runtime(ERR_WRONG_TYPE))
+                        }
                     }
-                }
-            })?;
+                },
+            )?;
             if let Some(guarded) = guarded {
                 methods.raw_set(name, guarded)?;
             }

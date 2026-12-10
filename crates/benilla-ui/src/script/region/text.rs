@@ -124,20 +124,36 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // (`0x7985c0`, `0x79867b`) does not, and stock `MailFrame.lua:521` compares that one with "".
     m.set(
         "GetText",
-        lua.create_function(|lua, this: Table| {
-            let rh = region_handle_of(lua, &this)?;
-            let text = {
-                let model = lua.app_data_ref::<Model>().expect("model");
-                model
-                    .region_data
-                    .get(&rh)
-                    .and_then(|d| d.text.clone())
-                    .filter(|t| !t.is_empty())
+        lua.create_app_function::<Model, _>("GetText", |model, vm, nargs| {
+            let id = match Lua::receiver_of(vm, nargs) {
+                mlua::Receiver::NotTable => {
+                    return Err(mlua::Error::runtime(crate::script::object::ERR_NON_TABLE));
+                }
+                mlua::Receiver::NoObject => {
+                    return Err(mlua::Error::runtime(crate::script::object::ERR_NO_OBJECT));
+                }
+                mlua::Receiver::Object(p) => p as u32,
             };
+            let &rh = model
+                .id_to_region
+                .get(&id)
+                .ok_or_else(|| mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE))?;
+            let text = model
+                .region_data
+                .get(&rh)
+                .and_then(|d| d.text.as_deref())
+                .filter(|t| !t.is_empty());
             match text {
-                Some(t) => Ok(Value::String(lua.create_string(&t)?)),
-                None => Ok(Value::Nil),
+                Some(t) => {
+                    let v = vm.str(t.as_bytes());
+                    if vm.heap.take_oom() {
+                        return Err(mlua::Error::MemoryError("not enough memory".into()));
+                    }
+                    vm.push(v);
+                }
+                None => vm.push(mlua::benilla_lua::Value::Nil),
             }
+            Ok(1)
         })?,
     )?;
 
