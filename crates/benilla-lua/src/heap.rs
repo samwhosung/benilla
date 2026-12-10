@@ -1319,9 +1319,11 @@ impl Heap {
 
     /// The count, 5.0's `nblocks`: what the last collection found, what was made since, and what
     /// tables grew by since.
+    #[inline]
     pub fn bytes(&mut self) -> usize {
-        let g = self.tables.acct.growth.replace(0);
+        let g = self.tables.acct.growth.get();
         if g != 0 {
+            self.tables.acct.growth.set(0);
             self.bytes = self.bytes.saturating_add_signed(g);
         }
         self.bytes
