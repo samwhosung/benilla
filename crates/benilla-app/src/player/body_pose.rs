@@ -6,7 +6,8 @@ use bevy::prelude::*;
 use super::{model_pivot_height, wrap_pi, BodyQuery, CameraPivot, Player};
 
 /// Writes this frame onto the driven body and returns its camera-pivot target height;
-/// `anim_flags` is [`super::gait::drive_body_heading`]'s result.
+/// `anim_flags` is [`super::gait::drive_body_heading`]'s result, `jump_launched` a jump's take-off
+/// frame (a knockback's is none: it sends no `MSG_MOVE_JUMP`).
 pub(super) fn drive(
     player: &Player,
     body: &mut BodyQuery,
@@ -16,6 +17,7 @@ pub(super) fn drive(
     move_flags_now: u32,
     anim_flags: u32,
     landed: bool,
+    jump_launched: bool,
     stand_now: u8,
 ) -> Option<f32> {
     // Scale is left alone: the renderer bakes the display scale in.
@@ -50,7 +52,14 @@ pub(super) fn drive(
             } else {
                 player.horiz_vel.length()
             };
-            motion.vertical_speed = player.vel_y;
+            // A jump's take-off frame reads its launch speed, whatever the step left of it: the
+            // reference arms JumpStart on the jump itself (`0x60e480`, case 0xbb), so a jump a
+            // wall ends on its launch frame still plays its start and its landing.
+            motion.vertical_speed = if jump_launched {
+                player.launch_vz
+            } else {
+                player.vel_y
+            };
             motion.flags = anim_flags;
             motion.stand_state = stand_now;
         }
