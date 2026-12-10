@@ -32,6 +32,22 @@ pub(super) fn fire_event_handler(lua: &Lua, id: u32, args: &[ScriptValue]) -> ml
 
 /// Fire a frame's `OnUpdate` with `arg1 = elapsed`.
 pub(super) fn fire_update_handler(lua: &Lua, id: u32, elapsed: f32) -> mlua::Result<()> {
+    if !super::host::holding(lua) && !super::handler_prof::armed() {
+        let outcome = super::origin::within(super::origin::Origin::Script, || {
+            super::stdlib::with_capture(|| {
+                lua.call_frame_update(
+                    REG_SCRIPTS,
+                    super::REG_WRAPPERS,
+                    super::stdlib::REG_ERRORFUNCTION,
+                    id,
+                    f64::from(elapsed),
+                )
+            })
+        })?;
+        if outcome != mlua::UpdateCall::NoWrapper {
+            return Ok(());
+        }
+    }
     fire(lua, id, "OnUpdate", vec![Value::Number(f64::from(elapsed))])
 }
 

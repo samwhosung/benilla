@@ -16,6 +16,24 @@ use crate::widget::{KindState, RegionHandle, StatusBarState};
 /// Registry key of the StatusBar method table.
 pub(super) const REG_STATUSBAR_METHODS: &str = "__benilla_statusbar_methods";
 
+/// Read a frame's StatusBar state under a shared borrow; errors on any other receiver.
+fn with_bar_ref<T>(
+    lua: &Lua,
+    this: &Table,
+    f: impl FnOnce(&StatusBarState) -> T,
+) -> mlua::Result<T> {
+    let h = frame_handle_of(lua, this)?;
+    let model = lua.app_data_ref::<Model>().expect("model app_data");
+    let frame = model
+        .arena
+        .frame(h)
+        .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+    match &frame.kind_state {
+        KindState::StatusBar(sb) => Ok(f(sb)),
+        _ => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+    }
+}
+
 /// Run `f` over a frame's StatusBar state; errors on any other receiver, since the method table
 /// is a plain Lua value a caller can misapply.
 fn with_bar<T>(
@@ -154,7 +172,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (this, min, max): (Table, Value, Value)| {
             // Both `lua_isnumber` (`0x78f542`, `0x78f553`) else
             // `Usage: %s:SetMinMaxValues(min, max)` (`0x87b160`).
-            with_bar(lua, &this, |_| ())?;
+            with_bar_ref(lua, &this, |_| ())?;
             let line = "SetMinMaxValues(min, max)";
             let min = binding_abi::method_number(lua, &this, min, line)? as f32;
             let max = binding_abi::method_number(lua, &this, max, line)? as f32;
@@ -165,13 +183,26 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetMinMaxValues",
-        lua.create_function(|lua, this: Table| with_bar(lua, &this, |sb| sb.min_max()))?,
+        lua.create_app_function::<Model, _>("GetMinMaxValues", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let frame = model
+                .arena
+                .frame(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let KindState::StatusBar(sb) = &frame.kind_state else {
+                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+            };
+            let (min, max) = sb.min_max();
+            vm.push(mlua::benilla_lua::Value::Num(f64::from(min)));
+            vm.push(mlua::benilla_lua::Value::Num(f64::from(max)));
+            Ok(2)
+        })?,
     )?;
     m.set(
         "SetValue",
         lua.create_function(|lua, (this, v): (Table, Value)| {
             // `lua_isnumber` (`0x78f720`) else `Usage: %s:SetValue(value)` (`0x87b184`).
-            with_bar(lua, &this, |_| ())?;
+            with_bar_ref(lua, &this, |_| ())?;
             let v = binding_abi::method_number(lua, &this, v, "SetValue(value)")? as f32;
             let changed = with_bar(lua, &this, |sb| sb.set_value(v))?;
             fire_value_changed(lua, &this, changed)
@@ -179,12 +210,23 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetValue",
-        lua.create_function(|lua, this: Table| with_bar(lua, &this, |sb| sb.value()))?,
+        lua.create_app_function::<Model, _>("GetValue", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let frame = model
+                .arena
+                .frame(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let KindState::StatusBar(sb) = &frame.kind_state else {
+                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+            };
+            vm.push(mlua::benilla_lua::Value::Num(f64::from(sb.value())));
+            Ok(1)
+        })?,
     )?;
     m.set(
         "SetOrientation",
         lua.create_function(|lua, (this, o): (Table, Value)| {
-            with_bar(lua, &this, |_| ())?;
+            with_bar_ref(lua, &this, |_| ())?;
             let vertical = binding_abi::orientation_arg(lua, &this, &o)?;
             with_bar(lua, &this, |sb| sb.set_orientation(vertical))
         })?,
@@ -192,7 +234,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "GetOrientation",
         lua.create_function(|lua, this: Table| {
-            let v = with_bar(lua, &this, |sb| sb.vertical())?;
+            let v = with_bar_ref(lua, &this, |sb| sb.vertical())?;
             Ok(if v { "VERTICAL" } else { "HORIZONTAL" }.to_string())
         })?,
     )?;

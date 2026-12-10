@@ -11,13 +11,43 @@ use crate::order::{DrawLayer, Strata};
 use crate::script::{visibility, Backdrop, Insets, Model};
 use crate::widget::FrameKind;
 
-use super::{draw_layer_from_str, frame_handle_of, frame_wrapper, strata_from_str};
+use super::{
+    draw_layer_from_str, frame_handle_of, frame_wrapper, raw_flag, raw_frame_handle,
+    strata_from_str,
+};
 
 /// `Usage: %s:SetBackdrop(…)` (`0x8798a8`), the line after the receiver's name.
 const SET_BACKDROP_USAGE: &str =
     "SetBackdrop(nil or {bgFile = \"bgFile\", edgeFile = \"edgeFile\", \
      tile = false, tileSize = 0, edgeSize = 32, insets = { left = 0, right = 0, top = 0, \
      bottom = 0 }})";
+
+/// The class inheritance chain of a frame kind, leaf first.
+pub(in crate::script) fn type_chain(kind: FrameKind) -> &'static [&'static str] {
+    match kind {
+        FrameKind::Frame => &["Frame", "Region"],
+        FrameKind::WorldFrame => &["Frame", "Region"],
+        FrameKind::Button => &["Button", "Frame", "Region"],
+        FrameKind::CheckButton => &["CheckButton", "Button", "Frame", "Region"],
+        // `CLootButton::IsObjectType` (`0x495af0`) prepends its name to `Button`'s chain.
+        FrameKind::LootButton => &["LootButton", "Button", "Frame", "Region"],
+        FrameKind::EditBox => &["EditBox", "Frame", "Region"],
+        FrameKind::StatusBar => &["StatusBar", "Frame", "Region"],
+        FrameKind::Slider => &["Slider", "Frame", "Region"],
+        FrameKind::ScrollFrame => &["ScrollFrame", "Frame", "Region"],
+        FrameKind::Model => &["Model", "Frame", "Region"],
+        FrameKind::PlayerModel => &["PlayerModel", "Model", "Frame", "Region"],
+        FrameKind::DressUpModel => &["DressUpModel", "PlayerModel", "Model", "Frame", "Region"],
+        FrameKind::TabardModel => &["TabardModel", "PlayerModel", "Model", "Frame", "Region"],
+        FrameKind::MessageFrame => &["MessageFrame", "Frame", "Region"],
+        FrameKind::ScrollingMessageFrame => &["ScrollingMessageFrame", "Frame", "Region"],
+        FrameKind::ColorSelect => &["ColorSelect", "Frame", "Region"],
+        FrameKind::SimpleHtml => &["SimpleHTML", "Frame", "Region"],
+        FrameKind::MovieFrame => &["MovieFrame", "Frame", "Region"],
+        FrameKind::GameTooltip => &["GameTooltip", "Frame", "Region"],
+        FrameKind::Minimap => &["Minimap", "Frame", "Region"],
+    }
+}
 
 /// Populate `m`'s visibility, hierarchy, strata, backdrop and input methods.
 pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
@@ -32,26 +62,24 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "IsShown",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
-            Ok(crate::script::binding_abi::flag(
-                model.arena.frame(h).map(|f| f.shown).unwrap_or(false),
-            ))
+        lua.create_app_function::<Model, _>("IsShown", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let shown = model.arena.frame(h).map(|f| f.shown).unwrap_or(false);
+            vm.push(raw_flag(shown));
+            Ok(1)
         })?,
     )?;
     m.set(
         "IsVisible",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
-            Ok(crate::script::binding_abi::flag(
-                model
-                    .arena
-                    .frame(h)
-                    .map(|f| f.effective_visible)
-                    .unwrap_or(false),
-            ))
+        lua.create_app_function::<Model, _>("IsVisible", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let visible = model
+                .arena
+                .frame(h)
+                .map(|f| f.effective_visible)
+                .unwrap_or(false);
+            vm.push(raw_flag(visible));
+            Ok(1)
         })?,
     )?;
     // Identity / hierarchy
@@ -71,10 +99,11 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // `Usage: %s:SetID(ID)` (`0x87976c`, `0x77540b`).
     m.set(
         "GetID",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
-            Ok(model.arena.frame(h).map(|f| f.wow_id).unwrap_or(0))
+        lua.create_app_function::<Model, _>("GetID", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let id = model.arena.frame(h).map(|f| f.wow_id).unwrap_or(0);
+            vm.push(mlua::benilla_lua::Value::Num(id as f64));
+            Ok(1)
         })?,
     )?;
     m.set(
@@ -99,31 +128,6 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // Each class's chain is a fixed list in the reference, so a table here. `ScrollingMessageFrame`
     // derives from `Frame`, not `MessageFrame` (`0x787940`); `SimpleHTML` keeps its capitals,
     // unlike the `SimpleHtml` variant; there is no `Cooldown` type (the reference's is a `Model`).
-    fn type_chain(kind: FrameKind) -> &'static [&'static str] {
-        match kind {
-            FrameKind::Frame => &["Frame", "Region"],
-            FrameKind::WorldFrame => &["Frame", "Region"],
-            FrameKind::Button => &["Button", "Frame", "Region"],
-            FrameKind::CheckButton => &["CheckButton", "Button", "Frame", "Region"],
-            // `CLootButton::IsObjectType` (`0x495af0`) prepends its name to `Button`'s chain.
-            FrameKind::LootButton => &["LootButton", "Button", "Frame", "Region"],
-            FrameKind::EditBox => &["EditBox", "Frame", "Region"],
-            FrameKind::StatusBar => &["StatusBar", "Frame", "Region"],
-            FrameKind::Slider => &["Slider", "Frame", "Region"],
-            FrameKind::ScrollFrame => &["ScrollFrame", "Frame", "Region"],
-            FrameKind::Model => &["Model", "Frame", "Region"],
-            FrameKind::PlayerModel => &["PlayerModel", "Model", "Frame", "Region"],
-            FrameKind::DressUpModel => &["DressUpModel", "PlayerModel", "Model", "Frame", "Region"],
-            FrameKind::TabardModel => &["TabardModel", "PlayerModel", "Model", "Frame", "Region"],
-            FrameKind::MessageFrame => &["MessageFrame", "Frame", "Region"],
-            FrameKind::ScrollingMessageFrame => &["ScrollingMessageFrame", "Frame", "Region"],
-            FrameKind::ColorSelect => &["ColorSelect", "Frame", "Region"],
-            FrameKind::SimpleHtml => &["SimpleHTML", "Frame", "Region"],
-            FrameKind::MovieFrame => &["MovieFrame", "Frame", "Region"],
-            FrameKind::GameTooltip => &["GameTooltip", "Frame", "Region"],
-            FrameKind::Minimap => &["Minimap", "Frame", "Region"],
-        }
-    }
     fn chain_of(lua: &Lua, this: &Table) -> mlua::Result<&'static [&'static str]> {
         let h = frame_handle_of(lua, this)?;
         let model = lua.app_data_ref::<Model>().expect("model");
@@ -219,7 +223,12 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetNumChildren",
-        lua.create_function(|lua, this: Table| Ok(children_of(lua, &this)?.len()))?,
+        lua.create_app_function::<Model, _>("GetNumChildren", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let n = model.arena.frame(h).map_or(0, |f| f.children.len());
+            vm.push(mlua::benilla_lua::Value::Num(n as f64));
+            Ok(1)
+        })?,
     )?;
     m.set(
         "GetRegions",
@@ -236,7 +245,19 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetNumRegions",
-        lua.create_function(|lua, this: Table| Ok(regions_of(lua, &this)?.len()))?,
+        lua.create_app_function::<Model, _>("GetNumRegions", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let n = model.arena.frame(h).map_or(0, |f| {
+                let title = f.title_region;
+                f.regions
+                    .iter()
+                    .filter(|&&r| Some(r) != title)
+                    .filter(|&&r| model.arena.region(r).is_some_and(|reg| !reg.detached))
+                    .count()
+            });
+            vm.push(mlua::benilla_lua::Value::Num(n as f64));
+            Ok(1)
+        })?,
     )?;
     // `SetParent` (`0x7a1550`): a frame, a name (`0x76c760`) or an explicit nil, read by
     // [`super::frame_arg`]; a cycle raises (`0x87cb14`). An explicit nil reparents to the screen
@@ -315,11 +336,15 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetFrameStrata",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        lua.create_app_function::<Model, _>("GetFrameStrata", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
             let s = model.arena.frame(h).map(|f| f.strata).unwrap_or_default();
-            Ok(strata_name(s).to_string())
+            let v = vm.str(strata_name(s).as_bytes());
+            if vm.heap.take_oom() {
+                return Err(mlua::Error::MemoryError("not enough memory".into()));
+            }
+            vm.push(v);
+            Ok(1)
         })?,
     )?;
     m.set(
@@ -354,12 +379,11 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetFrameLevel",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
-            Ok(i64::from(
-                model.arena.frame(h).map(|f| f.level).unwrap_or(0),
-            ))
+        lua.create_app_function::<Model, _>("GetFrameLevel", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let level = model.arena.frame(h).map(|f| f.level).unwrap_or(0);
+            vm.push(mlua::benilla_lua::Value::Num(f64::from(level)));
+            Ok(1)
         })?,
     )?;
     m.set(
@@ -386,37 +410,46 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetScale",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
-            Ok(model.arena.frame(h).map(|f| f.scale).unwrap_or(1.0))
+        lua.create_app_function::<Model, _>("GetScale", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let scale = model.arena.frame(h).map(|f| f.scale).unwrap_or(1.0);
+            vm.push(mlua::benilla_lua::Value::Num(f64::from(scale)));
+            Ok(1)
         })?,
     )?;
     m.set(
         "SetAlpha",
-        lua.create_function(|lua, (this, alpha): (Table, Value)| {
-            let h = frame_handle_of(lua, &this)?;
+        lua.create_app_function_mut::<Model, _>("SetAlpha", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
             // `0x774e90`: `lua_isnumber` else the usage line (`0x774f76`), then the clamped,
             // truncated byte; stock fade code passing a 0..255 alpha relies on the clamp.
-            let Some(alpha) = lua.coerce_number(alpha)? else {
-                return Err(binding_abi::usage(lua, &this, "SetAlpha(alpha 0 to 1)"));
+            let arg = if nargs >= 2 {
+                vm.args(nargs)[1]
+            } else {
+                mlua::benilla_lua::Value::Nil
             };
-            lua.app_data_mut::<Model>()
-                .expect("model")
+            let Some(alpha) = vm.tonumber(arg) else {
+                let who = binding_abi::frame_name(model, h);
+                return Err(mlua::Error::runtime(format!(
+                    "Usage: {who}:SetAlpha(alpha 0 to 1)"
+                )));
+            };
+            model
                 .arena
                 .set_alpha(h, crate::color::frame_alpha_byte(alpha));
-            Ok(())
+            Ok(0)
         })?,
     )?;
     m.set(
         "GetAlpha",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
-            Ok(model
+        lua.create_app_function::<Model, _>("GetAlpha", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let alpha = model
                 .arena
                 .frame(h)
-                .map_or(1.0, |f| crate::color::alpha_f64(f.alpha)))
+                .map_or(1.0, |f| crate::color::alpha_f64(f.alpha));
+            vm.push(mlua::benilla_lua::Value::Num(alpha));
+            Ok(1)
         })?,
     )?;
     // `SetBackdrop(table|nil)` (`0x7776e0` → `0x76a5d0`) installs or removes the tiled background
@@ -547,12 +580,15 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "IsMouseEnabled",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
-            Ok(crate::script::binding_abi::flag(
-                model.arena.is_mouse_enabled(h),
-            ))
+        lua.create_app_function::<Model, _>("IsMouseEnabled", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let v = if model.arena.is_mouse_enabled(h) {
+                mlua::benilla_lua::Value::Num(1.0)
+            } else {
+                mlua::benilla_lua::Value::Nil
+            };
+            vm.push(v);
+            Ok(1)
         })?,
     )?;
     // EnableKeyboard / IsKeyboardEnabled (`0x776ec0`/`0x776f90`): the flag key delivery gates on

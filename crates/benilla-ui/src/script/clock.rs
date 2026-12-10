@@ -65,7 +65,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // clock the tick advances by the paced frame step, one value per frame, because that way
     // `GetTime()` deltas and the `elapsed` handed to OnUpdate agree, as FrameXML (CastingBarFrame
     // and kin) assumes.
-    g.set("GetTime", lua.create_function(|lua, ()| Ok(now(lua)))?)?;
+    g.set(
+        "GetTime",
+        lua.create_app_function::<Model, _>("GetTime", |model, vm, _nargs| {
+            vm.push(mlua::benilla_lua::Value::Num(model.now));
+            Ok(1)
+        })?,
+    )?;
     // GetGameTime() (`0x515ee0`): two numbers, the hour `[0xce853c]` then the minute `[0xce8538]`,
     // the clock the server's time messages set, read at the call through the host; minute
     // resolution, no seconds. Read unguarded, so before the server sets the clock it answers the -1

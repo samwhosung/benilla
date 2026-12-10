@@ -202,10 +202,12 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // frame outside `UIParent` does not carry it.
     m.set(
         "GetEffectiveScale",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
-            Ok(f64::from(eff_scale(&model, h)))
+        lua.create_app_function::<Model, _>("GetEffectiveScale", |model, vm, nargs| {
+            let h = super::raw_frame_handle(model, vm, nargs)?;
+            vm.push(mlua::benilla_lua::Value::Num(f64::from(eff_scale(
+                model, h,
+            ))));
+            Ok(1)
         })?,
     )?;
 

@@ -231,7 +231,7 @@ pub(crate) fn error_function(lua: &Lua) -> Option<mlua::Function> {
 }
 
 /// The registry slot of [`error_function`].
-const REG_ERRORFUNCTION: &str = "__benilla_errorfunction";
+pub(super) const REG_ERRORFUNCTION: &str = "__benilla_errorfunction";
 
 /// Run a script function as the runners do: under the error function (`0x704e4f`-`0x704e79`).
 pub(crate) fn run_under_error_function(lua: &Lua, f: &mlua::Function) -> mlua::Result<()> {
