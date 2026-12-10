@@ -10,6 +10,7 @@ pub mod bindings_xml;
 pub mod civil;
 pub mod color;
 pub mod crt;
+pub mod fast_map;
 pub mod framexml;
 pub mod justify;
 pub mod layout;

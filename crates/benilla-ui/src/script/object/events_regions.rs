@@ -299,6 +299,9 @@ fn set_script(lua: &Lua, this: &Table, name: &str, func: Option<Function>) -> ml
                     "OnUpdate" => {
                         model.on_update_frames.push(h);
                         model.on_update_joins += 1;
+                        if let Some(f) = model.arena.frame_mut(h) {
+                            f.has_on_update = true;
+                        }
                     }
                     "OnSizeChanged" => model.on_size_changed_frames.push(h),
                     "OnUpdateModel" => model.on_update_model_frames.push(h),
@@ -312,7 +315,12 @@ fn set_script(lua: &Lua, this: &Table, name: &str, func: Option<Function>) -> ml
             if let Some(set) = model.scripts.get_mut(&h) {
                 if set.remove(&kind) {
                     match kind {
-                        "OnUpdate" => model.on_update_frames.retain(|&x| x != h),
+                        "OnUpdate" => {
+                            model.on_update_frames.retain(|&x| x != h);
+                            if let Some(f) = model.arena.frame_mut(h) {
+                                f.has_on_update = false;
+                            }
+                        }
                         "OnSizeChanged" => {
                             model.on_size_changed_frames.retain(|&x| x != h);
                         }

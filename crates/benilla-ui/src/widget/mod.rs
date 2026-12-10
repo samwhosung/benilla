@@ -176,6 +176,8 @@ pub struct Frame {
     pub alpha: u8,
     /// The frame's own Show/Hide bit (`+0xd0`, default true).
     pub shown: bool,
+    /// Whether this frame currently has a Lua `OnUpdate` handler registered (`SetScript`).
+    pub has_on_update: bool,
     /// `shown` and every ancestor effectively visible (`+0xd4`).
     pub effective_visible: bool,
     /// The frame's own load window (`+0x114`): set by the pre-load hook (`0x7697c2`), cleared as
@@ -658,6 +660,7 @@ impl WidgetArena {
             level: 0,
             alpha,
             shown,
+            has_on_update: false,
             effective_visible: shown && parent_visible,
             load_window: false,
             // The ctor zeroes the layout flags (`0x767680`); the load sets the bit.
