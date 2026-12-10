@@ -288,6 +288,7 @@ mod tests {
         let strings = name_line_strings(&vm(r#"UNIT_PVP_NAME = "%s %s"
                PVP_RANK_7_1 = "Sergeant"
                PVP_RANK_7_1_FEMALE = "Sergeant (f)"
+               PVP_RANK_CIVILIAN = "Civilian"
                GARBAGE_KEY = "x""#));
         assert_eq!(
             strings.get("UNIT_PVP_NAME").map(String::as_str),
@@ -296,6 +297,11 @@ mod tests {
         assert_eq!(
             strings.get("PVP_RANK_7_1_FEMALE").map(String::as_str),
             Some("Sergeant (f)")
+        );
+        assert_eq!(
+            strings.get("PVP_RANK_CIVILIAN").map(String::as_str),
+            Some("Civilian"),
+            "the credit kill text's dishonorable title"
         );
         assert!(!strings.contains_key("GARBAGE_KEY"), "only the title keys");
     }

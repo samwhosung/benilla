@@ -138,8 +138,8 @@ impl NameLineStrings {
         }
     }
 
-    /// One held string, for the feed's tests.
-    #[cfg(test)]
+    /// One held string, `None` where the VM lacked it: the name line's own lookups and the
+    /// credit's kill text, which runs without the VM too.
     pub(crate) fn get(&self, key: &str) -> Option<&str> {
         self.strings.get(key).map(String::as_str)
     }
