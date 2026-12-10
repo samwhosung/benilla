@@ -721,6 +721,7 @@ fn step_idle_fall(
     water: Option<f32>,
     hover: bool,
     class: u32,
+    size: crate::entities::CollisionBody,
 ) -> FallStep {
     // A hovering faller's volume reaches up to a yard below its feet (`0x632ba0`, under FALLING
     // and HOVER), so it lands that far above what it meets, and stays put within a yard of it.
@@ -735,6 +736,7 @@ fn step_idle_fall(
         crate::player::edge::Sweep::Fall {
             drop: prev_y - next_y,
         },
+        size,
     );
     let top = prev_y + crate::player::CAPSULE_HEIGHT;
     if !world.gather_ready([lo[0], lo[1], next_y - reach], [hi[0], hi[1], top], class) {
@@ -1079,6 +1081,7 @@ pub(in crate::net) fn ground_clamp_creatures(
                     water,
                     hover,
                     class,
+                    size.copied().unwrap_or_default(),
                 ) {
                     FallStep::Hang(f) => (t.translation.y, Some(f)),
                     FallStep::Falling(f, y) => (y, Some(f)),

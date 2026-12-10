@@ -612,9 +612,10 @@ fn apply_self_move(
     let now = time.elapsed_secs();
     if m.teleport && mark_world_reload(player, from, to, now) {
         hold_until_resident(player, now);
-    } else if m.teleport && !now_falling {
+    } else if m.teleport && !now_falling && !player.swimming && !player.modes.rooted {
         // A near teleport's arrival starts a fall from rest (`0x7c61e4` → `0x7c61c0`), which
-        // lands at once on a floor; a far one does so when the hold releases.
+        // lands at once on a floor and is refused while swimming, rooted or already falling
+        // (`0x7c61d6`); a far one does so when the hold releases.
         super::mover::start_reference_fall(player, 0.0, 0, player.pos.y);
     }
 }

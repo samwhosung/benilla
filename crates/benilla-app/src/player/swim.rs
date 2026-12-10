@@ -321,7 +321,7 @@ pub(super) fn breach_step(
         drop: -player.vel_y * time.delta_secs(),
     };
     let travel = player.horiz_vel * time.delta_secs();
-    if !super::edge::may_resolve(world, player.pos, travel, sweep) {
+    if !super::edge::may_resolve(world, player.pos, travel, sweep, player.collision_body) {
         return Outcome {
             held: false,
             grounded: false,
@@ -517,6 +517,7 @@ pub(super) fn drive_step(
             player.pos,
             stroke * time.delta_secs(),
             super::edge::Sweep::Swim,
+            player.collision_body,
         )
     {
         player.vel_y = 0.0;

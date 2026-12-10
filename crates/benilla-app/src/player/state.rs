@@ -68,9 +68,6 @@ pub(super) const GROUND_PROBE: f32 = 0.2;
 /// `0x6367b0` probes `travel · ratio + slack` below the moved body, plus the rise budget `H` only
 /// on a steep support (`0x4000000`, `0x636dfc`). The foot cone's waist (`0x631c0b`) shares it.
 pub(super) const STEP_SLOPE_RATIO: f32 = 1.849_399;
-/// The step-up rise ceiling (yd), the reference's `H`: `0x617430` returns `CMovement+0xb8`, the
-/// ratio `max(SCALE_X / CreatureModelScale, 1)`, which is 1.0 for the local player.
-pub(crate) const STEP_UP_HEIGHT: f32 = 1.0;
 /// The rise ceiling of a body the reference does not treat as player-controlled, `[0x801628]` on
 /// `0x5fa550`'s false leg of `0x617430`: a creature, a pet, or a charmed, possessed, feared,
 /// confused or rooted player.
