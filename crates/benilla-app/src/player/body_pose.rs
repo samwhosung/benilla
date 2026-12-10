@@ -6,8 +6,9 @@ use bevy::prelude::*;
 use super::{model_pivot_height, wrap_pi, BodyQuery, CameraPivot, Player};
 
 /// Writes this frame onto the driven body and returns its camera-pivot target height;
-/// `anim_flags` is [`super::gait::drive_body_heading`]'s result, `jump_launched` a jump's take-off
-/// frame (a knockback's is none: it sends no `MSG_MOVE_JUMP`).
+/// `anim_flags` is [`super::gait::drive_body_heading`]'s result, `gait_speed` the speed its
+/// direction bits select (`0x7c4c90(0)`), `jump_launched` a jump's take-off frame (a knockback's
+/// is none: it sends no `MSG_MOVE_JUMP`).
 pub(super) fn drive(
     player: &Player,
     body: &mut BodyQuery,
@@ -16,6 +17,7 @@ pub(super) fn drive(
     swim_pitch: f32,
     move_flags_now: u32,
     anim_flags: u32,
+    gait_speed: f32,
     landed: bool,
     jump_launched: bool,
     stand_now: u8,
@@ -45,12 +47,15 @@ pub(super) fn drive(
             move_flags_now & crate::creature_anim::move_flags::SWIMMING != 0,
         );
         if let Some(mut motion) = motion {
-            // A swimmer strokes at the flag-scalar speed whatever its pitch; ground gaits take the
-            // achieved horizontal speed, already directional (run-back while backpedaling).
+            // The gait pick and the clip's rate read the speed the direction bits select
+            // (`0x7c4c90(0)` at `0x5fd1fd` and `0x5fe2f0`), never the speed achieved: a body a wall
+            // stops, or one falling at rest with a key held, keeps running in place. The bits are
+            // the animation's own word, in the air the take-off's. A swimmer strokes at the same
+            // scalar whatever its pitch.
             motion.speed = if swimming {
                 player.swim_stroke_speed
             } else {
-                player.horiz_vel.length()
+                gait_speed
             };
             // A jump's take-off frame reads its launch speed, whatever the step left of it: the
             // reference arms JumpStart on the jump itself (`0x60e480`, case 0xbb), so a jump a

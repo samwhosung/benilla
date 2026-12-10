@@ -1165,3 +1165,23 @@ fn an_arrival_under_the_aura_selects_view_one() {
     assert!(!rig.scoped);
     assert_eq!((rig.distance, rig.target_distance), (5.55, 5.55));
 }
+
+/// The gait pick and the clip's rate read the speed the direction bits select (`0x7c4c90(0)` at
+/// `0x5fd1fd` and `0x5fe2f0`), not the speed the body achieved: a body that a wall stops, or one
+/// falling at rest with the key held, keeps running in place. Here nothing is loaded under the
+/// body, so it is held and achieves nothing.
+#[test]
+fn the_animation_reads_the_speed_the_keys_select_whatever_the_body_achieved() {
+    let mut client = Client::new(Body::Own, |_| {});
+    client.frame(vec![], forward());
+    client.frame(forward(), vec![]);
+    let achieved = client.player().horiz_vel.length();
+    let world = client.app.world_mut();
+    let motion = world
+        .query_filtered::<&crate::creature_anim::MovementState, With<SelfPlayer>>()
+        .single(world)
+        .expect("the body carries its movement state");
+    assert_eq!(achieved, 0.0, "the held body moves nowhere");
+    assert_ne!(motion.flags & move_flags::FORWARD, 0, "the key is held");
+    assert_eq!(motion.speed, 7.0, "and the gait runs at the run speed");
+}
