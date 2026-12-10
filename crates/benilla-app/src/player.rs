@@ -71,7 +71,6 @@ mod ride;
 mod server_ride;
 mod setup;
 mod state;
-pub(crate) mod step_probe;
 mod swim;
 mod view_subject;
 /// A far-sight pose, for a test that seats the camera on another object.
@@ -117,17 +116,14 @@ pub(crate) use approach::{
 pub(crate) use posture::{stand_up_for_attack, stand_up_refused, SheathToggle, StandSetter};
 pub(crate) use press::{CallAutorun, Called, CommandSteps, TickLegs};
 pub(crate) use state::{
-    view_is_out, MoverInput, MoverLock, OwnControlLost, Player, PlayerCapsule, StandPending,
-    CAPSULE_HEIGHT, CAPSULE_RADIUS, CREATURE_STEP_UP_HEIGHT, DEFAULT_COLLISION_HEIGHT,
-    FEATHER_TERMINAL_VELOCITY, GRAVITY, HOVER_CLIMB_RATE, HOVER_HEIGHT, SETTLE_TIMEOUT,
-    STEP_UP_HEIGHT, TERMINAL_VELOCITY,
+    view_is_out, MoverInput, MoverLock, OwnControlLost, Player, StandPending, CAPSULE_HEIGHT,
+    CAPSULE_RADIUS, CREATURE_STEP_UP_HEIGHT, DEFAULT_COLLISION_HEIGHT, FEATHER_TERMINAL_VELOCITY,
+    GRAVITY, HOVER_CLIMB_RATE, HOVER_HEIGHT, SETTLE_TIMEOUT, TERMINAL_VELOCITY,
 };
 use state::{
-    MoveSpeed, PlayerRide, AIR_NUDGE_SPEED, FALL_FAR_DROP, FALL_FAR_TIME, FOOT_CONE_HEIGHT,
-    GROUND_COS, GROUND_PROBE, JUMP_SPEED, LAND_PROBE, RUN_BACK_RATIO, SKIN_WIDTH,
-    STATIONARY_CHASE_RATE, STEP_SLOPE_RATIO, STEP_SNAP_SLACK, STEP_UP_ADVANCE_PER_YARD, TURN_RATE,
-    TURN_RATE_MOVING, WALK_RATIO, WATER_WALK_PITCH_FLOOR, WEDGE_MIN_FALL, WEDGE_STALL_RATIO,
-    WEDGE_STILL_FRAMES,
+    MoveSpeed, PlayerRide, AIR_NUDGE_SPEED, FALL_FAR_DROP, FALL_FAR_TIME, GROUND_COS, GROUND_PROBE,
+    JUMP_SPEED, LAND_PROBE, RUN_BACK_RATIO, STATIONARY_CHASE_RATE, STEP_SLOPE_RATIO, TURN_RATE,
+    TURN_RATE_MOVING, WALK_RATIO, WATER_WALK_PITCH_FLOOR,
 };
 /// The swim boundary `0.75·h`, also the wade ceiling, for the creature swim marker and the
 /// footstep splash, which have no `Player`.
@@ -303,6 +299,8 @@ pub(super) type TransportQuery<'w, 's> = Query<
         &'static crate::net::Guid,
         Option<&'static avian3d::prelude::ColliderAabb>,
         Option<&'static crate::transport::TransportVolume>,
+        // The deck's colliders, which the carrier push leaves out of its query (`0x6343b0`).
+        Option<&'static avian3d::prelude::RigidBodyColliders>,
     ),
     (
         With<crate::transport::Transport>,
@@ -550,11 +548,21 @@ impl Plugin for PlayerPlugin {
 /// swaps it.
 fn mirror_mover_collision_height(
     mut player: ResMut<Player>,
-    mover: Query<&crate::entities::CollisionHeight, With<Embodied>>,
+    mover: Query<
+        (
+            &crate::entities::CollisionHeight,
+            Option<&crate::entities::CollisionBody>,
+        ),
+        With<Embodied>,
+    >,
 ) {
-    if let Ok(&h) = mover.single() {
+    if let Ok((&h, body)) = mover.single() {
         if player.collision_height != h {
             player.collision_height = h;
+        }
+        let body = body.copied().unwrap_or_default();
+        if player.collision_body != body {
+            player.collision_body = body;
         }
     }
 }

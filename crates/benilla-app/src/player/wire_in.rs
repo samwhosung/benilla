@@ -459,6 +459,16 @@ fn snap_near_teleport(player: &mut Player, cam_yaw: &mut f32, t: &TeleportMessag
     hold_until_resident(player, now);
     // Voids any self ride: `drive_self_ride` drops it rather than mirror the stale pose over this.
     player.ride_abort = true;
+    // `0x617e90` ends the spline (`0x619e80`) and then starts a fall from rest itself
+    // (`0x7c61c0`), refused while swimming, rooted or already falling (`0x7c61d6`). Armed here,
+    // not left to the mover's hold frame, which a ride still running this frame skips: a taxi
+    // ends in this snap onto its node, above the floor.
+    if !player.swimming
+        && !player.modes.rooted
+        && player.ref_body.st.flags & super::mover::FALLING_BIT == 0
+    {
+        super::mover::arm_reference_fall(player);
+    }
 }
 
 /// The teleport apply `0x617e90`'s reload, for every teleport that reaches it (the ack's snap and
@@ -578,6 +588,13 @@ fn apply_self_move(
                 player.pos.y - (player.jump_zspeed * t - 0.5 * crate::player::GRAVITY * t * t);
             player.fall_far = player.move_flags & move_flags::FALLING_FAR != 0;
             player.airborne_dirs = player.move_flags & move_flags::ANY_MOVE;
+            // The reference mover flies the same arc on.
+            super::mover::start_reference_fall(
+                player,
+                player.jump_zspeed,
+                m.fall_time,
+                player.fall_start_y,
+            );
         }
         (true, false) => {
             // Ended by the server (`Unit.cpp:10073` strips `JUMPING|FALLINGFAR`), silently: the
@@ -585,17 +602,21 @@ fn apply_self_move(
             player.airborne_since = None;
             player.fall_far = false;
             player.vel_y = 0.0;
+            super::mover::stop_reference_fall(player);
         }
         (false, false) => {}
     }
-    player.wedged = false;
-    player.wedge_still = 0;
     // A teleport's apply, unlike a placing relay's, reloads a far destination (`0x6186b0` →
     // `0x617e90`), so the body waits for it as the ack's snap does.
     let (from, to) = deck_local.unwrap_or((from, player.pos));
     let now = time.elapsed_secs();
     if m.teleport && mark_world_reload(player, from, to, now) {
         hold_until_resident(player, now);
+    } else if m.teleport && !now_falling && !player.swimming && !player.modes.rooted {
+        // A near teleport's arrival starts a fall from rest (`0x7c61e4` → `0x7c61c0`), which
+        // lands at once on a floor and is refused while swimming, rooted or already falling
+        // (`0x7c61d6`); a far one does so when the hold releases.
+        super::mover::start_reference_fall(player, 0.0, 0, player.pos.y);
     }
 }
 
@@ -693,7 +714,6 @@ mod session_end_tests {
         p.pos = Vec3::new(10.0, 20.0, 30.0);
         p.owes_worldport_ack = true;
         p.airborne_since = Some(4.0);
-        p.wedged = true;
         let mut lock = app.world_mut().resource_mut::<MoverLock>();
         lock.control_lost = true;
         lock.foreign_mover = Some(0xBB);
@@ -954,6 +974,22 @@ mod teleport_tests {
         assert_eq!(player.pos, wow_to_bevy(t.position));
         assert_eq!((player.face_yaw, cam_yaw), (1.25, 1.25));
         assert!(player.settling && player.ride_abort && player.world_stale);
+        assert!(
+            player.ref_body.st.flags & super::super::mover::FALLING_BIT != 0
+                && player.ref_body.st.fa0 == 0.0,
+            "`0x617e90` starts a fall from rest (`0x7c61c0`)"
+        );
+        let mut swimmer = Player {
+            active: true,
+            swimming: true,
+            ..Default::default()
+        };
+        snap_near_teleport(&mut swimmer, &mut cam_yaw, &t, 10.0);
+        assert_eq!(
+            swimmer.ref_body.st.flags & super::super::mover::FALLING_BIT,
+            0,
+            "refused while swimming (`0x7c61d6`)"
+        );
     }
 
     /// `0x617e90` reloads the world only for `d² > 900` of the unit the camera follows
@@ -1219,7 +1255,7 @@ mod seat_tests {
                         Some((Vec3::new(-500.0, 0.0, 0.0), 0.0)),
                         Some(seat),
                     );
-                    super::super::ride::carry(&mut player, &mut cam, &transports, &index);
+                    super::super::ride::carry(&mut player, &mut cam, &transports, &index, None);
                     let ride = player
                         .ride
                         .as_ref()

@@ -1,17 +1,15 @@
-//! The player's kinematic mover, one [`step`] a frame: ground classify, jump and fall, the slide,
-//! step-up and step-down, over avian's `MoveAndSlide` with one-sided faces (a face blocks only the
-//! motion its authored winding opposes, the reference's `0x632700`).
+//! The player's mover, one [`step`] a frame: the frame's commands (jump, knockback, air nudge,
+//! root, the settle hold, water walking) and the move itself through the reference's resolution
+//! layer (`benilla_collision::assemble`, `0x634040`) over the body's facets. Remote movers and
+//! path walkers resolve their own bodies through [`resolve_body`].
 
-use avian3d::prelude::*;
-use benilla_world::collision::BodyHit;
+use benilla_assets::coords::wow_to_bevy;
 use bevy::prelude::*;
 
 use super::{
-    move_trace, Player, CAPSULE_HEIGHT, CAPSULE_RADIUS, FEATHER_TERMINAL_VELOCITY,
-    FOOT_CONE_HEIGHT, GRAVITY, GROUND_COS, GROUND_PROBE, HOVER_CLIMB_RATE, HOVER_HEIGHT,
-    JUMP_SPEED, LAND_PROBE, SKIN_WIDTH, STEP_SLOPE_RATIO, STEP_SNAP_SLACK,
-    STEP_UP_ADVANCE_PER_YARD, STEP_UP_HEIGHT, TERMINAL_VELOCITY, WATER_WALK_PITCH_FLOOR,
-    WEDGE_MIN_FALL, WEDGE_STALL_RATIO, WEDGE_STILL_FRAMES,
+    move_trace, Player, CAPSULE_HEIGHT, FEATHER_TERMINAL_VELOCITY, GRAVITY, GROUND_PROBE,
+    HOVER_CLIMB_RATE, HOVER_HEIGHT, JUMP_SPEED, LAND_PROBE, TERMINAL_VELOCITY,
+    WATER_WALK_PITCH_FLOOR,
 };
 
 /// The trace-mask arm `0x6315f0` as a predicate: the liquid surface [`step`] may stand on this
@@ -63,7 +61,6 @@ pub(super) fn step(
     player: &mut Player,
     time: &Time,
     world: &benilla_world::collision::WorldCollision<'_, '_>,
-    capsule: &Collider,
     moving: bool,
     dir: Vec3,
     speed: f32,
@@ -81,8 +78,6 @@ pub(super) fn step(
     };
     let half_h = Vec3::Y * (CAPSULE_HEIGHT * 0.5);
     let mut center = player.pos + half_h;
-    let cast = |from: Vec3, disp: Vec3| world.cast_mover(capsule, from, disp, SKIN_WIDTH);
-    let probe_down = |c: Vec3, dist: f32| cast(c, Vec3::NEG_Y * dist);
     let terminal = if player.modes.feather_fall {
         FEATHER_TERMINAL_VELOCITY
     } else {
@@ -129,7 +124,7 @@ pub(super) fn step(
             drop: -mean_vy * dt,
         };
         let horiz = nudge.unwrap_or(player.horiz_vel);
-        if !super::edge::may_resolve(world, player.pos, horiz * dt, sweep) {
+        if !super::edge::may_resolve(world, player.pos, horiz * dt, sweep, player.collision_body) {
             if nudge.is_some() {
                 player.horiz_vel = horiz;
                 player.arc_dirs_set = true;
@@ -146,8 +141,7 @@ pub(super) fn step(
         }
     }
 
-    // Airborne, the ground reach tightens to [`LAND_PROBE`] so the arc ends where the slide meets
-    // the floor. A hovering body rests [`HOVER_HEIGHT`] up, so every ground reach grows by it.
+    // A hovering body rests [`HOVER_HEIGHT`] up, so the water floor's reach grows by it.
     let hover_offset = if player.modes.hover {
         HOVER_HEIGHT
     } else {
@@ -159,22 +153,6 @@ pub(super) fn step(
         GROUND_PROBE
     };
     let ground_reach = hover_offset + base_reach;
-    let classify = probe_down(center, ground_reach);
-    // Walkable by the face's own normal, the world record the settle reads (`0x636ecf`), never the
-    // contact: a body resting on a stair's nosing touches its edge.
-    let on_walkable = classify
-        .as_ref()
-        .is_some_and(|h| h.face_normal.y >= GROUND_COS);
-    // Water walking makes the liquid surface ground (`0x63162e`). Liquid is queried here, not
-    // swept, so the classify asks the plane too, or a water-walker reads airborne and coasts. The
-    // reach includes the hover offset: the finalize probe (`0x636e45` → `0x632ba0` → `0x631e70`)
-    // measures to the water, so hover rests a yard over it. Feet under the surface count too.
-    let on_water = water_floor.is_some_and(|s| center.y - half_h.y - s <= ground_reach);
-    let mut ground_entity = if on_walkable {
-        classify.map(|h| h.entity)
-    } else {
-        None
-    };
     // The settle hold after a teleport or login: the world streams in over several frames, so the
     // body is frozen with gravity off. The terrain streamer releases it on the destination's
     // residency, never on ground contact, which a flyer or a swimmer never makes.
@@ -184,19 +162,38 @@ pub(super) fn step(
     // walk resolver returns on a step under `2^-20`. A root caught mid-air hangs until `ClearRoot`
     // (`0x7c7370`) starts the fall (`0x7c61c0`, which refuses while rooted, `0x7c61d6`).
     let anchored = !held && player.modes.rooted;
-    // A body part-way up a foot cone stands: the straight-down probe sees only the riser it rides,
-    // and the ride is re-certified every frame it continues.
-    let on_floor =
-        !held && (on_walkable || on_water || player.steep_support) && player.vel_y <= 0.0;
-
-    // The wedge rest holds until real ground takes over or its support goes; its reach stays
-    // [`LAND_PROBE`], plus the hover offset.
-    if player.wedged
-        && (on_floor || held || probe_down(center, LAND_PROBE + hover_offset).is_none())
-    {
-        player.wedged = false;
+    if anchored {
+        // `SetRoot` ends the fall (`0x7c6290`): a body rooted mid-air hangs, not falling.
+        player.ref_body.st.flags = (player.ref_body.st.flags & !FALLING_BIT) | ROOT_BIT;
+    } else if player.ref_body.st.flags & ROOT_BIT != 0 {
+        // `ClearRoot` starts a fall (`0x7c7370` → `0x7c61c0`); on the ground it lands at once.
+        player.ref_body.st.flags &= !ROOT_BIT;
+        if !held {
+            arm_reference_fall(player);
+        }
     }
-    let grounded = on_floor || player.wedged;
+    // The near-teleport arrival and the active-mover switch start a fall from rest (`0x7c61c0`
+    // through `0x7c61e4`): an arrival holds the body until its ground streams in, and a body's
+    // first frame is its switch, so both leave it falling at 0, and it lands where the world has a
+    // floor.
+    if held || player.ref_body.st.radius == 0.0 {
+        arm_reference_fall(player);
+    }
+    // A standing body leaves every frame with no vertical speed, so one it enters with was
+    // launched outside the mover, as `SetHover`'s seed out of a swim (`0x7c6261`): the fall starts
+    // at that speed.
+    if !held
+        && !player.airborne_prev
+        && player.vel_y != 0.0
+        && player.ref_body.st.flags & FALLING_BIT == 0
+    {
+        arm_reference_fall(player);
+        player.ref_body.st.fa0 = -player.vel_y;
+        player.launch_vz = player.vel_y;
+    }
+    // Grounded is the reference mover's FALLING bit, kept across frames: the walk resolver elects a
+    // fall (`0x7c61f0`) and the airborne loop ends one (`0x7c6290`); nothing probes the ground.
+    let grounded = !held && !player.airborne_prev && player.ref_body.st.flags & FALLING_BIT == 0;
 
     let mut jumped = false;
     let mut knocked = false;
@@ -215,7 +212,6 @@ pub(super) fn step(
         player.vel_y = launch.y;
         player.launch_vz = launch.y;
         player.horiz_vel = Vec3::new(launch.x, 0.0, launch.z);
-        player.wedged = false;
         player.steep_support = false;
         jumped = true;
         knocked = true;
@@ -233,7 +229,6 @@ pub(super) fn step(
         if (want_jump && !player.modes.hover) || wire_jump {
             player.vel_y = JUMP_SPEED;
             player.launch_vz = JUMP_SPEED;
-            player.wedged = false;
             player.steep_support = false;
             jumped = true;
             // A moving jump is locked to its momentum; a standing one may steer once.
@@ -287,8 +282,19 @@ pub(super) fn step(
         } else {
             super::edge::Sweep::Walk
         };
-        if !super::edge::may_resolve(world, player.pos, player.horiz_vel * dt, sweep) {
+        if !super::edge::may_resolve(
+            world,
+            player.pos,
+            player.horiz_vel * dt,
+            sweep,
+            player.collision_body,
+        ) {
             player.vel_y = vel_y_cmd;
+            if jumped || knocked {
+                // The launch made the body FALLING before the refused substep: its arc starts
+                // here and is flown once the query completes.
+                start_reference_fall(player, player.launch_vz, 0, player.pos.y);
+            }
             player.airborne_prev = falling;
             return Outcome {
                 held: false,
@@ -296,86 +302,60 @@ pub(super) fn step(
                 jumped,
                 knocked,
                 air_nudged,
-                ground: if falling { None } else { ground_entity },
+                // The walk's ground is the resolver's answer, and a refused frame resolved none.
+                ground: None,
                 gated: true,
             };
         }
     }
 
     let pre_move = center;
-    let (mut climb, mut snap_probe) = (None, None);
-    if !held && !anchored && grounded && !jumped {
-        let g = grounded_step(
+    let mut ground_entity = None;
+    let mut gated_now = false;
+    let mut started_fall = false;
+    let mut resolved = false;
+    if !held && !anchored {
+        let (r, ground) = resolve_reference(
+            player,
             world,
-            capsule,
-            center,
-            player.horiz_vel,
-            time.delta(),
-            Support {
-                rise: STEP_UP_HEIGHT,
-                offset: hover_offset,
-                water: water_floor,
-                steep: player.steep_support,
-            },
-        );
-        // Only this mover has a fall to elect, so it spends the no-floor drop (`pos.z -= achieved`
-        // at `0x636e52`) and a ledge's first fall frame starts lower. A walk frame that went
-        // nowhere writes the `stup` report ([`super::step_probe`]).
-        let resolved = g.center - Vec3::Y * g.unsupported.unwrap_or(0.0);
-        super::step_probe::watch(
-            world,
-            capsule,
-            center,
-            resolved,
-            player.horiz_vel,
             dt,
-            time.elapsed_secs(),
+            jumped || knocked,
+            water_floor,
+            input_horiz,
         );
-        center = resolved;
-        climb = g.climb;
-        snap_probe = g.snap;
-        player.steep_support = g.steep_support;
-        if let Some(e) = g.ground {
-            ground_entity = Some(e);
-        }
-    } else {
-        let velocity = if held || anchored {
-            Vec3::ZERO
-        } else {
-            player.horiz_vel + Vec3::Y * fall_mean_vy
-        };
-        center = airborne_step(world, capsule, center, velocity, time.delta());
-        player.steep_support = false;
+        gated_now = r.gated;
+        started_fall = r.started_fall;
+        resolved = r.substeps > 0;
+        ground_entity = ground;
+        center = player.pos + half_h;
     }
-    // The wedge rest: falling, yet achieving under [`WEDGE_STALL_RATIO`] of gravity's intent for
-    // [`WEDGE_STILL_FRAMES`] frames, is a capsule pinched between steep faces with no way down
-    // (a tree trunk's funnel), so it lands there.
-    if !held
-        && !anchored
-        && !grounded
-        && !jumped
-        && player.vel_y < -WEDGE_MIN_FALL
-        && (pre_move.y - center.y) < -player.vel_y * dt * WEDGE_STALL_RATIO
-    {
-        player.wedge_still += 1;
-        if player.wedge_still >= WEDGE_STILL_FRAMES {
-            player.wedged = true;
-            player.wedge_still = 0;
-            player.vel_y = 0.0;
-            let feet = center - half_h;
-            benilla_assets::trace::line(
-                "move",
-                &format!(
-                    "wedge rest at ({:8.2},{:7.2},{:8.2}) -> landed standing",
-                    feet.x, feet.y, feet.z
-                ),
-            );
-        }
-    } else {
-        player.wedge_still = 0;
+    let falling_now = !held && !anchored && player.ref_body.st.flags & FALLING_BIT != 0;
+    if started_fall {
+        // A step-off: `StartFalling(0)` launches at exactly 0, which the wire tail sends and the
+        // FALLINGFAR legs split on; the nibble seeds from the keys.
+        player.launch_vz = 0.0;
+        player.arc_dirs_set = moving;
     }
-    // The detecting frame is grounded, so the landing (`MSG_MOVE_FALL_LAND`) goes out this frame.
-    let mut grounded = grounded || player.wedged;
+    if falling_now {
+        // The arc's speed and the locked heading as the resolver left them: a wall met in the
+        // air takes speed off `+0x84` (`0x635600`), and the next frame flies on with what is left.
+        player.vel_y = -reference_fall_speed(&player.ref_body.st);
+        let st = &player.ref_body.st;
+        let h = wow_to_bevy([st.f68 * st.f84, st.f6c * st.f84, 0.0]);
+        if !knocked && !jumped {
+            player.horiz_vel = Vec3::new(h.x, 0.0, h.z);
+        }
+    } else if !held {
+        player.vel_y = 0.0;
+    }
+    player.steep_support = player.ref_body.st.flags & STEEP_SUPPORT_BIT != 0;
+    // The launch frame still reads grounded, so the jump's wire goes out from the ground.
+    let mut grounded = if jumped || knocked {
+        grounded
+    } else {
+        !falling_now
+    };
+    let on_walkable = grounded && !held;
 
     // The water floor, after the slide: a body landing on water crosses more than [`LAND_PROBE`]
     // in a frame. Down is the reference's snap with its hover arm, `z − max(L − 1, 0)`
@@ -392,21 +372,24 @@ pub(super) fn step(
         if feet < surface && player.vel_y <= 0.0 {
             center.y = surface + half_h.y;
             player.vel_y = 0.0;
-            player.wedged = false;
             grounded = true;
         } else if !on_walkable && feet > rest && feet - surface <= ground_reach {
             center.y = rest + half_h.y;
             player.vel_y = 0.0;
-            player.wedged = false;
             grounded = true;
         }
     }
 
-    // The hover climb, the walk resolver's second pass (`0x636fa1`-`0x6370f1`), which a root's
-    // early return skips too. The water is one more floor under it, nearest wins.
-    if hover_offset > 0.0 && !held && !anchored {
-        let solid = probe_down(center, HOVER_HEIGHT + CAPSULE_HEIGHT).map(|h| h.distance);
-        let water = water_floor.map(|s| (center.y - half_h.y - s).max(0.0));
+    // The hover climb is the walk resolver's own second pass (`0x636fa1`-`0x6370f1`), run with
+    // the hover bit on a frame that resolves; a frame that resolves nothing (no direction bits,
+    // `0x634100`) still lifts a hovering body here, at the same rate, so the two never both run.
+    // The water is one more floor under it, nearest wins.
+    if hover_offset > 0.0 && !held && !anchored && !resolved {
+        let feet = center - half_h;
+        let solid = world
+            .ray_body(feet + Vec3::Y * 0.01, Dir3::NEG_Y, HOVER_HEIGHT + 1.0)
+            .map(|h| (h.distance - 0.01).max(0.0));
+        let water = water_floor.map(|s| (feet.y - s).max(0.0));
         if let Some(clearance) = [solid, water].into_iter().flatten().reduce(f32::min) {
             if clearance < HOVER_HEIGHT {
                 center.y += (HOVER_HEIGHT - clearance).min(HOVER_CLIMB_RATE * dt);
@@ -426,20 +409,25 @@ pub(super) fn step(
         on_walkable,
         moving,
         vel_y: player.vel_y,
-        snap: snap_probe,
-        climb,
+        snap: None,
+        climb: None,
         anchored,
     });
 
     // The mover's own airborne record: a launch frame counts though the body still stands, or the
     // next frame reads as a fresh step-off and re-seeds the arc.
-    player.airborne_prev = !held && !anchored && (jumped || !grounded);
+    player.airborne_prev = !held && !anchored && (jumped || knocked || !grounded);
+    if !player.airborne_prev && !held {
+        // Land the reference body too: the water floor and the hover lift can stand it up.
+        player.ref_body.st.flags &= !FALLING_BIT;
+    }
     let ground = if grounded && !held {
         ground_entity
     } else {
         None
     };
-    player.rest = (grounded && !held && !jumped && !lifted).then_some((player.pos, ground));
+    player.rest =
+        (grounded && !held && !anchored && !jumped && !lifted).then_some((player.pos, ground));
     Outcome {
         held,
         grounded,
@@ -447,264 +435,468 @@ pub(super) fn step(
         knocked,
         air_nudged,
         ground,
-        gated: false,
+        gated: gated_now,
     }
 }
 
-/// The body facts [`grounded_step`] cannot work out for itself, passed in by its caller.
-#[derive(Clone, Copy)]
-pub(crate) struct Support {
-    /// The rise budget, the reference's `H` (`0x617430`), which also scales the certify reach:
-    /// [`STEP_UP_HEIGHT`] for a player body, [`super::CREATURE_STEP_UP_HEIGHT`] for a creature
-    /// (`0x5fa550`'s false leg).
-    pub(crate) rise: f32,
-    /// How far above the floor the body rests: [`super::HOVER_HEIGHT`] while hovering, else 0.
-    pub(crate) offset: f32,
-    /// The liquid floor this frame (Bevy Y), [`water_floor`]'s answer. Liquid is queried, not
-    /// swept, so every ground question asks this plane as well as the sweep, where the reference's
-    /// one masked trace sees both (`0x63162e`).
-    pub(crate) water: Option<f32>,
-    /// The support entering the frame is a certified steep contact, the reference's `0x4000000`,
-    /// which opens the step-down's deep reach.
-    pub(crate) steep: bool,
+/// The reference mover's flags: FALLING, the steep-support bit, the falling-far latch, slow fall,
+/// hover, swimming.
+pub(super) const FALLING_BIT: u32 = 0x2000;
+const SWIMMING_BIT: u32 = 0x0020_0000;
+/// Swimming or flag 0x800: the free-move resolver's movers (`0x6341b6`).
+const FREE_MOVE_BITS: u32 = 0x0020_0800;
+const STEEP_SUPPORT_BIT: u32 = 0x0400_0000;
+const FALLING_FAR_BIT: u32 = 0x4000;
+const SLOW_FALL_BIT: u32 = 0x2000_0000;
+const HOVER_BIT: u32 = 0x4000_0000;
+const ROOT_BIT: u32 = 0x1000;
+
+/// Start the reference body's fall from outside the mover, where a command or a packet launches
+/// it (a breach out of the water, the server's fall): `StartFalling` (`0x7c61f0`) at `launch_vz`
+/// (Bevy, up positive) `fall_ms` ago from the height `start_y` (Bevy Y), the mover airborne.
+pub(super) fn start_reference_fall(
+    player: &mut Player,
+    launch_vz: f32,
+    fall_ms: u32,
+    start_y: f32,
+) {
+    arm_reference_fall(player);
+    let st = &mut player.ref_body.st;
+    st.fa0 = -launch_vz;
+    st.f78 = fall_ms as i32;
+    st.f7c = start_y;
+    player.airborne_prev = true;
 }
 
-impl Default for Support {
-    /// A player body on an ordinary frame.
-    fn default() -> Self {
-        Self {
-            rise: STEP_UP_HEIGHT,
-            offset: 0.0,
-            water: None,
-            steep: false,
-        }
-    }
+/// End the reference body's fall from outside the mover (`StopFalling`, `0x7c6290`): entering a
+/// swim, or the server ending the fall.
+pub(super) fn stop_reference_fall(player: &mut Player) {
+    player.ref_body.st.flags &= !(FALLING_BIT | FALLING_FAR_BIT);
+    player.airborne_prev = false;
 }
 
-/// What one [`grounded_step`] resolved.
-pub(crate) struct GroundedStep {
-    /// The resolved capsule centre.
-    pub(crate) center: Vec3,
-    /// The walkable floor's collider the snap settled onto; `None` keeps what the caller believed.
-    pub(crate) ground: Option<Entity>,
-    /// The height (yd) this frame's pop or cone ride gained.
-    pub(crate) climb: Option<f32>,
-    /// On a certified steep contact, the reference's `0x4000000`: riding a cone up, or following a
-    /// surface down off a ledge. The caller keeps it grounded until a walkable floor takes over.
-    pub(crate) steep_support: bool,
-    /// For the trace: the snap's reach and the `(distance, normal.y)` it found.
-    pub(crate) snap: Option<(f32, Option<(f32, f32)>)>,
-    /// The no-floor drop, when the snap found nothing and no ride is in progress; not in
-    /// [`Self::center`]. The reference drops by it, then elects a fall (`0x636e52`), so only
-    /// [`step`], which has a fall to elect, spends it. The open-loop creature and remote callers
-    /// hold the server's pose instead, since spending it would ratchet them down through the world.
-    pub(crate) unsupported: Option<f32>,
+/// The world query `0x6721b0` for [`benilla_collision::assemble`]: the body's facets, keeping the
+/// owners of the last list so the facet the walk ended on names its collider.
+struct ReferenceWorld<'a, 'w, 's> {
+    world: &'a benilla_world::collision::WorldCollision<'w, 's>,
+    mask: u32,
+    facets: benilla_world::collision::reference::Facets,
+    /// The liquid surface (WoW z) a water-walker stands on: the reference ORs the liquid classes
+    /// into the solid query (`0x63162e`, class 0x30000), so the surface is listed as floor.
+    ///
+    /// Deviation: the surface is listed as one flat quad over the query box at the height the
+    /// controller already answers ([`water_floor`]), not the liquid's own facets, because benilla
+    /// queries liquid rather than sweeping it, and that height is what every other water rule here
+    /// reads.
+    water: Option<f32>,
+    /// Colliders the query leaves out: a carrier push's own transport.
+    excluded: Vec<Entity>,
 }
 
-/// One grounded walk step against the world: step-up, slide, then the step-down snap. The
-/// reference runs every mover through one controller (`0x616620`, whose local-player compare at
-/// `0x6166a9` gates only a timing budget) and reads a grounded mover's Z off the surface
-/// (`0x633840`, `0x6367b0`), so our mover, the remote dead-reckon and the creature path clamp all
-/// walk through here; airborne and swimming frames do not.
-pub(crate) fn grounded_step(
-    world: &benilla_world::collision::WorldCollision<'_, '_>,
-    capsule: &Collider,
-    center: Vec3,
-    horiz_vel: Vec3,
-    dt: std::time::Duration,
-    support: Support,
-) -> GroundedStep {
-    let surface_offset = support.offset;
-    let cast = |from: Vec3, disp: Vec3| world.cast_mover(capsule, from, disp, SKIN_WIDTH);
-    let speed = horiz_vel.length();
-    let attempt = if speed > 1.0e-6 {
-        let travel = speed * dt.as_secs_f32();
-        let dir = horiz_vel / speed;
-        // The look-ahead is this frame's travel; the advance is the body's certify reach,
-        // `rise · tan 50°`, or the travel when a long frame covers more.
-        let far = step_up(
-            &cast,
-            center,
-            dir,
-            travel,
-            travel.max(support.rise * STEP_UP_ADVANCE_PER_YARD),
-            support.rise,
+impl benilla_collision::assemble::World for ReferenceWorld<'_, '_, '_> {
+    fn query(
+        &mut self,
+        gate: ([f32; 3], [f32; 3]),
+        min: [f32; 3],
+        max: [f32; 3],
+        out: &mut Vec<benilla_collision::resolve_clip::HitRecord>,
+    ) -> bool {
+        let ok = self.world.query_facets_excluding(
+            gate,
+            min,
+            max,
+            self.mask,
+            &self.excluded,
+            &mut self.facets,
         );
-        // An edge inside the foot cone is the skirt's to ride, which needs no certification in
-        // the reference (`0x635c00`); the far reach only stands in for it, and over a crest
-        // narrower than that reach it lands back at the floor's height and nets zero, or on a
-        // stair it settles on a steep cheek or riser beyond the first tread. Certify such an edge
-        // again at the reference's short reach, `radius + 1/720` (`0x636147`).
-        let low_edge = far
-            .contact
-            .is_some_and(|(p, _)| p.y - (center.y - CAPSULE_HEIGHT * 0.5) <= FOOT_CONE_HEIGHT);
-        if low_edge && !matches!(far.verdict, StepVerdict::Commit { .. }) {
-            let near = step_up(
-                &cast,
-                center,
-                dir,
-                travel,
-                travel.max(CAPSULE_RADIUS + 1.0 / 720.0),
-                support.rise,
-            );
-            if matches!(near.verdict, StepVerdict::Commit { .. }) {
-                near
-            } else {
-                far
+        if let Some(z) = self.water.filter(|z| (min[2]..=max[2]).contains(z)) {
+            // The surface as two upward facets over the query box, wound as a floor.
+            let (x0, y0, x1, y1) = (min[0] - 1.0, min[1] - 1.0, max[0] + 1.0, max[1] + 1.0);
+            let corners = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
+            for [a, b, c] in [[0, 1, 2], [0, 2, 3]] {
+                let (a, b, c) = (corners[a], corners[b], corners[c]);
+                let plane = benilla_collision::resolve_toolkit::plane_from_points(&a, &b, &c);
+                self.facets
+                    .records
+                    .push(benilla_collision::resolve_clip::HitRecord {
+                        normal: plane.n,
+                        d: plane.d,
+                        basis: [a, b, c],
+                    });
+                self.facets.owners.push(Entity::PLACEHOLDER);
             }
-        } else {
-            far
         }
+        out.clear();
+        out.extend_from_slice(&self.facets.records);
+        ok
+    }
+}
+
+/// `StartFalling(0)` (`0x7c61f0(0)`) on the reference body: FALLING set, 0x200000 and 0x4000000
+/// cleared, the fall clock zeroed, the arc launched at 0 from the current height.
+pub(super) fn arm_reference_fall(player: &mut Player) {
+    let body = &mut player.ref_body;
+    body.st.radius = player.collision_body.radius;
+    body.st.flags = (body.st.flags & 0xfbdf_ffff) | FALLING_BIT;
+    body.st.f78 = 0;
+    body.st.fa0 = 0.0;
+    body.st.f7c = benilla_assets::coords::bevy_to_wow(player.pos)[2];
+}
+
+/// The gravity fields of the reference body, as `0x7c5d20`/`0x7c5e70` read them.
+fn reference_cm(
+    st: &benilla_collision::resolve_integrator::IntegState,
+    t_ms: u32,
+) -> benilla_collision::gravity_fall::Cm {
+    benilla_collision::gravity_fall::Cm {
+        flags: st.flags,
+        fall_time_ms: t_ms,
+        fall_vel: st.fa0,
+        field_18: st.pos[2],
+        field_7c: st.f7c,
+        terminal_land: TERMINAL_VELOCITY,
+        terminal_swim: FEATHER_TERMINAL_VELOCITY,
+    }
+}
+
+/// `GetCurrentFallSpeed` (`0x7c5d70`): the arc's downward speed at the fall clock.
+pub(crate) fn reference_fall_speed(st: &benilla_collision::resolve_integrator::IntegState) -> f32 {
+    benilla_collision::gravity_fall::gravity_over_falltime(&reference_cm(st, st.f78 as u32))
+}
+
+/// `0x7c6140(+0x78 + ms)`: the drop the reference body's fall still has to make over `ms`.
+fn reference_fall_drop(st: &benilla_collision::resolve_integrator::IntegState, ms: i32) -> f32 {
+    let t = st.f78.wrapping_add(ms) as u32;
+    benilla_collision::gravity_fall::fall_displacement_ms_transport(
+        &reference_cm(st, t),
+        t,
+        st.pos[2],
+    ) as f32
+}
+
+/// The reference body's shape and limits for this frame, from the player's model.
+fn shape_reference_body(player: &mut Player) {
+    let body = &mut player.ref_body;
+    body.st.radius = player.collision_body.radius;
+    body.height = player.collision_height.0;
+    body.step_height = player.collision_body.step;
+    body.player_driven = true;
+    // `0x7c61b0`'s default hover rise.
+    body.hover_rise = HOVER_CLIMB_RATE;
+    body.st.vmax_land = TERMINAL_VELOCITY;
+    body.st.vmax_swim = FEATHER_TERMINAL_VELOCITY;
+    body.st.pos = benilla_assets::coords::bevy_to_wow(player.pos);
+}
+
+/// One swim stroke through the reference layer: `CMovement::ResolveDisplacement` (`0x634040`)
+/// with the swimming bit 0x200000, which dispatches to the free-move resolver (`0x634640`), over
+/// the stroke's velocity `vel` (Bevy) for this frame's whole milliseconds; writes `player.pos`.
+pub(super) fn resolve_swim(
+    player: &mut Player,
+    world: &benilla_world::collision::WorldCollision<'_, '_>,
+    dt: f32,
+    vel: Vec3,
+) {
+    use benilla_assets::coords::bevy_to_wow;
+    let total = dt * 1000.0 + player.ms_carry;
+    let ms = total.floor().max(0.0);
+    player.ms_carry = total - ms;
+    let ms = ms as i32;
+    shape_reference_body(player);
+    let body = &mut player.ref_body;
+    // A stroke's direction bit keeps `0x634100`'s gate open; an idle swimmer runs no substep.
+    body.st.flags = SWIMMING_BIT | if vel == Vec3::ZERO { 0 } else { 0x1 };
+    if ms == 0 || vel == Vec3::ZERO {
+        return;
+    }
+    let v = bevy_to_wow(vel);
+    let secs = ms as f32 / 1000.0;
+    let disp = [v[0] * secs, v[1] * secs, v[2] * secs];
+    let mut q = ReferenceWorld {
+        world,
+        mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS,
+        facets: Default::default(),
+        water: None,
+        excluded: Vec::new(),
+    };
+    let mut buf = Vec::new();
+    benilla_collision::assemble::resolve(body, disp, ms, &mut buf, &mut q, reference_fall_drop);
+    player.pos = wow_to_bevy(body.st.pos);
+}
+
+/// The reference's substep caller (`0x616de0`) around `CMovement::ResolveDisplacement`
+/// (`0x634040`, [`benilla_collision::assemble::resolve`]): a pass that ends early, on a changed
+/// current speed `+0x84` (a landing a wall slowed, a fall restarted at rest), has resolved only
+/// part of `ms`, and the caller runs the time left again on the displacement the mover's new state
+/// gives (`0x7c5360`). A falling body flies its locked heading at the speed left; a standing one
+/// takes its current speed again (`0x7c5c20(0)`) and walks at `walk()`, the velocity its direction
+/// bits give (WoW x and y, yd/s), or stands when that is zero. The passes' answers are summed; the
+/// ground record is the last pass's.
+///
+/// Deviation: at most [`MAX_PASSES`] passes, where the reference repeats until the time is spent,
+/// because a body whose speed changed on every pass without using time would hold the frame for
+/// good; the time then left is dropped.
+fn resolve_passes(
+    body: &mut benilla_collision::assemble::Body,
+    q: &mut ReferenceWorld<'_, '_, '_>,
+    mut disp: [f32; 3],
+    ms: i32,
+    mut walk: impl FnMut() -> [f32; 2],
+) -> benilla_collision::assemble::Resolution {
+    let mut buf = Vec::new();
+    let mut out = benilla_collision::assemble::Resolution::default();
+    let mut done = 0i32;
+    for _ in 0..MAX_PASSES {
+        let r = benilla_collision::assemble::resolve(
+            body,
+            disp,
+            ms - done,
+            &mut buf,
+            q,
+            reference_fall_drop,
+        );
+        done += r.ms as i32;
+        out.ms += r.ms;
+        out.gated = r.gated;
+        out.started_fall |= r.started_fall;
+        out.landed |= r.landed;
+        out.speed_changed |= r.speed_changed;
+        out.substeps += r.substeps;
+        out.cache_misses += r.cache_misses;
+        if r.substeps > 0 {
+            out.ground_record = r.ground_record;
+        }
+        // The free-move resolver's caller keeps the step's own vertical (`0x616cfa`); only the
+        // walk and the fall are re-run here.
+        if done >= ms || !r.speed_changed || body.st.flags & FREE_MOVE_BITS != 0 {
+            break;
+        }
+        let secs = (ms - done) as f32 / 1000.0;
+        if body.st.flags & FALLING_BIT != 0 {
+            let v = body.st.f84;
+            disp = [body.st.f68 * v * secs, body.st.f6c * v * secs, 0.0];
+        } else {
+            let [x, y] = walk();
+            let speed = x.hypot(y);
+            body.st.flags &= !0xf;
+            if speed == 0.0 {
+                break;
+            }
+            body.st.flags |= 0x1;
+            body.st.f84 = speed;
+            body.st.f68 = x / speed;
+            body.st.f6c = y / speed;
+            disp = [x * secs, y * secs, 0.0];
+        }
+    }
+    out
+}
+
+/// [`resolve_passes`]'s pass limit.
+const MAX_PASSES: usize = 8;
+
+/// A mover's whole step (`0x616de0`, [`resolve_passes`]) for a body other than the local player's
+/// (a remote player's dead-reckoned step, a path walker's): `body` already holds its pose, flags
+/// and motion; `water` is the liquid surface (WoW z) a water-walker stands on, `walk` the
+/// velocity its direction bits give on the ground.
+pub(crate) fn resolve_body(
+    body: &mut benilla_collision::assemble::Body,
+    world: &benilla_world::collision::WorldCollision<'_, '_>,
+    disp: [f32; 3],
+    ms: i32,
+    water: Option<f32>,
+    walk: impl FnMut() -> [f32; 2],
+) -> benilla_collision::assemble::Resolution {
+    let mut q = ReferenceWorld {
+        world,
+        mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS
+            | if water.is_some() {
+                benilla_world::collision::WorldCollision::WATER_WALK_CLASS
+            } else {
+                0
+            },
+        facets: Default::default(),
+        water,
+        excluded: Vec::new(),
+    };
+    resolve_passes(body, &mut q, disp, ms, walk)
+}
+
+/// The transport's carrier push (`0x6343b0`): the rider's reference body swept from `from` to
+/// `to` (Bevy), where the deck carries it, against the world without the transport's own colliders
+/// `deck` (the push queries with the class word 0x111, no game object). The travel allowed, `None`
+/// when the world under the box is not loaded (the push then moves nothing, as the reference
+/// returns after a failed query).
+pub(super) fn carrier_push(
+    player: &mut Player,
+    world: &benilla_world::collision::WorldCollision<'_, '_>,
+    from: Vec3,
+    to: Vec3,
+    deck: &[Entity],
+) -> Option<f32> {
+    use benilla_assets::coords::bevy_to_wow;
+    let player_pos = player.pos;
+    player.pos = from;
+    shape_reference_body(player);
+    player.pos = player_pos;
+    carrier_sweep(
+        &player.ref_body,
+        world,
+        bevy_to_wow(from),
+        bevy_to_wow(to),
+        deck,
+    )
+}
+
+/// The carrier push's sweep (`0x6343b0`) for any carried body: `body`'s volume from `from` to
+/// `to` (WoW axes) against the world without the transport's colliders `deck`. The travel allowed,
+/// `None` when the world under the box is not loaded.
+pub(crate) fn carrier_sweep(
+    body: &benilla_collision::assemble::Body,
+    world: &benilla_world::collision::WorldCollision<'_, '_>,
+    from: [f32; 3],
+    to: [f32; 3],
+    deck: &[Entity],
+) -> Option<f32> {
+    let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let dist = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+    if dist < 1.0e-6 {
+        return Some(dist);
+    }
+    let mut swept = *body;
+    swept.st.pos = from;
+    let mut q = ReferenceWorld {
+        world,
+        mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS,
+        facets: Default::default(),
+        water: None,
+        excluded: deck.to_vec(),
+    };
+    let u = [delta[0] / dist, delta[1] / dist, delta[2] / dist];
+    benilla_collision::assemble::sweep_body(&swept, u, dist, &mut q).map(|(t, _)| t)
+}
+
+/// Whether a carrier push that allowed `t` of the deck's `want` yd stops the rider.
+///
+/// Deviation: a contact at the start of the sweep (travel under 1/720 yd) does not push, where the
+/// reference stops the rider there, because benilla's world can overlap a deck at its berth (a
+/// pier's collision through a docked boat's rail), which would push the rider off on every frame
+/// of the docking.
+pub(crate) fn carrier_stops(t: f32, want: f32) -> bool {
+    t > 1.0 / 720.0 && t + 1.0e-4 < want
+}
+
+/// One sweep `0x632ba0` of the reference body straight down from the feet for `dist`: the travel
+/// and the facet normal (WoW axes, z up) it met, the travel `dist` with nothing met, or `None` when
+/// the world under the box is not loaded.
+pub(super) fn probe_down(
+    player: &mut Player,
+    world: &benilla_world::collision::WorldCollision<'_, '_>,
+    dist: f32,
+) -> Option<(f32, Option<[f32; 3]>)> {
+    shape_reference_body(player);
+    let mut q = ReferenceWorld {
+        world,
+        mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS,
+        facets: Default::default(),
+        water: None,
+        excluded: Vec::new(),
+    };
+    benilla_collision::assemble::sweep_body(&player.ref_body, [0.0, 0.0, -1.0], dist, &mut q)
+}
+
+/// One frame of the reference mover: the body's flags and arc set from the frame's commands, then
+/// the mover's step (`0x616de0`, [`resolve_passes`]) over the world, in whole milliseconds; writes
+/// `player.pos` and returns the resolution and the collider of the facet the walk ended on.
+/// `walk` is the velocity the held keys give on the ground (Bevy), which a body landed by a pass
+/// that ended early walks the frame's rest at.
+pub(super) fn resolve_reference(
+    player: &mut Player,
+    world: &benilla_world::collision::WorldCollision<'_, '_>,
+    dt: f32,
+    launched: bool,
+    water_floor: Option<f32>,
+    walk: Vec3,
+) -> (benilla_collision::assemble::Resolution, Option<Entity>) {
+    use benilla_assets::coords::bevy_to_wow;
+    let total = dt * 1000.0 + player.ms_carry;
+    let ms = total.floor().max(0.0);
+    player.ms_carry = total - ms;
+    let ms = ms as i32;
+
+    let falling = player.airborne_prev || launched || player.ref_body.st.flags & FALLING_BIT != 0;
+    let horiz = bevy_to_wow(Vec3::new(player.horiz_vel.x, 0.0, player.horiz_vel.z));
+    let speed = horiz[0].hypot(horiz[1]);
+    shape_reference_body(player);
+    let body = &mut player.ref_body;
+    let mut flags = body.st.flags & (STEEP_SUPPORT_BIT | FALLING_FAR_BIT);
+    if speed > 0.0 {
+        flags |= 0x1;
+    }
+    if falling {
+        flags |= FALLING_BIT;
     } else {
-        StepAttempt {
-            contact: None,
-            verdict: StepVerdict::NoFace,
-        }
-    };
-    if let Some((point, n)) = attempt.contact {
-        if benilla_assets::trace::enabled_for("step") {
-            let feet_y = center.y - CAPSULE_HEIGHT * 0.5;
-            benilla_assets::trace::line(
-                "step",
-                &format!(
-                    "hit ({:8.2},{:7.2},{:8.2}) h={:+.2} n=({:+.2},{:+.2},{:+.2}) {}",
-                    point.x,
-                    point.y,
-                    point.z,
-                    point.y - feet_y,
-                    n.x,
-                    n.y,
-                    n.z,
-                    attempt.verdict
-                ),
-            );
-        }
+        flags &= !FALLING_FAR_BIT;
     }
-    // The regime (`0x631be0`, `0x635c00`): the reference's solid is a cone below
-    // [`FOOT_CONE_HEIGHT`] and a box above it, so a certified obstacle whose blocking edge sits
-    // inside the cone is ridden up the 61.6° skirt, and one above it pops. The certification is
-    // the gate, since a wall's capsule contact also sits in the band; and the edge is measured,
-    // not the certified rise, which grows with the advance.
-    let ride_to = match (attempt.verdict, attempt.contact) {
-        (StepVerdict::Commit { landed, .. }, Some((p, _)))
-            if p.y - (center.y - CAPSULE_HEIGHT * 0.5) <= FOOT_CONE_HEIGHT =>
-        {
-            Some(landed.y)
-        }
-        _ => None,
-    };
-    // The pop is a rise in place, never a lunge: the reference's certify distance is only a sweep
-    // length (`ebx` at `0x636193`, fed to `0x632ba0` alone), its walk resolver writes position
-    // only relatively (`0x6367b0`-`0x637140`), and the certified arm rises `(0, 0, H)`
-    // (`0x635d5b`) before `0x63694d` resumes the heading. The snap then reaches past the rise, as
-    // the reference keeps `0x4000000` set until its settle has sized the probe (`0x636edf`).
-    let popped = match attempt.verdict {
-        StepVerdict::Commit { up, .. } if ride_to.is_none() => Some(up),
-        _ => None,
-    };
-    let start = center + Vec3::Y * popped.unwrap_or(0.0);
-    let mut rode = false;
-    let out = world.slide_mover(
-        capsule,
-        start,
-        horiz_vel,
-        dt,
-        &MoveAndSlideConfig::default(),
-        |hit| {
-            if let Some(ride) = walkable_ride_velocity(**hit.normal, *hit.velocity) {
-                *hit.velocity = ride;
-                return MoveAndSlideHitResponse::Accept;
-            }
-            // The skirt, on a certified low edge only, up to the certification's landing height;
-            // the snap takes back any overshoot.
-            if ride_to.is_some_and(|ceiling| hit.position.y < ceiling) {
-                if let Some(up) = foot_cone_ride(**hit.normal, *hit.velocity) {
-                    *hit.velocity = up;
-                    rode = true;
-                    return MoveAndSlideHitResponse::Accept;
-                }
-            }
-            if let Some(followed) = steep_contact_shear(**hit.normal, *hit.velocity) {
-                *hit.velocity = followed;
-            }
-            MoveAndSlideHitResponse::Accept
-        },
-    );
-    let mut slid = out.position;
-    // The step-down snap, the reference's step-vs-fall election (`0x6367b0`): it reaches
-    // `travel · slope + slack` below, plus `H` on a steep support (`0x636dfc`) or a pop, plus the
-    // hover offset (`0x633e35`), and settles only onto a walkable floor. A deeper drop is a fall,
-    // and a body at rest reaches only the slack, so it falls instead of being pulled down.
-    let d = slid - start;
-    let reach = d.x.hypot(d.z) * STEP_SLOPE_RATIO
-        + STEP_SNAP_SLACK
-        + if support.steep || popped.is_some() {
-            support.rise
-        } else {
-            0.0
-        }
-        + surface_offset;
-    let hit = cast(slid, Vec3::NEG_Y * reach);
-    // The water is one more candidate within the same reach, flat, nearest wins, as in the
-    // reference's one masked trace; with no entity it keeps the caller's support.
-    let water = support.water.and_then(|s| {
-        let d = slid.y - CAPSULE_HEIGHT * 0.5 - s;
-        (d <= reach).then_some(d.max(0.0))
-    });
-    let floor = match (hit, water) {
-        (Some(h), Some(w)) if w < h.distance => Some((w, 1.0, None)),
-        // The face's own normal classifies the floor, as the settle reads the record (`0x636ecf`).
-        (Some(h), _) => Some((h.distance, h.face_normal.y, Some(h.entity))),
-        (None, Some(w)) => Some((w, 1.0, None)),
-        (None, None) => None,
-    };
-    let snap = Some((reach, floor.map(|(d, n, _)| (d, n))));
-    let mut ground = None;
-    let mut steep_support = false;
-    let mut unsupported = None;
-    // A ride's height is earned. The reference's cone rests on the edge it climbs, but our capsule
-    // hangs clear of a vertical riser and the snap would find the floor it is leaving, so mid-ride
-    // only a floor above the ride's start may end it.
-    let ride_rise = (slid.y - start.y).max(0.0);
-    // The descent is capped at a cone's worth a frame, which the reference's finalize is not: it
-    // descends the whole sweep before classifying (`0x636e45`-`0x636e52`), but its foot cone keeps
-    // the skirt on the edge, so each sweep is short and the descent comes out at the cone's slope.
-    // Our capsule hangs clear and would spend the whole drop at once; the cap ports the cone's
-    // effect. A steep landing stays grounded with the steep bit set, as the reference's multipass
-    // returns (`0x636f21`), and the deep reach keeps the ground in sight.
-    let cone_reach = d.x.hypot(d.z) * STEP_SLOPE_RATIO + STEP_SNAP_SLACK;
-    if let Some((distance, normal_y, entity)) = floor {
-        let drop = (distance - surface_offset).max(0.0);
-        let walkable = normal_y >= GROUND_COS;
-        if !(rode && walkable && drop >= ride_rise) {
-            slid.y -= drop.min(cone_reach);
-            if drop > cone_reach {
-                // Further down than a cone's worth but in sight: a step-down in progress, so stay
-                // grounded with the deep reach open and finish it over the next frames.
-                steep_support = true;
-            } else if walkable {
-                ground = entity;
+    if player.modes.feather_fall {
+        flags |= SLOW_FALL_BIT;
+    }
+    if player.modes.hover {
+        // The walk resolver's settle and climb keep a hovering body a yard up (`0x636dd2`,
+        // `0x636fa1`).
+        flags |= HOVER_BIT;
+    }
+    body.st.flags = flags;
+    if launched {
+        // `0x7c6230`/the knockback: a fall from here at the launch speed, up negative.
+        body.st.fa0 = -player.launch_vz;
+        body.st.f78 = 0;
+        body.st.f7c = body.st.pos[2];
+        body.st.flags &= !STEEP_SUPPORT_BIT;
+    }
+    // The current speed `+0x84` and direction `+0x68`/`+0x6c` follow the frame's motion, walking
+    // too: a fall the walk resolver starts mid-frame keeps them (`0x7c61f0` re-anchors from the
+    // held keys), so a step-off carries the walk's speed and heading.
+    body.st.f84 = speed;
+    if speed > 0.0 {
+        body.st.f68 = horiz[0] / speed;
+        body.st.f6c = horiz[1] / speed;
+    }
+    body.st.support = [body.st.f68, body.st.f6c, 0.0];
+    if ms == 0 || body.st.flags & 0x200f == 0 {
+        return (Default::default(), None);
+    }
+    let secs = ms as f32 / 1000.0;
+    let disp = [horiz[0] * secs, horiz[1] * secs, 0.0];
+    let mut q = ReferenceWorld {
+        world,
+        mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS
+            | if water_floor.is_some() {
+                benilla_world::collision::WorldCollision::WATER_WALK_CLASS
             } else {
-                // Support is earned by descending, not by touching: within reach alone would perch
-                // a motionless body on a steep bank.
-                steep_support = drop > STEP_SNAP_SLACK;
-            }
-        }
-    } else if !rode {
-        // Nothing in sight: the reference still descends the whole sweep, then elects a fall.
-        // Measured here under the same cap, and spent only by a caller with a fall to elect; a
-        // ride is exempt, since mid-ride the body hangs clear by design.
-        unsupported = Some((reach - surface_offset).max(0.0).min(cone_reach));
+                0
+            },
+        facets: Default::default(),
+        water: water_floor,
+        excluded: Vec::new(),
+    };
+    let walk = bevy_to_wow(Vec3::new(walk.x, 0.0, walk.z));
+    let r = resolve_passes(body, &mut q, disp, ms, || [walk[0], walk[1]]);
+    player.pos = wow_to_bevy(body.st.pos);
+    let ground = r
+        .ground_record
+        .and_then(|i| q.facets.owners.get(i).copied())
+        .filter(|e| *e != Entity::PLACEHOLDER);
+    if r.cache_misses > 0 || r.started_fall || r.landed {
+        benilla_assets::trace::line(
+            "move",
+            &format!(
+                "ref ms={ms} substeps={} misses={} fall={} land={} flags={:#x} z={:.3}",
+                r.substeps, r.cache_misses, r.started_fall, r.landed, body.st.flags, body.st.pos[2]
+            ),
+        );
     }
-    GroundedStep {
-        center: slid,
-        climb: (rode || popped.is_some()).then_some(slid.y - center.y),
-        // A ride or a pop that found no walkable floor is held up by the edge it climbs.
-        steep_support: ((rode || popped.is_some()) && ground.is_none()) || steep_support,
-        ground,
-        snap,
-        unsupported,
-    }
+    (r, ground)
 }
 
 /// One frame of the fall, exactly: the end-of-step vertical speed and the mean speed to move at,
@@ -728,253 +920,41 @@ pub(crate) fn fall_step(v0: f32, dt: f32, terminal: f32) -> (f32, f32) {
     (-terminal, displacement / dt)
 }
 
-/// One airborne step against the world: the arc's slide alone, with steep faces sheared
-/// ([`steep_contact_shear`]); gravity owns the height and the next ground probe the landing.
-/// Shared with the remote dead-reckon's arcs ([`crate::net::motion::remote`]).
-pub(crate) fn airborne_step(
-    world: &benilla_world::collision::WorldCollision<'_, '_>,
-    capsule: &Collider,
-    center: Vec3,
-    velocity: Vec3,
-    dt: std::time::Duration,
-) -> Vec3 {
-    world
-        .slide_mover(
-            capsule,
-            center,
-            velocity,
-            dt,
-            &MoveAndSlideConfig::default(),
-            |hit| {
-                if let Some(followed) = steep_contact_shear(**hit.normal, *hit.velocity) {
-                    *hit.velocity = followed;
-                }
-                MoveAndSlideHitResponse::Accept
-            },
-        )
-        .position
-}
-
-/// The overhang line, just below zero: an axis-aligned wall's normal has `y = ±0` by rounding, and
-/// both signs must read as a wall.
-const OVERHANG_EPS: f32 = -1.0e-4;
-
-/// A face the mover meets side-on: too steep to stand on, not a ceiling.
-fn is_steep_face(ny: f32) -> bool {
-    (OVERHANG_EPS..GROUND_COS).contains(&ny)
-}
-
-/// The ride up a walkable slope: keep the horizontal velocity and set the vertical so the motion
-/// lies in the plane. The reference's walk step is a horizontal distance (`0x6367b0`), so no
-/// walkable slope slows or bends it, where a plane clip would cut it to `h·cos²θ`.
-fn walkable_ride_velocity(n: Vec3, v: Vec3) -> Option<Vec3> {
-    if n.y < GROUND_COS || v.dot(n) >= 0.0 {
-        return None;
-    }
-    // `n.y ≥ cos 50°` keeps the division safe; a prior facet's vertical is replaced, not stacked.
-    Some(Vec3::new(v.x, -(v.x * n.x + v.z * n.z) / n.y, v.z))
-}
-
-/// The foot cone's ride: the reference's solid is a box over a cone whose bevels rise
-/// `radius · 1.8494` from the foot (`0x631440`), so a low edge meets the skirt and the slide runs
-/// the body up it. The lift is `0x635c00`'s `1.8494 · cosθ · len`, the closing speed times the
-/// slope, and it sets the vertical rather than adding to it. Whether the body may climb at all is
-/// the caller's certification, since a tall wall's contact sits in the cone band too.
-fn foot_cone_ride(n: Vec3, v: Vec3) -> Option<Vec3> {
-    if !is_steep_face(n.y) {
-        return None;
-    }
-    // Steepness bounds the horizontal part below by sin 50°, so the normalize is safe.
-    let h = Vec3::new(n.x, 0.0, n.z).normalize();
-    let into = -(v.x * h.x + v.z * h.z);
-    if into <= 0.0 {
-        return None;
-    }
-    Some(Vec3::new(v.x, into * STEP_SLOPE_RATIO, v.z))
-}
-
-/// The steep-contact response: a horizontal push-out, the descent untouched. The reference's
-/// `0x635090` writes only an x/y push-out along the normal's horizontal part (the vertical is
-/// zeroed at `0x635166`), which `0x635600` adds to `Δx`/`Δy` alone, so
-/// `v' = v − (v·n)/|n_h|² · n_h`. No contact can add lift, and a fall along a steep face keeps its
-/// full rate, sliding down it faster than an orthogonal clip would. [`is_steep_face`] bounds
-/// `|n_h|` below by `sin 50°`, so the reference's degeneracy guard is not needed.
-fn steep_contact_shear(n: Vec3, v: Vec3) -> Option<Vec3> {
-    if !is_steep_face(n.y) {
-        return None;
-    }
-    let vn = v.dot(n);
-    // A contact the motion is leaving is not this response's business.
-    if vn >= 0.0 {
-        return None;
-    }
-    let h = Vec3::new(n.x, 0.0, n.z);
-    Some(v - (vn / h.length_squared()) * h)
-}
-
-/// What one step-up attempt decided; [`super::step_probe`] reads it back off each rung it tries.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum StepVerdict {
-    /// Nothing steep and opposing within the look-ahead: not a step-up frame.
-    NoFace,
-    /// The rise found no headroom above the capsule.
-    NoHeadroom,
-    /// The settle probe found no floor at all under the advanced point.
-    NoFloor { up: f32, fwd: f32 },
-    /// The settle found a floor, but one too steep to stand on (`ny` under [`GROUND_COS`]).
-    SteepFloor {
-        up: f32,
-        fwd: f32,
-        dist: f32,
-        ny: f32,
-    },
-    /// The maneuver gained no height (a graze, a too-tall wall, a pinch's gap floor): the plain
-    /// slide keeps the frame.
-    NetZero {
-        up: f32,
-        fwd: f32,
-        dist: f32,
-        ny: f32,
-        dy: f32,
-    },
-    /// Certified: the obstacle can be cleared, by a ride or a pop of `up` ([`grounded_step`]).
-    /// `landed` is the settle's floor a full advance downrange, for the trace only.
-    Commit {
-        landed: Vec3,
-        up: f32,
-        fwd: f32,
-        dy: f32,
-    },
-}
-
-impl std::fmt::Display for StepVerdict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match *self {
-            StepVerdict::NoFace => write!(f, "no opposing face"),
-            StepVerdict::NoHeadroom => write!(f, "up=0.00 NO-HEADROOM -> slide"),
-            StepVerdict::NoFloor { up, fwd } => {
-                write!(f, "up={up:.2} fwd={fwd:.2} down=miss NO-FLOOR -> slide")
-            }
-            StepVerdict::SteepFloor { up, fwd, dist, ny } => write!(
-                f,
-                "up={up:.2} fwd={fwd:.2} down=(d={dist:.2} ny={ny:+.2}) STEEP-FLOOR -> slide"
-            ),
-            StepVerdict::NetZero {
-                up,
-                fwd,
-                dist,
-                ny,
-                dy,
-            } => write!(
-                f,
-                "up={up:.2} fwd={fwd:.2} down=(d={dist:.2} ny={ny:+.2}) dy={dy:+.3} NET-ZERO -> slide"
-            ),
-            StepVerdict::Commit { up, fwd, dy, .. } => {
-                write!(f, "up={up:.2} fwd={fwd:.2} dy={dy:+.3} -> COMMIT")
-            }
-        }
-    }
-}
-
-/// One step-up attempt: the face that triggered it and the verdict.
-pub(crate) struct StepAttempt {
-    /// The face's contact point and authored normal; `None` when there was nothing to step.
-    pub(crate) contact: Option<(Vec3, Vec3)>,
-    pub(crate) verdict: StepVerdict,
-}
-
-/// The step-up certification, a standard kinematic-controller probe rather than the reference
-/// resolver's: against a steep opposing face within `look`, rise by the free headroom (at most
-/// `rise`), advance by `advance` along the input, and settle by the snap's reach onto a walkable
-/// floor that is higher. A graze or a wall taller than `rise` lands no higher, and a pinch between
-/// trunks only on steep faces, so none commits and the plain slide keeps the frame.
-/// [`super::step_probe`] sweeps `advance` to find where a step would clear.
-pub(crate) fn step_up(
-    cast: &impl Fn(Vec3, Vec3) -> Option<BodyHit>,
-    center: Vec3,
-    dir_h: Vec3,
-    look: f32,
-    advance: f32,
-    rise: f32,
-) -> StepAttempt {
-    let none = |verdict| StepAttempt {
-        contact: None,
-        verdict,
-    };
-    // A steep face opposing the motion within `look`. The reference has no incidence gate; a
-    // graze nets zero in the settle.
-    let Some(ahead) = cast(center, dir_h * look) else {
-        return none(StepVerdict::NoFace);
-    };
-    // The face's own normal: `0x6334a0` classifies the hit's record (`0x6334e6`), not a contact.
-    // With `0x4000000` clear it sends every non-walkable record to the step probe (`0x636b6e`), a
-    // face leaning out over its foot included (`n.z < 0`, `0x63352b`), save one facing down by
-    // more than 50° at the box's top (`0x63353c`-`0x633595`), where a level sweep meets one.
-    let n = ahead.face_normal;
-    if n.y >= GROUND_COS || n.y < -GROUND_COS || n.dot(dir_h) >= 0.0 {
-        return none(StepVerdict::NoFace);
-    }
-    let at = |verdict| StepAttempt {
-        contact: Some((ahead.point1, n)),
-        verdict,
-    };
-
-    // Rise: the free headroom, at most `rise`.
-    let up = cast(center, Vec3::Y * rise).map_or(rise, |h| h.distance);
-    if up < 1e-3 {
-        return at(StepVerdict::NoHeadroom);
-    }
-    // Advance: along the input dir, swept at the raised height.
-    let raised = center + Vec3::Y * up;
-    let fwd = cast(raised, dir_h * advance).map_or(advance, |h| h.distance);
-    let over = raised + dir_h * fwd;
-    // Settle: the rise undone plus the snap's reach, onto a walkable floor only.
-    let reach = up + advance * STEP_SLOPE_RATIO + STEP_SNAP_SLACK;
-    let Some(down) = cast(over, Vec3::NEG_Y * reach) else {
-        return at(StepVerdict::NoFloor { up, fwd });
-    };
-    // The floor's class is the face's own normal, as the probe reads the world record's `n.z`
-    // (`0x636592`), never the contact: settling on a stair's nosing touches an edge, whose contact
-    // normal is a steep slant though the face under it is a tread.
-    let (dist, ny) = (down.distance, down.face_normal.y);
-    if ny < GROUND_COS {
-        return at(StepVerdict::SteepFloor { up, fwd, dist, ny });
-    }
-    let landed = over + Vec3::NEG_Y * dist;
-    let dy = landed.y - center.y;
-    // Commit only a landing that gained height: a net-zero one belongs to the slide, whose
-    // deflection is what sliding along a fence is.
-    if dy <= 0.05 {
-        return at(StepVerdict::NetZero {
-            up,
-            fwd,
-            dist,
-            ny,
-            dy,
-        });
-    }
-    at(StepVerdict::Commit {
-        landed,
-        up,
-        fwd,
-        dy,
-    })
-}
-
 #[cfg(test)]
 mod tests {
+
+    /// [`frame`] for the other test modules.
+    pub(super) fn frame_for_tests(
+        world: &benilla_world::collision::WorldCollision,
+        player: &mut Player,
+        dir: Vec3,
+        jump: bool,
+    ) -> Outcome {
+        frame(world, player, dir, jump)
+    }
+
+    /// [`standing`] for the other test modules.
+    pub(super) fn standing_for_tests(player: Player) -> Player {
+        standing(player)
+    }
+
+    /// [`world_from_profile`] for the other test modules.
+    pub(super) fn world_for_tests(profile: &[(f32, f32)]) -> App {
+        world_from_profile(profile)
+    }
+
+    /// A test body standing where it is placed: past the fall its active-mover switch starts
+    /// (`0x7c61c0` through `0x7c61e4`), which a fresh [`Player`]'s first frame takes.
+    fn standing(mut player: Player) -> Player {
+        player.ref_body.st.radius = player.collision_body.radius;
+        player
+    }
+    use super::super::GROUND_COS;
     use super::*;
-    use crate::player::state::STEP_UP_ADVANCE;
     use crate::player::AIR_NUDGE_SPEED;
     use crate::player::CAPSULE_RADIUS;
+    use avian3d::prelude::*;
     use bevy::ecs::system::RunSystemOnce;
-
-    /// A Stormwind Trade District kerb: a 0.28 yd sidewalk behind a ~61° bevel, profiled from a
-    /// `stup` scan at the spot.
-    fn world_with_kerb() -> App {
-        const PROFILE: [(f32, f32); 4] = [(-2.0, 0.0), (0.29, 0.0), (0.446, 0.28), (3.0, 0.28)];
-        world_from_profile(&PROFILE)
-    }
 
     /// A headless world from a `(x, y)` polyline extruded across `z`, wound so every face's
     /// authored normal points up and back at the approaching body: faces are one-sided.
@@ -1017,77 +997,6 @@ mod tests {
 
     fn player_capsule() -> Collider {
         Collider::capsule(CAPSULE_RADIUS, CAPSULE_HEIGHT - 2.0 * CAPSULE_RADIUS)
-    }
-
-    /// Walk into the kerb until it stops the body, then run one step-up attempt at `advance`.
-    fn step_at(advance: f32) -> StepVerdict {
-        world_with_kerb()
-            .world_mut()
-            .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
-                let cast =
-                    |from: Vec3, disp: Vec3| world.cast_mover(&capsule, from, disp, SKIN_WIDTH);
-                let start = Vec3::new(-1.0, CAPSULE_HEIGHT * 0.5, 0.0);
-                let run = cast(start, Vec3::X).map_or(1.0, |h| h.distance);
-                let center = start + Vec3::X * run;
-                step_up(
-                    &cast,
-                    center,
-                    Vec3::X,
-                    TRAVEL_60FPS,
-                    advance,
-                    STEP_UP_HEIGHT,
-                )
-                .verdict
-            })
-            .unwrap()
-    }
-
-    /// One frame's travel at a run (7.0 yd/s) and 60 fps.
-    const TRAVEL_60FPS: f32 = 7.0 / 60.0;
-
-    /// `walk_profile` on the kerb.
-    fn walk_kerb(start_y: f32, frames: usize) -> Vec<Row> {
-        walk_profile(world_with_kerb(), start_y, frames)
-    }
-
-    /// One frame of a walked fixture: `(feet height, climb, steep support, walkable ground)`.
-    type Row = (f32, Option<f32>, bool, bool);
-
-    /// Walk into `world` from `(-1, start_y)` along +X, then run `frames` whole grounded steps.
-    fn walk_profile(world: App, start_y: f32, frames: usize) -> Vec<Row> {
-        walk_from(world, Vec3::new(-1.0, start_y, 0.0), Vec3::X, frames)
-    }
-
-    /// Feet at `start`, walk in `dir` until blocked (a yard at most), then `frames` grounded steps.
-    fn walk_from(mut world: App, start: Vec3, dir: Vec3, frames: usize) -> Vec<Row> {
-        world
-            .world_mut()
-            .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
-                let cast =
-                    |from: Vec3, disp: Vec3| world.cast_mover(&capsule, from, disp, SKIN_WIDTH);
-                let start = start + Vec3::Y * (CAPSULE_HEIGHT * 0.5);
-                let run = cast(start, dir).map_or(1.0, |h| h.distance);
-                let mut center = start + dir * run;
-                let dt = std::time::Duration::from_secs_f32(TRAVEL_60FPS / 7.0);
-                // The steep bit carries between frames, as in the mover, gating the deep reach.
-                let mut support = Support::default();
-                (0..frames)
-                    .map(|_| {
-                        let g = grounded_step(&world, &capsule, center, dir * 7.0, dt, support);
-                        center = g.center;
-                        support.steep = g.steep_support;
-                        (
-                            center.y - CAPSULE_HEIGHT * 0.5,
-                            g.climb,
-                            g.steep_support,
-                            g.ground.is_some(),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap()
     }
 
     /// A headless world of the walking faces of the `wmo` placements on `map` within `half` yd of
@@ -1157,170 +1066,121 @@ mod tests {
         Some(app)
     }
 
-    /// Feet heights of a body dropped onto the floor under the WoW pin `(x, y, z)` and walked
-    /// `frames` grounded frames at 7 yd/s along the WoW heading `facing`, in WoW `z`.
-    fn walk_wow(mut world: App, at: [f32; 3], facing: f32, frames: usize) -> Vec<f32> {
-        use benilla_assets::coords::wow_to_bevy;
-        world
-            .world_mut()
-            .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
-                let half = Vec3::Y * (CAPSULE_HEIGHT * 0.5);
-                let above = wow_to_bevy(at) + half;
-                let drop = world
-                    .cast_mover(&capsule, above, Vec3::NEG_Y * 2.0, SKIN_WIDTH)
-                    .map_or(0.0, |h| h.distance);
-                let mut center = above + Vec3::NEG_Y * drop;
-                let dir = wow_to_bevy([facing.cos(), facing.sin(), 0.0]);
-                let dt = std::time::Duration::from_secs_f32(TRAVEL_60FPS / 7.0);
-                let mut support = Support::default();
-                (0..frames)
-                    .map(|_| {
-                        let g = grounded_step(&world, &capsule, center, dir * 7.0, dt, support);
-                        center = g.center - Vec3::Y * g.unsupported.unwrap_or(0.0);
-                        support.steep = g.steep_support;
-                        center.y - half.y
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap()
+    /// A floor with a wall across it at `x = 5`, taller than any jump and facing the body.
+    fn world_with_wall() -> App {
+        world_from_profile(&[(-20.0, 0.0), (5.0, 0.0), (5.0, 10.0)])
     }
 
-    /// The terrain of the `map` tiles holding the WoW columns `at`, one trimesh per tile as the
-    /// streamer welds them, and those tiles' chunks for heights; `None` without an install.
-    fn world_from_terrain(
-        map: &str,
-        at: &[[f32; 2]],
-    ) -> Option<(App, Vec<Vec<benilla_formats::ChunkMesh>>)> {
-        use benilla_assets::coords::wow_to_bevy;
-        let data = benilla_formats::wow_data_or_skip!(None);
-        let mut chain = benilla_formats::open_chain(&data).expect("open chain");
-        let tiles = benilla_formats::MapTiles::load(&mut chain, map).expect("map tiles");
-        let mut ids: Vec<(u32, u32)> = at.iter().map(|&[x, y]| tiles.tile_at(x, y)).collect();
-        ids.dedup();
-        let mut app = App::new();
-        app.init_resource::<benilla_world::collision::MoverTraceExclusions>();
-        app.add_plugins((
-            MinimalPlugins,
-            bevy::transform::TransformPlugin,
-            bevy::asset::AssetPlugin::default(),
-            bevy::scene::ScenePlugin,
-            PhysicsPlugins::new(bevy::app::PostUpdate),
-        ));
-        app.init_asset::<Mesh>();
-        let mut chunks = Vec::new();
-        for (tx, ty) in ids {
-            let tile = benilla_formats::load_tile_mesh(&mut chain, map, tx, ty).expect("tile");
-            let (mut verts, mut tris) = (Vec::new(), Vec::new());
-            for chunk in &tile.chunks {
-                let base = verts.len() as u32;
-                verts.extend(chunk.positions.iter().map(|p| wow_to_bevy(*p)));
-                tris.extend(
-                    chunk
-                        .indices
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .map(|c| [base + c[0], base + c[1], base + c[2]]),
-                );
-            }
-            app.world_mut().spawn((
-                RigidBody::Static,
-                Collider::trimesh(verts, tris),
-                Transform::default(),
-            ));
-            chunks.push(tile.chunks);
-        }
-        app.update();
-        Some((app, chunks))
-    }
-
-    /// Map 1's Valley of Trials ramp, rising +y over the tile seam at y = −4266.67: a body the
-    /// server places flush on it at y = −4268 walks on over the seam. The far tile's floor rises
-    /// a few centimetres above the feet there, and it is ahead of the volume's bevels, so the
-    /// settle keeps it (`0x632830`) instead of the body falling through it.
     #[test]
-    fn a_body_placed_flush_on_the_valley_ramp_walks_over_the_tile_seam() {
-        use benilla_assets::coords::{bevy_to_wow, wow_to_bevy};
-        const AT: [f32; 2] = [-601.29, -4268.0];
-        let Some((mut world, chunks)) = world_from_terrain("Kalimdor", &[AT, [AT[0], AT[1] + 3.0]])
-        else {
-            return;
-        };
-        let height = move |w: [f32; 3]| {
-            chunks
-                .iter()
-                .find_map(|c| benilla_formats::terrain_height_at(c, w))
-                .expect("terrain under the walk")
-        };
-        let lowest = world
+    fn a_jump_while_running_into_a_tall_wall_ends_on_its_launch_frame() {
+        // The launch frame's first airborne sweep starts in contact with the wall, and the
+        // airborne step's head-strike arm (`0x6351a0`) restarts the fall at rest (`0x633220`), so
+        // the body lands where it stands. Along the wall the same jump flies its arc.
+        let (into, along) = world_with_wall()
             .world_mut()
-            .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
-                let half = Vec3::Y * (CAPSULE_HEIGHT * 0.5);
-                let feet = [AT[0], AT[1], height([AT[0], AT[1], 0.0])];
-                let mut center = wow_to_bevy(feet) + half;
-                let dir = wow_to_bevy([0.0, 1.0, 0.0]);
-                let dt = std::time::Duration::from_secs_f32(TRAVEL_60FPS / 7.0);
-                let mut support = Support::default();
-                let mut lowest = f32::MAX;
-                // 40 frames at a run: 4.7 yd, the seam at 1.3.
-                for _ in 0..40 {
-                    let g = grounded_step(&world, &capsule, center, dir * 7.0, dt, support);
-                    center = g.center - Vec3::Y * g.unsupported.unwrap_or(0.0);
-                    support.steep = g.steep_support;
-                    let w = bevy_to_wow(center - half);
-                    lowest = lowest.min(w[2] - height(w));
+            .run_system_once(|world: benilla_world::collision::WorldCollision| {
+                let mut apex = [0.0f32; 2];
+                for (k, dir) in [Vec3::X, Vec3::Z].into_iter().enumerate() {
+                    let mut player = standing(Player {
+                        pos: Vec3::new(3.0, 0.0, -2.5),
+                        ..Default::default()
+                    });
+                    for _ in 0..60 {
+                        frame(&world, &mut player, Vec3::X, false);
+                    }
+                    assert!(
+                        player.pos.x > 4.6 && player.pos.y.abs() < 1.0e-3,
+                        "the run ends standing at the wall: {}",
+                        player.pos
+                    );
+                    assert!(frame(&world, &mut player, dir, true).jumped);
+                    for _ in 0..35 {
+                        apex[k] = apex[k].max(player.pos.y);
+                        frame(&world, &mut player, dir, false);
+                    }
                 }
-                lowest
+                (apex[0], apex[1])
+            })
+            .unwrap();
+        assert!(into < 0.01, "into the wall the jump never rises: {into}");
+        assert!(
+            (along - 1.64).abs() < 0.05,
+            "along the wall it flies its arc: {along}"
+        );
+    }
+
+    #[test]
+    fn a_landing_a_wall_slowed_walks_on_for_the_frames_rest() {
+        // A body landing aslant against the wall: the airborne step takes speed off `+0x84`
+        // (`0x635600`) and the landing ends `0x634040`'s loop on the changed speed with most of
+        // the step unresolved; its caller `0x616de0` walks the time left at the keys' velocity.
+        const MS: i32 = 20;
+        let ((first_ms, first_changed, first_along), (whole_ms, whole_along)) = world_with_wall()
+            .world_mut()
+            .run_system_once(|world: benilla_world::collision::WorldCollision| {
+                use benilla_assets::coords::bevy_to_wow;
+                let heading = bevy_to_wow(Vec3::new(1.0, 0.0, 1.0).normalize());
+                let along = bevy_to_wow(Vec3::Z);
+                let body = || {
+                    let mut b = benilla_collision::assemble::Body::default();
+                    b.st.pos = bevy_to_wow(Vec3::new(5.0 - CAPSULE_RADIUS - 0.02, 0.004, 0.0));
+                    b.st.radius = CAPSULE_RADIUS;
+                    b.height = CAPSULE_HEIGHT;
+                    b.step_height = 1.0;
+                    b.player_driven = true;
+                    b.hover_rise = HOVER_CLIMB_RATE;
+                    b.st.vmax_land = TERMINAL_VELOCITY;
+                    b.st.vmax_swim = FEATHER_TERMINAL_VELOCITY;
+                    b.support_pt = [0.0, 0.0, 1.0];
+                    b.st.flags = FALLING_BIT | 0x1;
+                    b.st.f7c = b.st.pos[2];
+                    b.st.fa0 = 3.0;
+                    b.st.f84 = 7.0;
+                    b.st.f68 = heading[0];
+                    b.st.f6c = heading[1];
+                    b
+                };
+                let secs = MS as f32 / 1000.0;
+                let keys = [heading[0] * 7.0, heading[1] * 7.0];
+                let disp = [keys[0] * secs, keys[1] * secs, 0.0];
+                let travel = |b: &benilla_collision::assemble::Body| {
+                    let from = body().st.pos;
+                    (b.st.pos[0] - from[0]) * along[0] + (b.st.pos[1] - from[1]) * along[1]
+                };
+                let mut one = body();
+                let mut q = ReferenceWorld {
+                    world: &world,
+                    mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS,
+                    facets: Default::default(),
+                    water: None,
+                    excluded: Vec::new(),
+                };
+                let first = benilla_collision::assemble::resolve(
+                    &mut one,
+                    disp,
+                    MS,
+                    &mut Vec::new(),
+                    &mut q,
+                    reference_fall_drop,
+                );
+                assert!(first.landed && one.st.flags & FALLING_BIT == 0);
+                let mut all = body();
+                let whole = resolve_body(&mut all, &world, disp, MS, None, || keys);
+                (
+                    (first.ms, first.speed_changed, travel(&one)),
+                    (whole.ms, travel(&all)),
+                )
             })
             .unwrap();
         assert!(
-            lowest > -0.05,
-            "the body sank {lowest} yd under the terrain crossing the seam"
+            first_changed && first_ms < MS as u32 / 2,
+            "the landing ends the first pass early: {first_ms} ms"
         );
-    }
-
-    #[test]
-    fn the_stormwind_auction_house_stairs_are_climbed_head_on_and_at_an_angle() {
-        // The Trade District auction house's street door, WoW `(-8807.8, 650.5, 94.6)`: a stone
-        // kerb and three wooden steps of about 0.4 yd up to its 96.2 yd porch. Settling on a
-        // nosing touches its edge, so a probe that read the contact normal saw a 68° slant there
-        // and stalled the body at the kerb.
-        // Head-on (12° off the stairs' line, as they are skewed), and 21° off it the other way.
-        for (x, facing) in [(-8807.8, std::f32::consts::FRAC_PI_2), (-8810.0, 1.0)] {
-            let Some(world) = world_from_wmo("Azeroth", "stormwind.wmo", -8807.0, 652.0, 12.0)
-            else {
-                return;
-            };
-            let feet = walk_wow(world, [x, 648.0, 95.0], facing, 120);
-            let top = feet.iter().copied().fold(f32::MIN, f32::max);
-            assert!(
-                top > 96.1,
-                "facing {facing}: the body must climb onto the 96.2 yd porch, not stall at the \
-                 kerb; feet {feet:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_thelsamar_inn_door_sill_is_walked_over() {
-        // The Thelsamar inn's door, WoW `(-5367, -2963.9, 326.5)`: a 0.28 yd sill whose riser
-        // leans out over its foot, face normal `z` −0.063. The step probe takes any record that
-        // is not walkable (`0x636b6e`), so the body steps onto the 326.8 yd floor inside.
-        let Some(world) = world_from_wmo("Azeroth", "wet_inn.wmo", -5367.0, -2964.0, 12.0) else {
-            return;
-        };
-        let feet = walk_wow(
-            world,
-            [-5367.0, -2961.0, 327.0],
-            -std::f32::consts::FRAC_PI_2,
-            60,
-        );
-        let top = feet.iter().copied().fold(f32::MIN, f32::max);
+        assert_eq!(whole_ms, MS as u32, "the step resolves its whole time");
+        // 19 ms along the wall at 7·cos 45° is 0.094 yd.
         assert!(
-            top > 326.7,
-            "the body must step over the sill, not stall at it; feet {feet:?}"
+            whole_along > first_along + 0.08,
+            "and walks the rest along the wall: {whole_along} against {first_along}"
         );
     }
 
@@ -1353,13 +1213,13 @@ mod tests {
                     .map(|i| 650.5 + i as f32 * 0.01)
                     .find(|&y| floor(y).is_some_and(|z| z > 95.5))
                     .expect("the second tread");
-                let mut player = Player {
+                let mut player = standing(Player {
                     pos: wow_to_bevy([-8807.8, nosing - 0.29, 95.8]),
                     ..Default::default()
-                };
+                });
                 let half = Vec3::Y * (CAPSULE_HEIGHT * 0.5);
                 let drop = world
-                    .cast_mover(&capsule, player.pos + half, Vec3::NEG_Y, SKIN_WIDTH)
+                    .cast_body(&capsule, player.pos + half, Vec3::NEG_Y, 0.02)
                     .map_or(0.0, |h| h.distance);
                 player.pos.y -= drop;
                 let rest = player.pos.y;
@@ -1369,7 +1229,6 @@ mod tests {
                             &mut player,
                             &time,
                             &world,
-                            &capsule,
                             false,
                             Vec3::X,
                             0.0,
@@ -1410,16 +1269,15 @@ mod tests {
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
                 use benilla_assets::coords::wow_to_bevy;
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let dir = wow_to_bevy([0.0, 1.0, 0.0]);
                 let mut moved = Vec::new();
                 for walk in 1..60 {
-                    let mut player = Player {
+                    let mut player = standing(Player {
                         pos: wow_to_bevy([-8807.8, 648.0, 94.42]),
                         ..Default::default()
-                    };
+                    });
                     let mut stopped = None;
                     for i in 0..walk + 20 {
                         let moving = i < walk;
@@ -1427,7 +1285,6 @@ mod tests {
                             &mut player,
                             &time,
                             &world,
-                            &capsule,
                             moving,
                             dir,
                             7.0,
@@ -1465,13 +1322,12 @@ mod tests {
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
                 use benilla_assets::coords::wow_to_bevy;
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
-                let mut player = Player {
+                let mut player = standing(Player {
                     pos: wow_to_bevy([-8807.8, 648.0, 94.42]),
                     ..Default::default()
-                };
+                });
                 let dir = wow_to_bevy([0.0, 1.0, 0.0]);
                 // Taps of 4 frames forward and 20 standing, until well onto the porch.
                 (0..24 * 30)
@@ -1481,7 +1337,6 @@ mod tests {
                             &mut player,
                             &time,
                             &world,
-                            &capsule,
                             moving,
                             dir,
                             7.0,
@@ -1511,584 +1366,6 @@ mod tests {
             "the taps must reach the porch: {:?}",
             rows.last()
         );
-    }
-
-    /// Booty Bay's 0.40 yd vertical riser onto a ~22° ramp, at WoW `(-14314.3, 466.2, 18.5)`,
-    /// leaning 0.002 yd so the sign of a `±0` normal cannot decide the test.
-    fn world_with_vertical_step() -> App {
-        const PROFILE: [(f32, f32); 4] = [(-2.0, 0.0), (0.30, 0.0), (0.302, 0.40), (3.0, 1.48)];
-        world_from_profile(&PROFILE)
-    }
-
-    #[test]
-    fn a_vertical_step_is_climbed_not_stalled() {
-        // The 0.40 yd rise rides, and a capsule on a vertical riser hangs clear of the street, so
-        // the snap must not pull the ride back down.
-        let frames = walk_profile(world_with_vertical_step(), 0.0, 6);
-        let top = frames.last().unwrap().0;
-        assert!(
-            top > 0.40,
-            "the body must finish on the step, not stalled below it: {frames:?}"
-        );
-        for w in frames.windows(2) {
-            assert!(
-                w[1].0 >= w[0].0 - 1.0e-3,
-                "the climb must never go backwards: {frames:?}"
-            );
-        }
-        assert!(
-            frames[0].0 < 0.40,
-            "…and it is still a ride, not a one-frame pop: {frames:?}"
-        );
-    }
-
-    #[test]
-    fn a_tall_step_behind_an_unwalkable_face_is_climbed() {
-        // A Stormwind step at WoW `(-8427.4, 607.4, 95.1)`: a 0.91 yd top behind a 66° bevel most
-        // of a yard deep, so the settle must reach past the bevel to find it.
-        const P: [(f32, f32); 4] = [(-2.0, -0.02), (0.28, -0.02), (0.694, 0.91), (3.0, 0.91)];
-        let frames = walk_profile(world_from_profile(&P), -0.02, 8);
-        assert!(
-            frames.last().unwrap().0 > 0.88,
-            "the body must finish on the 0.91 yd top: {frames:?}"
-        );
-        for w in frames.windows(2) {
-            assert!(
-                w[1].0 >= w[0].0 - 1.0e-3,
-                "the climb must never go backwards: {frames:?}"
-            );
-        }
-        // The blocking edge is low on the bevel, inside the cone, so this rides rather than pops.
-        assert!(
-            frames[0].0 < 0.3,
-            "a 0.91 yd gain in one frame is the teleport the ride avoids: {frames:?}"
-        );
-    }
-
-    #[test]
-    fn stepping_off_a_kerb_follows_the_surface_down() {
-        // Walking off the kerb the probe finds only its ~61° riser. Every frame must stay
-        // supported, since the caller turns an unsupported frame into a fall.
-        let frames = walk_from(world_with_kerb(), Vec3::new(1.6, 0.28, 0.0), Vec3::NEG_X, 8);
-        for (i, f) in frames.iter().enumerate() {
-            assert!(
-                f.2 || f.3,
-                "frame {i} left the surface entirely — that is the dive: {frames:?}"
-            );
-        }
-        assert!(
-            frames.last().unwrap().0 < 0.05,
-            "the walk-off must reach the street: {frames:?}"
-        );
-    }
-
-    #[test]
-    fn a_face_steeper_than_the_cone_still_descends_what_it_can() {
-        // A 66° face (`ny ≈ 0.41`) walked off at a run: past the lip the mover descends what it
-        // can follow, rather than holding its height until it falls.
-        const P: [(f32, f32); 4] = [(-2.0, 0.0), (0.60, 0.0), (1.0, -0.91), (3.0, -0.91)];
-        // Nothing blocks the approach, which then moves a full yard; the start allows for it.
-        let frames = walk_from(
-            world_from_profile(&P),
-            Vec3::new(-0.6, 0.0, 0.0),
-            Vec3::X,
-            5,
-        );
-        let cone = TRAVEL_60FPS * STEP_SLOPE_RATIO;
-        let biggest = frames
-            .windows(2)
-            .map(|w| w[0].0 - w[1].0)
-            .fold(frames[0].0.abs(), f32::max);
-        assert!(
-            biggest > cone * 0.5,
-            "some frame past the lip must follow the face down rather than hold height: \
-             {frames:?} (best drop {biggest:.3}, a cone's worth is {cone:.3})"
-        );
-    }
-
-    #[test]
-    fn a_ledge_deeper_than_the_probe_is_a_fall_not_an_absorbed_step() {
-        // A 1.2 yd sheer drop, deeper than the snap reaches: the body leaves the ground before the
-        // bottom, as the reference's does, instead of absorbing the drop in one grounded frame.
-        const P: [(f32, f32); 4] = [(-2.0, 0.0), (0.60, 0.0), (0.62, -1.20), (3.0, -1.20)];
-        let frames = walk_from(
-            world_from_profile(&P),
-            Vec3::new(-1.0, 0.0, 0.0),
-            Vec3::X,
-            12,
-        );
-        // A frame's descent is the slide's plus the snap's, each at most a cone's reach.
-        let bound = 2.0 * (TRAVEL_60FPS * STEP_SLOPE_RATIO + STEP_SNAP_SLACK);
-        let worst = frames
-            .windows(2)
-            .map(|w| w[0].0 - w[1].0)
-            .fold(0.0_f32, f32::max);
-        assert!(
-            worst <= bound,
-            "no frame may drop more than {bound:.3} yd; worst was {worst:.3}\n{frames:#?}"
-        );
-    }
-
-    #[test]
-    fn an_idle_body_is_not_pulled_down_through_open_air() {
-        // Standing still the snap reaches only the slack, so a body a yard up keeps its height.
-        const P: [(f32, f32); 2] = [(-2.0, 0.0), (3.0, 0.0)];
-        let (dy, ground) = world_from_profile(&P)
-            .world_mut()
-            .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
-                let dt = std::time::Duration::from_secs_f32(TRAVEL_60FPS / 7.0);
-                let center = Vec3::new(0.0, CAPSULE_HEIGHT * 0.5 + 1.0, 0.0);
-                let g = grounded_step(&world, &capsule, center, Vec3::ZERO, dt, Support::default());
-                (g.center.y - center.y, g.ground.is_some())
-            })
-            .unwrap();
-        assert!(!ground, "a body a yard up is standing on nothing");
-        assert!(
-            dy.abs() <= STEP_SNAP_SLACK * 2.0,
-            "it must keep its height and fall, not be snapped a yard down: dy={dy:+.3}"
-        );
-    }
-
-    #[test]
-    fn a_step_up_never_outruns_the_frame_it_happens_in() {
-        // The reference's walk resolver holds `L / t_remaining` across every hit (`0x6367b0`), so a
-        // pop never lunges. A Goldshire table: a slab from 0.62 to 0.737 over legs recessed past a
-        // body radius, so the contact sits above the cone and the step pops rather than rides.
-        const P: [(f32, f32); 6] = [
-            (-2.0, 0.0),
-            (0.95, 0.0),
-            (0.95, 0.62),
-            (0.60, 0.62),
-            (0.60, 0.737),
-            (3.0, 0.737),
-        ];
-        let track = world_from_profile(&P)
-            .world_mut()
-            .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
-                let dt = std::time::Duration::from_secs_f32(TRAVEL_60FPS / 7.0);
-                let mut center = Vec3::new(-1.0, CAPSULE_HEIGHT * 0.5, 0.0);
-                let mut support = Support::default();
-                let mut rows = Vec::new();
-                for _ in 0..24 {
-                    let g = grounded_step(&world, &capsule, center, Vec3::X * 7.0, dt, support);
-                    rows.push((g.center.x - center.x, g.center.y - CAPSULE_HEIGHT * 0.5));
-                    center = g.center;
-                    support.steep = g.steep_support;
-                }
-                rows
-            })
-            .unwrap();
-        let worst = track.iter().map(|r| r.0).fold(0.0_f32, f32::max);
-        assert!(
-            worst <= TRAVEL_60FPS + 1.0e-3,
-            "no frame may travel further than the {TRAVEL_60FPS:.3} yd it asked to walk; worst \
-             was {worst:.3}\n{track:#?}"
-        );
-        let top = track.last().expect("frames").1;
-        assert!(
-            top > 0.70,
-            "and it still has to get onto the 0.737 yd table: ended at {top:.3}\n{track:#?}"
-        );
-    }
-
-    #[test]
-    fn stepping_off_a_fence_hugs_the_edge_down_instead_of_dropping_at_once() {
-        // A 0.72 yd Goldshire fence with a ~53° chamfered lip. No frame may descend more than a
-        // cone's worth, and none may lose support: a cap alone would fall one frame later.
-        const P: [(f32, f32); 5] = [
-            (-2.0, 0.72),
-            (0.60, 0.72),
-            (0.69, 0.60),
-            (0.692, 0.0),
-            (3.0, 0.0),
-        ];
-        let frames = walk_from(
-            world_from_profile(&P),
-            Vec3::new(-1.0, 0.72, 0.0),
-            Vec3::X,
-            14,
-        );
-        let cone = TRAVEL_60FPS * STEP_SLOPE_RATIO + STEP_SNAP_SLACK;
-        let worst = frames
-            .windows(2)
-            .map(|w| w[0].0 - w[1].0)
-            .fold(0.0_f32, f32::max);
-        assert!(
-            worst <= cone + 1.0e-3,
-            "the step-down must take at most a cone's worth ({cone:.3}) a frame; worst was \
-             {worst:.3}\n{frames:#?}"
-        );
-        let air = frames
-            .iter()
-            .position(|&(_, _, steep, walk)| !steep && !walk);
-        assert!(
-            air.is_none(),
-            "and it must stay on the surface the whole way down, not fall the rest: first \
-             unsupported frame {air:?}\n{frames:#?}"
-        );
-        let bottom = frames.last().expect("frames").0;
-        assert!(
-            bottom < 0.05,
-            "and it does have to get all the way down: ended at {bottom:.3}\n{frames:#?}"
-        );
-    }
-
-    #[test]
-    fn a_frame_that_finds_nothing_still_spends_only_one_cone() {
-        // The no-hit leg with the steep bit set and the floor beyond even the deep reach, which a
-        // profiled fence cannot reach: its riser stays under the capsule.
-        const P: [(f32, f32); 2] = [(-2.0, 0.0), (3.0, 0.0)];
-        let dy = world_from_profile(&P)
-            .world_mut()
-            .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
-                let dt = std::time::Duration::from_secs_f32(TRAVEL_60FPS / 7.0);
-                let center = Vec3::new(0.0, CAPSULE_HEIGHT * 0.5 + 1.6, 0.0);
-                let g = grounded_step(
-                    &world,
-                    &capsule,
-                    center,
-                    Vec3::X * 7.0,
-                    dt,
-                    Support {
-                        steep: true,
-                        ..Support::default()
-                    },
-                );
-                g.center.y - center.y
-            })
-            .unwrap();
-        let cone = TRAVEL_60FPS * STEP_SLOPE_RATIO + STEP_SNAP_SLACK;
-        assert!(
-            -dy <= cone + 1.0e-3,
-            "a frame that found nothing may still spend only a cone's worth ({cone:.3}); it spent \
-             {:.3}",
-            -dy
-        );
-    }
-
-    #[test]
-    fn a_motionless_body_is_never_perched_on_a_steep_slope() {
-        // A 60° bank, where a standing body's cone bound is the slack alone.
-        const P: [(f32, f32); 3] = [(-2.0, 0.0), (0.0, 0.0), (3.0, -5.196)];
-        let out = world_from_profile(&P)
-            .world_mut()
-            .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
-                let dt = std::time::Duration::from_secs_f32(TRAVEL_60FPS / 7.0);
-                let mut center = Vec3::new(0.6, CAPSULE_HEIGHT * 0.5 - 1.039, 0.0);
-                let mut rows = Vec::new();
-                let mut support = Support::default();
-                for i in 0..4 {
-                    let v = if i < 2 { Vec3::X * 7.0 } else { Vec3::ZERO };
-                    let g = grounded_step(&world, &capsule, center, v, dt, support);
-                    center = g.center;
-                    support.steep = g.steep_support;
-                    rows.push((v.length() > 0.0, g.steep_support));
-                }
-                rows
-            })
-            .unwrap();
-        for (moving, supported) in out {
-            assert!(
-                moving || !supported,
-                "a motionless body must never hold a steep face — it slides off"
-            );
-        }
-    }
-
-    #[test]
-    fn an_exactly_vertical_riser_still_certifies() {
-        // An axis-aligned riser's normal has `y = ±0` by rounding; either sign must climb.
-        const PROFILE: [(f32, f32); 4] = [(-2.0, 0.0), (0.30, 0.0), (0.30, 0.40), (3.0, 1.48)];
-        let frames = walk_profile(world_from_profile(&PROFILE), 0.0, 6);
-        assert!(
-            frames.last().unwrap().0 > 0.40,
-            "an exactly-vertical riser must climb exactly like a tilted one: {frames:?}"
-        );
-    }
-
-    #[test]
-    fn the_kerb_is_ridden_up_its_skirt_never_popped() {
-        // A 0.28 yd kerb is inside the foot cone: it must reach the tread, and not in one frame.
-        let frames = walk_kerb(0.0, 4);
-        let arrived = frames
-            .iter()
-            .position(|&(y, _, _, _)| (y - 0.28).abs() < 0.03)
-            .expect("the ride should put the feet on the 0.28 yd tread");
-        assert!(
-            arrived > 0,
-            "arriving on the very first frame is the pop, not a ride: {frames:?}"
-        );
-        assert!(
-            frames[0].2,
-            "the first frame is mid-ride and must report itself grounded: {frames:?}"
-        );
-        assert!(
-            frames[0].0 > 0.0 && frames[0].0 < 0.28,
-            "the first frame should be part-way up the skirt, got {:+.3}",
-            frames[0].0
-        );
-    }
-
-    #[test]
-    fn a_wall_is_never_ridden() {
-        // The kerb read from 2 yd below is a 2.3 yd wall, whose contact also sits in the cone band.
-        for (y, climb, riding, _) in walk_kerb(-2.0, 4) {
-            assert!(!riding, "a wall must never start a cone ride");
-            assert!(climb.is_none(), "a wall must never register a climb");
-            assert!(
-                y < -2.0 + 0.05,
-                "the body must not rise against a wall, feet at {y:+.3}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_cone_ride_gains_the_reference_slope() {
-        // `0x635c00`'s `T = 1.8494 · cosθ · len`: head-on, the slope times the speed…
-        let head_on = foot_cone_ride(Vec3::new(-1.0, 0.0, 0.0), Vec3::X * 7.0).unwrap();
-        assert!(
-            (head_on.y - 7.0 * STEP_SLOPE_RATIO).abs() < 1e-4,
-            "{head_on:?}"
-        );
-        assert_eq!(
-            head_on.x, 7.0,
-            "horizontal speed is never touched by a ride"
-        );
-        // …and at 60° off the face, exactly cos 60° of it.
-        let oblique = foot_cone_ride(
-            Vec3::new(-1.0, 0.0, 0.0),
-            Vec3::new(7.0 * 0.5, 0.0, 7.0 * 0.866_025_4),
-        )
-        .unwrap();
-        assert!(
-            (oblique.y - 7.0 * 0.5 * STEP_SLOPE_RATIO).abs() < 1e-3,
-            "{oblique:?}"
-        );
-    }
-
-    #[test]
-    fn the_cone_ride_declines_what_is_not_its_business() {
-        let v = Vec3::X * 7.0;
-        // A walkable face already had its ride ([`walkable_ride_velocity`])…
-        assert!(foot_cone_ride(Vec3::new(-0.5, 0.866, 0.0).normalize(), v).is_none());
-        // …an overhang is a ceiling, not a skirt…
-        assert!(foot_cone_ride(Vec3::new(-0.5, -0.866, 0.0).normalize(), v).is_none());
-        // …and a face we are moving away from is not in the way at all.
-        assert!(foot_cone_ride(Vec3::new(1.0, 0.0, 0.0), v).is_none());
-    }
-
-    #[test]
-    fn a_ridge_narrower_than_the_certify_reach_is_ridden() {
-        // Rut'theran's pier: a 0.17 yd plank edge, its top falling back to the deck within a yard,
-        // profiled from a `stup` scan at the spot. The 1.19 yd certify reach lands past the crest
-        // at a near-level `dy` and nets zero; the edge is inside the foot cone all the same.
-        const PROFILE: [(f32, f32); 5] = [
-            (-2.0, 0.0),
-            (0.30, 0.0),
-            (0.30, 0.17),
-            (1.25, 0.0),
-            (3.0, 0.0),
-        ];
-        let frames = walk_profile(world_from_profile(&PROFILE), 0.0, 6);
-        assert!(
-            frames.iter().any(|&(y, _, _, _)| y > 0.10),
-            "the body must get onto the ridge, not stand pressed against its edge: {frames:?}"
-        );
-    }
-
-    #[test]
-    fn a_low_stair_whose_far_landing_is_steep_is_ridden() {
-        // Auberdine's house steps: a 0.17 yd riser, a short tread, a second riser, then a steep
-        // cheek, profiled from a `stup` scan at the spot. The 1.19 yd certify reach settles on the
-        // cheek and is refused as a steep floor; the first edge is inside the foot cone all the
-        // same.
-        const PROFILE: [(f32, f32); 7] = [
-            (-2.0, 0.0),
-            (0.30, 0.0),
-            (0.30, 0.17),
-            (0.90, 0.17),
-            (0.90, 0.37),
-            (1.10, 0.37),
-            (1.60, 1.20),
-        ];
-        let frames = walk_profile(world_from_profile(&PROFILE), 0.0, 6);
-        assert!(
-            frames.iter().any(|&(y, _, _, _)| y > 0.10),
-            "the body must get onto the first step, not stand pressed against it: {frames:?}"
-        );
-    }
-
-    #[test]
-    fn the_kerb_is_out_of_reach_of_one_frames_travel() {
-        // At one frame's travel the settle lands on the bevel, which the walkable gate refuses.
-        let v = step_at(TRAVEL_60FPS);
-        assert!(
-            matches!(v, StepVerdict::SteepFloor { .. }),
-            "one frame's travel should still be over the bevel, got {v}"
-        );
-    }
-
-    #[test]
-    fn a_body_scaled_advance_climbs_the_kerb() {
-        // …and at the certify advance it is over the tread, with `dy` the kerb's height.
-        let v = step_at(STEP_UP_ADVANCE);
-        let StepVerdict::Commit { dy, .. } = v else {
-            panic!("a body-radius advance should reach the tread, got {v}");
-        };
-        assert!(
-            (dy - 0.28).abs() < 0.03,
-            "should land on the 0.28 yd tread, gained {dy:+.3}"
-        );
-    }
-
-    #[test]
-    fn the_advance_never_climbs_past_the_rise_ceiling() {
-        // The kerb read from 2 yd below is a wall taller than the rise budget: it clips the raised
-        // sweep, so the settle lands back on the origin floor.
-        let v = world_with_kerb()
-            .world_mut()
-            .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
-                let cast =
-                    |from: Vec3, disp: Vec3| world.cast_mover(&capsule, from, disp, SKIN_WIDTH);
-                let start = Vec3::new(-1.0, CAPSULE_HEIGHT * 0.5 - 2.0, 0.0);
-                let run = cast(start, Vec3::X).map_or(1.0, |h| h.distance);
-                step_up(
-                    &cast,
-                    start + Vec3::X * run,
-                    Vec3::X,
-                    TRAVEL_60FPS,
-                    STEP_UP_ADVANCE,
-                    STEP_UP_HEIGHT,
-                )
-                .verdict
-            })
-            .unwrap();
-        assert!(
-            !matches!(v, StepVerdict::Commit { .. }),
-            "a face above the rise ceiling must never certify, got {v}"
-        );
-    }
-
-    /// Outward normal of a face rising toward +x, tilted `deg` from horizontal.
-    fn face(deg: f32) -> Vec3 {
-        let r = deg.to_radians();
-        Vec3::new(-r.sin(), r.cos(), 0.0)
-    }
-
-    #[test]
-    fn a_walkable_ramp_rides_at_full_horizontal_speed() {
-        // A plane clip would cut 45° uphill to `h·cos²45°` = 3.5.
-        let n = face(45.0);
-        let v = Vec3::new(7.0, 0.0, 0.0);
-        let ride = walkable_ride_velocity(n, v).expect("must ride");
-        assert_eq!((ride.x, ride.z), (7.0, 0.0));
-        assert!(ride.y > 0.0);
-        assert!(ride.dot(n).abs() < 1e-6);
-    }
-
-    #[test]
-    fn a_diagonal_approach_is_not_deflected() {
-        let v = Vec3::new(5.0, 0.0, 5.0);
-        let ride = walkable_ride_velocity(face(40.0), v).expect("must ride");
-        assert_eq!((ride.x, ride.z), (5.0, 5.0));
-    }
-
-    #[test]
-    fn a_prior_facet_ride_is_recomputed_not_stacked() {
-        // The incoming 3.0 is a prior facet's ride vertical.
-        let n = face(45.0);
-        let ride = walkable_ride_velocity(n, Vec3::new(7.0, 3.0, 0.0)).expect("must ride");
-        assert_eq!((ride.x, ride.z), (7.0, 0.0));
-        assert!(ride.dot(n).abs() < 1e-6);
-    }
-
-    #[test]
-    fn steep_flat_and_receding_planes_never_ride() {
-        let push = Vec3::new(7.0, 0.0, 0.0);
-        assert!(walkable_ride_velocity(face(60.0), push).is_none());
-        assert!(walkable_ride_velocity(Vec3::Y, push).is_none());
-        assert!(walkable_ride_velocity(face(40.0), -push).is_none());
-    }
-
-    #[test]
-    fn the_ride_covers_the_walkable_range_up_to_the_gate() {
-        let v = Vec3::new(7.0, 0.0, 0.0);
-        let ride = walkable_ride_velocity(face(49.9), v).expect("must ride");
-        assert_eq!((ride.x, ride.z), (7.0, 0.0));
-        assert!(ride.y <= 7.0 * 50.0_f32.to_radians().tan() + 1e-3);
-        assert!(walkable_ride_velocity(face(50.1), v).is_none());
-        assert!(steep_contact_shear(face(50.1), v).is_some());
-    }
-
-    #[test]
-    fn walking_into_a_steep_face_spends_the_push_along_it() {
-        let v = Vec3::new(7.0, 0.0, 0.0);
-        let out = steep_contact_shear(face(60.0), v).expect("must strip");
-        assert!(out.x.abs() < 1e-6 && out.y == 0.0);
-    }
-
-    #[test]
-    fn a_fall_against_a_face_keeps_the_whole_of_its_descent() {
-        // Falling at 4.9 yd/s into a 55° face with a run held into it, an orthogonal clip keeps ~1%
-        // of the descent, which the wedge rest would read as a landing.
-        let (n, v) = (face(55.0), Vec3::new(7.0, -4.9, 0.0));
-        let orthogonal = v - v.dot(n) * n;
-        assert!(
-            orthogonal.y > -0.2,
-            "the orthogonal clip must be the near-cancel it was: {:.3}",
-            orthogonal.y
-        );
-        let out = steep_contact_shear(n, v).expect("a steep contact responds");
-        assert!(
-            (out.y - v.y).abs() < 1.0e-4,
-            "the descent passes through untouched: {:.3} vs {:.3}",
-            out.y,
-            v.y
-        );
-        // The horizontal is `cot θ` per unit of drop, downhill; the push into the face cancels.
-        let cot = 1.0 / 55.0_f32.to_radians().tan();
-        assert!(
-            (out.x - v.y * cot).abs() < 1.0e-3,
-            "downhill drift must be cot55° = {cot:.3} per unit of drop: {:.3}",
-            out.x
-        );
-        // The residual lies in the plane, so nothing further is clipped off it.
-        assert!(out.dot(n).abs() < 1.0e-4, "Δ'·A = 0: {:.5}", out.dot(n));
-    }
-
-    #[test]
-    fn a_plumb_fall_is_carried_down_the_face_at_full_speed() {
-        // A plumb fall has no push to remove, yet following the surface is horizontal motion.
-        let out = steep_contact_shear(face(60.0), Vec3::new(0.0, -10.0, 0.0))
-            .expect("a plumb fall still follows the surface");
-        assert!(
-            (out.y + 10.0).abs() < 1.0e-4,
-            "full free-fall rate: {:.3}",
-            out.y
-        );
-        let cot = 1.0 / 60.0_f32.to_radians().tan();
-        assert!(
-            (out.x + 10.0 * cot).abs() < 1.0e-3,
-            "downhill: {:.3}",
-            out.x
-        );
-        // A contact the motion is leaving is not this response's: no push-out, no drift.
-        assert!(steep_contact_shear(face(60.0), Vec3::new(7.0, 20.0, 0.0)).is_none());
-    }
-
-    #[test]
-    fn a_rising_jump_keeps_its_own_lift() {
-        let v = Vec3::new(7.0, 8.0, 0.0);
-        let out = steep_contact_shear(face(60.0), v).expect("boost must strip");
-        assert!((out.y - v.y).abs() < 1e-6);
-        let n = face(60.0);
-        // …and the true plane no longer opposes what is left, so nothing further is clipped.
-        assert!(out.dot(n) >= -1e-6);
     }
 
     /// The three gates of `0x6315f0`; the pitch gate is strict, so −37.0° exactly sinks.
@@ -2135,7 +1412,6 @@ mod tests {
         let (first, rest, dropped) = world_from_profile(&OPEN)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let levitate = super::super::state::MoveModes {
@@ -2149,7 +1425,6 @@ mod tests {
                             player,
                             &time,
                             &world,
-                            &capsule,
                             false,
                             Vec3::ZERO,
                             7.0,
@@ -2162,11 +1437,11 @@ mod tests {
                     }
                     player.pos.y
                 };
-                let mut player = Player {
+                let mut player = standing(Player {
                     modes: levitate,
                     pos: Vec3::new(0.0, SURFACE, 0.0),
                     ..Default::default()
-                };
+                });
                 let first = idle(&mut player, 1);
                 let rest = idle(&mut player, 60);
                 let mut faller = Player {
@@ -2193,6 +1468,53 @@ mod tests {
         );
     }
 
+    /// A swim stroke runs the reference body through the free-move resolver (`0x634640`): no
+    /// gravity, a dive stops on the lakebed and slides along it, and the probe under the feet
+    /// finds the bed as floor.
+    #[test]
+    fn a_swimmer_dives_onto_the_lakebed_and_slides_along_it() {
+        const BED: f32 = -3.0;
+        const FLAT: [(f32, f32); 2] = [(-20.0, BED), (20.0, BED)];
+        let (risen, dived, travelled, under) = world_from_profile(&FLAT)
+            .world_mut()
+            .run_system_once(|world: benilla_world::collision::WorldCollision| {
+                let dt = 1.0 / 60.0;
+                let mut riser = Player {
+                    pos: Vec3::new(0.0, -2.0, 0.0),
+                    ..Default::default()
+                };
+                for _ in 0..60 {
+                    resolve_swim(&mut riser, &world, dt, Vec3::new(0.0, 2.0, 0.0));
+                }
+                let mut diver = Player {
+                    pos: Vec3::new(-5.0, -1.0, 0.0),
+                    ..Default::default()
+                };
+                for _ in 0..90 {
+                    resolve_swim(&mut diver, &world, dt, Vec3::new(4.0, -4.0, 0.0));
+                }
+                let under = probe_down(&mut diver, &world, GROUND_PROBE).and_then(|(_, n)| n);
+                (riser.pos.y, diver.pos.y, diver.pos.x, under)
+            })
+            .unwrap();
+        assert!(
+            (risen - 0.0).abs() < 0.05,
+            "a stroke straight up rises at its speed, with no gravity: {risen}"
+        );
+        assert!(
+            (dived - BED).abs() < 0.01,
+            "the dive stops on the lakebed, not in it: {dived}"
+        );
+        assert!(
+            travelled > 0.0,
+            "after the bed stops the dive the stroke slides along it: x {travelled}"
+        );
+        assert!(
+            under.is_some_and(|n| n[2] >= GROUND_COS),
+            "the probe under the feet finds the bed as floor: {under:?}"
+        );
+    }
+
     /// A wader in liquid too shallow to swim is lifted onto the surface, which the reference's
     /// swept surface keeps a body on top of.
     #[test]
@@ -2203,21 +1525,19 @@ mod tests {
         let (walker, levitator) = world_from_profile(&BED)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let run = |modes: super::super::state::MoveModes, frames: usize| {
-                    let mut player = Player {
+                    let mut player = standing(Player {
                         modes,
                         pos: Vec3::new(0.0, -1.4, 0.0),
                         ..Default::default()
-                    };
+                    });
                     for _ in 0..frames {
                         step(
                             &mut player,
                             &time,
                             &world,
-                            &capsule,
                             false,
                             Vec3::ZERO,
                             7.0,
@@ -2269,24 +1589,22 @@ mod tests {
         let (east, north, idle) = world_from_profile(&QUAY)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
-                let mut player = Player {
+                let mut player = standing(Player {
                     modes: super::super::state::MoveModes {
                         water_walking: true,
                         ..Default::default()
                     },
                     pos: Vec3::new(-1.0, SURFACE, 0.0),
                     ..Default::default()
-                };
+                });
                 let drive = |player: &mut Player, dir: Vec3, frames: usize| {
                     for _ in 0..frames {
                         step(
                             player,
                             &time,
                             &world,
-                            &capsule,
                             dir != Vec3::ZERO,
                             dir,
                             SPEED,
@@ -2342,22 +1660,20 @@ mod tests {
         let rows = world_from_profile(&flat)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 [true, false].map(|hover| {
-                    let mut player = Player {
+                    let mut player = standing(Player {
                         modes: super::super::state::MoveModes {
                             hover,
                             ..Default::default()
                         },
                         ..Default::default()
-                    };
+                    });
                     let out = step(
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         false,
                         Vec3::X,
                         0.0,
@@ -2390,22 +1706,20 @@ mod tests {
         let (keyboard, wire) = world_from_profile(&flat)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let press = |want_jump: bool, wire_jump: bool| {
-                    let mut player = Player {
+                    let mut player = standing(Player {
                         modes: super::super::state::MoveModes {
                             hover: true,
                             ..Default::default()
                         },
                         ..Default::default()
-                    };
+                    });
                     let out = step(
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         false,
                         Vec3::X,
                         0.0,
@@ -2509,16 +1823,14 @@ mod tests {
         let horiz = world_from_profile(&flat)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
-                let mut player = Player::default();
+                let mut player = standing(Player::default());
                 // Frame 1: the launch.
                 let out = step(
                     &mut player,
                     &time,
                     &world,
-                    &capsule,
                     false,
                     Vec3::ZERO,
                     0.0,
@@ -2537,7 +1849,6 @@ mod tests {
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         true,
                         Vec3::NEG_X,
                         7.0,
@@ -2569,16 +1880,14 @@ mod tests {
             world_from_profile(&flat)
                 .world_mut()
                 .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                    let capsule = player_capsule();
                     let mut time = Time::default();
                     time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
-                    let mut player = Player::default();
+                    let mut player = standing(Player::default());
                     // A standing jump: the nibble is clear, so one steer is in hand.
                     step(
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         false,
                         Vec3::ZERO,
                         0.0,
@@ -2592,7 +1901,6 @@ mod tests {
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         true,
                         Vec3::NEG_X,
                         7.0,
@@ -2607,7 +1915,6 @@ mod tests {
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         true,
                         Vec3::NEG_Z,
                         7.0,
@@ -2652,22 +1959,20 @@ mod tests {
         let (free, rooted) = world_from_profile(&flat)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let knock = |rooted: bool| {
-                    let mut player = Player {
+                    let mut player = standing(Player {
                         modes: super::super::state::MoveModes {
                             rooted,
                             ..Default::default()
                         },
                         ..Default::default()
-                    };
+                    });
                     let out = step(
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         true,        // moving …
                         Vec3::NEG_X, // … the other way, at a run
                         7.0,
@@ -2751,11 +2056,10 @@ mod tests {
         let (launched, at_rest) = world_from_profile(&OPEN)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let one_step = |vel_y: f32| {
-                    let mut player = Player {
+                    let mut player = standing(Player {
                         modes: super::super::state::MoveModes {
                             water_walking: true,
                             ..Default::default()
@@ -2763,12 +2067,11 @@ mod tests {
                         pos: Vec3::new(0.0, UNDER, 0.0),
                         vel_y,
                         ..Default::default()
-                    };
+                    });
                     step(
                         &mut player,
                         &time,
                         &world,
-                        &capsule,
                         false,
                         Vec3::ZERO,
                         0.0,
@@ -2812,10 +2115,9 @@ mod tests {
         let (first_rise, settled, walk_low, walk_end, stopped) = world_from_profile(&OPEN)
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
-                let mut player = Player {
+                let mut player = standing(Player {
                     modes: super::super::state::MoveModes {
                         water_walking: true,
                         hover: true,
@@ -2823,7 +2125,7 @@ mod tests {
                     },
                     pos: Vec3::new(0.0, SURFACE, 0.0),
                     ..Default::default()
-                };
+                });
                 let run = |player: &mut Player, moving: bool, n: usize| {
                     let mut low = f32::INFINITY;
                     for _ in 0..n {
@@ -2831,7 +2133,6 @@ mod tests {
                             player,
                             &time,
                             &world,
-                            &capsule,
                             moving,
                             if moving { Vec3::X } else { Vec3::ZERO },
                             7.0,
@@ -2880,124 +2181,6 @@ mod tests {
         );
     }
 
-    /// An Elwynn hillside out of flat ground, a 55° face (`ny = +0.574`, read at WoW
-    /// `(-9236.8, -341.9, 101.6)`), too steep to stand on anywhere.
-    fn world_with_steep_hillside() -> App {
-        const P: [(f32, f32); 3] = [(-3.0, 0.0), (0.0, 0.0), (2.5, 3.570)];
-        world_from_profile(&P)
-    }
-
-    /// One airborne frame's readings: `(feet height, vertical velocity, fraction of the descent
-    /// gravity intended that the frame actually achieved)`.
-    type AirRow = (f32, f32, f32);
-
-    /// Jump from `start_feet`, flying the bare arc through [`airborne_step`] at a run along `dir`.
-    fn jump_into(mut world: App, start_feet: Vec3, dir: Vec3, frames: usize) -> Vec<AirRow> {
-        world
-            .world_mut()
-            .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
-                let dt = std::time::Duration::from_secs_f32(TRAVEL_60FPS / 7.0);
-                let secs = dt.as_secs_f32();
-                let mut center = start_feet + Vec3::Y * (CAPSULE_HEIGHT * 0.5);
-                let mut vel_y = JUMP_SPEED;
-                (0..frames)
-                    .map(|_| {
-                        vel_y = (vel_y - GRAVITY * secs).max(-TERMINAL_VELOCITY);
-                        let before = center.y;
-                        center = airborne_step(
-                            &world,
-                            &capsule,
-                            center,
-                            dir * 7.0 + Vec3::Y * vel_y,
-                            dt,
-                        );
-                        let intent = vel_y * secs;
-                        let achieved = center.y - before;
-                        // Only a descent has a stall to measure; a rise reports 1.0.
-                        let frac = if intent < 0.0 { achieved / intent } else { 1.0 };
-                        (center.y - CAPSULE_HEIGHT * 0.5, vel_y, frac)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap()
-    }
-
-    #[test]
-    fn a_jump_into_a_steep_hillside_banks_no_height() {
-        let arc = jump_into(
-            world_with_steep_hillside(),
-            Vec3::new(-0.6, 0.0, 0.0),
-            Vec3::X,
-            150,
-        );
-        let peak = arc.iter().map(|r| r.0).fold(f32::MIN, f32::max);
-        let end = arc.last().unwrap().0;
-        assert!(
-            peak > 1.0,
-            "the jump must actually leave the ground: {peak:.3}"
-        );
-        assert!(
-            end < 0.05,
-            "the arc must end back at the foot of the slope, not banked part-way up it: \
-             ended at {end:.3} (peak {peak:.3})"
-        );
-        // Nor may the descent stall into a wedge rest, which would stand the body up part-way.
-        let (mut run, mut worst_run) = (0u8, 0u8);
-        for r in arc.iter().filter(|r| r.0 > 0.2) {
-            run = if r.1 < -WEDGE_MIN_FALL && r.2 < WEDGE_STALL_RATIO {
-                run + 1
-            } else {
-                0
-            };
-            worst_run = worst_run.max(run);
-        }
-        assert!(
-            worst_run < WEDGE_STILL_FRAMES,
-            "the descent must never stall long enough to read as a wedge rest: \
-             {worst_run} consecutive stalled frames"
-        );
-    }
-
-    #[test]
-    fn a_steep_face_never_cancels_a_fall() {
-        // A plane clip turns a run into the hill into lift (`v'.y - v.y = -(v·n)·n.y`), which all
-        // but cancels a fall against a 55° face.
-        let arc = jump_into(
-            world_with_steep_hillside(),
-            Vec3::new(-0.6, 0.0, 0.0),
-            Vec3::X,
-            150,
-        );
-        // Only frames clear of the flat ground, which the bare arc has no ground probe to stand on.
-        let worst = arc
-            .iter()
-            .filter(|r| r.1 < -WEDGE_MIN_FALL && r.0 > 0.2)
-            .map(|r| r.2)
-            .fold(f32::MAX, f32::min);
-        assert!(
-            worst > 0.98,
-            "a falling frame against the face keeps ALL of its descent — the reference's response \
-             is horizontal only: worst was {worst:.2} of intent"
-        );
-    }
-
-    #[test]
-    fn walkable_and_overhanging_faces_are_untouched() {
-        let push = Vec3::new(7.0, 0.0, 0.0);
-        assert!(steep_contact_shear(face(40.0), push).is_none());
-        // An overhang keeps the plain ceiling clip.
-        assert!(steep_contact_shear(Vec3::new(-0.5, -0.7, 0.0).normalize(), push).is_none());
-        assert!(steep_contact_shear(face(60.0), -push).is_none());
-    }
-
-    #[test]
-    fn a_vertical_wall_takes_the_whole_push_and_no_more() {
-        let v = Vec3::new(7.0, -4.0, 0.0);
-        let out = steep_contact_shear(face(90.0), v).expect("must strip");
-        assert!(out.x.abs() < 1e-6 && (out.y - v.y).abs() < 1e-6);
-    }
-
     /// A flat floor at Bevy y = 0 over x ∈ [−20, 20] whose western half is off the resident grid:
     /// Bevy x < 0 is WoW y > 0, tile column 31, so the world's edge runs along Bevy x = 0. The
     /// body's rows (Bevy z ∈ [−3, 3], WoW x near 0) are tile rows 31 and 32, both resident.
@@ -3024,7 +2207,6 @@ mod tests {
             player,
             &time,
             world,
-            &player_capsule(),
             dir != Vec3::ZERO,
             dir,
             7.0,
@@ -3043,10 +2225,10 @@ mod tests {
         let (stopped, gated, back) = world_with_edge(east_half())
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let mut player = Player {
+                let mut player = standing(Player {
                     pos: Vec3::new(5.0, 0.0, -1.0),
                     ..Default::default()
-                };
+                });
                 let mut gated = 0;
                 for _ in 0..120 {
                     let out = frame(&world, &mut player, Vec3::NEG_X, false);
@@ -3087,10 +2269,10 @@ mod tests {
         let (hung, vel_y, hung_frames) = world_with_edge(east_half())
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                let mut player = Player {
+                let mut player = standing(Player {
                     pos: Vec3::new(2.5, 0.0, -1.0),
                     ..Default::default()
-                };
+                });
                 // Settle onto the floor, then take off running west.
                 frame(&world, &mut player, Vec3::ZERO, false);
                 assert!(frame(&world, &mut player, Vec3::NEG_X, true).jumped);
@@ -3172,6 +2354,81 @@ mod tests {
         assert!(
             (vel - Vec3::Z * AIR_NUDGE_SPEED).length() < 1e-5,
             "the body carries the nudge's velocity: {vel:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reference_state {
+    //! The reference body's state across frames and paths: a step-off keeps the walk's speed and
+    //! heading, and a root caught mid-air ends the fall until it is released.
+    use super::tests::{frame_for_tests, standing_for_tests, world_for_tests};
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn a_step_off_a_ledge_keeps_the_walks_speed_and_heading() {
+        // A floor ending at x = 0.5 over a 5 yd drop: walking +X at 7 yd/s off its edge falls
+        // forward at the walk's speed, not straight down (the fall the walk resolver starts
+        // mid-frame keeps the current speed and direction, `0x7c61f0`).
+        const LEDGE: [(f32, f32); 4] = [(-3.0, 0.0), (0.5, 0.0), (0.5, -5.0), (40.0, -5.0)];
+        let (fell, speed, x) = world_for_tests(&LEDGE)
+            .world_mut()
+            .run_system_once(|world: benilla_world::collision::WorldCollision| {
+                let mut player = standing_for_tests(Player {
+                    pos: Vec3::new(-1.0, 0.0, 0.0),
+                    ..Default::default()
+                });
+                let mut fell = None;
+                for i in 0..60 {
+                    let out = frame_for_tests(&world, &mut player, Vec3::X, false);
+                    if !out.grounded && fell.is_none() {
+                        fell = Some(i);
+                    }
+                    if fell.is_some_and(|f| i == f + 3) {
+                        return (fell, player.horiz_vel, player.pos.x);
+                    }
+                }
+                (fell, player.horiz_vel, player.pos.x)
+            })
+            .unwrap();
+        assert!(fell.is_some(), "the walk off the edge falls");
+        assert!(
+            (speed - Vec3::X * 7.0).length() < 0.05,
+            "three frames into the fall it still flies the walk's 7 yd/s along +X: {speed:?}"
+        );
+        assert!(x > 0.5, "past the edge: x {x}");
+    }
+
+    #[test]
+    fn a_root_caught_mid_air_hangs_then_falls_when_released() {
+        // `SetRoot` ends the fall (`0x7c6290`) and `ClearRoot` starts one (`0x7c61c0`): rooted at
+        // the top of a jump the body hangs, released it lands on the floor.
+        const FLAT: [(f32, f32); 2] = [(-10.0, 0.0), (10.0, 0.0)];
+        let (hung, landed) = world_for_tests(&FLAT)
+            .world_mut()
+            .run_system_once(|world: benilla_world::collision::WorldCollision| {
+                let mut player = standing_for_tests(Player::default());
+                frame_for_tests(&world, &mut player, Vec3::ZERO, true);
+                for _ in 0..15 {
+                    frame_for_tests(&world, &mut player, Vec3::ZERO, false);
+                }
+                player.modes.rooted = true;
+                for _ in 0..30 {
+                    frame_for_tests(&world, &mut player, Vec3::ZERO, false);
+                }
+                let hung = player.pos.y;
+                player.modes.rooted = false;
+                for _ in 0..90 {
+                    frame_for_tests(&world, &mut player, Vec3::ZERO, false);
+                }
+                (hung, player.pos.y)
+            })
+            .unwrap();
+        assert!(hung > 1.0, "the rooted body hangs in the air: {hung}");
+        assert!(
+            landed.abs() < 1e-3,
+            "released, it falls back to the floor: {landed}"
         );
     }
 }

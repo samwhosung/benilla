@@ -12,36 +12,69 @@ pub(super) fn carry(
     cam: &mut FlyCam,
     transports: &TransportQuery,
     index: &crate::net::GuidIndex,
+    world: Option<&benilla_world::collision::WorldCollision<'_, '_>>,
 ) {
     // The transport tick runs on the Net→Input edge, so the deck pose is this frame's; a
     // streamed-out boat detaches into a fall. The yaw delta goes to aim, body and camera alike, on
     // top of this frame's mouse-look, as the reference's camera rides the transport-local rig: a
     // deck turn must reach neither the body chase, whose steps latch the turn-in-place shuffle,
     // nor `seat_camera`'s look-session gate.
-    if let Some(ride) = player.ride.as_ref() {
-        match transports.get(ride.entity) {
-            Ok((boat, ..)) => {
-                let world = boat.translation + boat.rotation * ride.local_pos;
-                let yaw_now = boat.rotation.to_euler(EulerRot::YXZ).0;
-                let mut dyaw = yaw_now - ride.boat_yaw;
-                // `to_euler` wraps to (−π, π]; a boat crossing that seam reads as a ±2π hop.
-                dyaw = (dyaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
-                    - std::f32::consts::PI;
-                player.carry_to(world);
-                player.face_yaw += dyaw;
-                player.model_yaw = wrap_pi(player.model_yaw + dyaw);
-                cam.yaw += dyaw;
-                if let Some(r) = player.ride.as_mut() {
-                    r.boat_yaw = yaw_now;
-                    r.placed = true;
+    let Some((entity, local_pos, placed, boat_yaw)) = player
+        .ride
+        .as_ref()
+        .map(|r| (r.entity, r.local_pos, r.placed, r.boat_yaw))
+    else {
+        return;
+    };
+    match transports.get(entity) {
+        Ok((boat, _, _, _, deck)) => {
+            let mut world_pos = boat.translation + boat.rotation * local_pos;
+            // The carrier push (`0x6343b0`, run by the transport on each mover it carries): the
+            // rider swept to where the deck takes it, against the world without the deck. A placed
+            // rider that meets something stops there, starts a fall (`0x7c61c0`) and leaves the
+            // transport (`0x617100(0, 0)`).
+            let mut pushed_off = false;
+            if let (Some(world), true) = (world, placed) {
+                let from = player.pos;
+                let mut own: Vec<Entity> = deck.map(|c| c.iter().collect()).unwrap_or_default();
+                own.push(entity);
+                let want = (world_pos - from).length();
+                if let Some(t) = super::mover::carrier_push(player, world, from, world_pos, &own) {
+                    if super::mover::carrier_stops(t, want) {
+                        world_pos = from + (world_pos - from).normalize_or_zero() * t;
+                        pushed_off = true;
+                        benilla_assets::trace::line(
+                            "ride",
+                            &format!(
+                                "carrier push: stopped after {t:.3} of {want:.3} yd at {:?}, off the transport",
+                                benilla_assets::coords::bevy_to_wow(world_pos)
+                            ),
+                        );
+                    }
                 }
             }
-            // Seated from our create on a transport whose path is not built yet: held where the
-            // seat put us until it ticks. Its object gone, deactivation has taken us off
-            // (`0x5f4fb0`).
-            Err(_) if !ride.placed && held(ride, index) => {}
-            Err(_) => player.ride = None,
+            let yaw_now = boat.rotation.to_euler(EulerRot::YXZ).0;
+            let mut dyaw = yaw_now - boat_yaw;
+            // `to_euler` wraps to (−π, π]; a boat crossing that seam reads as a ±2π hop.
+            dyaw = (dyaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI;
+            player.carry_to(world_pos);
+            player.face_yaw += dyaw;
+            player.model_yaw = wrap_pi(player.model_yaw + dyaw);
+            cam.yaw += dyaw;
+            if pushed_off {
+                super::mover::start_reference_fall(player, 0.0, 0, player.pos.y);
+                player.vel_y = 0.0;
+                player.ride = None;
+            } else if let Some(r) = player.ride.as_mut() {
+                r.boat_yaw = yaw_now;
+                r.placed = true;
+            }
         }
+        // Seated from our create on a transport whose path is not built yet: held where the seat
+        // put us until it ticks. Its object gone, deactivation has taken us off (`0x5f4fb0`).
+        Err(_) if !placed && player.ride.as_ref().is_some_and(|r| held(r, index)) => {}
+        Err(_) => player.ride = None,
     }
 }
 
@@ -73,7 +106,7 @@ fn aboard(player: &Player, transports: &TransportQuery, index: &crate::net::Guid
     };
     match transports.get(ride.entity) {
         Err(_) => held(ride, index),
-        Ok((boat, _, _, Some(volume))) => {
+        Ok((boat, _, _, Some(volume), _)) => {
             let local = boat.compute_affine().inverse().transform_point3(player.pos);
             volume.contains(benilla_assets::coords::bevy_to_wow(local))
         }
@@ -142,7 +175,7 @@ pub(super) fn update_attachment(
             .ride
             .as_ref()
             .and_then(|r| transports.get(r.entity).ok())
-            .map(|(t, _, aabb, _)| {
+            .map(|(t, _, aabb, _, _)| {
                 (
                     t.translation,
                     t.rotation.to_euler(EulerRot::YXZ).0,
@@ -329,7 +362,7 @@ mod tests {
                         pitch: 0.0,
                         speed: 0.0,
                     };
-                    carry(&mut carried, &mut cam, &transports, &index);
+                    carry(&mut carried, &mut cam, &transports, &index, None);
                     (landed.ride.is_some(), carried.ride.is_some())
                 },
             )
@@ -344,6 +377,107 @@ mod tests {
     fn a_seat_holds_for_its_transport_until_the_transport_is_gone() {
         assert_eq!(unarmed_seat(true), (true, true), "no world entity yet");
         assert_eq!(unarmed_seat(false), (false, false), "gone");
+    }
+
+    /// The carrier push (`0x6343b0`): a deck that carries its rider into a wall stops the rider
+    /// at the wall, which starts its fall and takes it off the transport; the deck itself is not
+    /// in the push's world, and a clear carry leaves the ride alone.
+    #[test]
+    fn a_deck_that_carries_its_rider_into_a_wall_pushes_it_off() {
+        use avian3d::prelude::*;
+        const DECK: u64 = 0xF120_0000_0000_0002;
+        let mut app = App::new();
+        app.init_resource::<benilla_world::collision::MoverTraceExclusions>();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::transform::TransformPlugin,
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+            PhysicsPlugins::new(bevy::app::PostUpdate),
+        ));
+        app.init_asset::<Mesh>();
+        // A wall at x = 2 facing −x, toward a rider carried along +x.
+        let (x, w) = (2.0, 3.0);
+        let verts = vec![
+            Vec3::new(x, 0.0, -w),
+            Vec3::new(x, 5.0, -w),
+            Vec3::new(x, 5.0, w),
+            Vec3::new(x, 0.0, w),
+        ];
+        app.world_mut().spawn((
+            RigidBody::Static,
+            Collider::trimesh(verts, vec![[0, 2, 1], [0, 3, 2]]),
+            Transform::default(),
+        ));
+        let deck = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                crate::net::Guid(DECK),
+                crate::transport::Transport::parked_for_test(),
+            ))
+            .id();
+        app.update();
+        let rider = |deck_x: f32| {
+            let mut p = Player {
+                pos: Vec3::new(1.0 + deck_x, 0.1, 0.0),
+                ride: Some(PlayerRide {
+                    entity: deck,
+                    guid: DECK,
+                    local_pos: Vec3::new(1.0, 0.1, 0.0),
+                    boat_yaw: 0.0,
+                    placed: true,
+                }),
+                ..Default::default()
+            };
+            p.collision_body.radius = 0.3;
+            p
+        };
+        let carried = |app: &mut App, deck_to: f32, p: Player| {
+            let mut slot = Some(p);
+            app.world_mut()
+                .entity_mut(deck)
+                .get_mut::<Transform>()
+                .unwrap()
+                .translation
+                .x = deck_to;
+            let index = crate::net::GuidIndex([(DECK, deck)].into_iter().collect());
+            app.world_mut()
+                .run_system_once(
+                    move |transports: TransportQuery,
+                          world: benilla_world::collision::WorldCollision| {
+                        let mut cam = FlyCam {
+                            yaw: 0.0,
+                            pitch: 0.0,
+                            speed: 0.0,
+                        };
+                        let mut p = slot.take().expect("one run");
+                        carry(&mut p, &mut cam, &transports, &index, Some(&world));
+                        p
+                    },
+                )
+                .expect("runs")
+        };
+        let clear = carried(&mut app, 0.5, rider(0.0));
+        assert!(
+            clear.ride.is_some() && (clear.pos.x - 1.5).abs() < 1.0e-4,
+            "a carry in the clear moves the rider with the deck: x {}",
+            clear.pos.x
+        );
+        let blocked = carried(&mut app, 2.0, rider(0.0));
+        assert!(
+            blocked.ride.is_none(),
+            "carried into the wall, the rider leaves the transport"
+        );
+        assert!(
+            blocked.pos.x <= 2.0 - 0.3 + 1.0e-3 && blocked.pos.x > 1.0,
+            "and stops at the wall, its box against it: x {}",
+            blocked.pos.x
+        );
+        assert!(
+            blocked.ref_body.st.flags & 0x2000 != 0,
+            "and starts a fall from there (`0x7c61c0`)"
+        );
     }
 
     /// Undercity's lift car 20652 descends 96.5 yd in 3.33 s (`TransportAnimation.dbc`).
