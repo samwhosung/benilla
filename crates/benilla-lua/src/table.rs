@@ -60,6 +60,9 @@ impl Growth {
 /// the largest log node count (`setnodevector`, `0x6fa5e2`).
 const MAXBITS: u32 = 24;
 
+/// Sentinel for [`Table::index_table`] meaning no cached table-valued `__index` metamethod.
+const NO_INDEX_TABLE: u32 = u32::MAX;
+
 /// Aligned to a cache line, which makes it two lines long: the heap reaches a table by index,
 /// and a power-of-two size turns that index into a shift instead of a multiply.
 #[derive(Clone, Debug)]
@@ -76,6 +79,10 @@ pub struct Table {
     pub meta: Option<TableRef>,
     /// 5.0's `flags`: a set bit caches "this metamethod is absent" (`luaT_gettm`).
     pub flags: u8,
+    /// Cached table-valued `__index` entry when this table is used as a metatable, or
+    /// [`NO_INDEX_TABLE`] when absent, non-table, or not yet populated. Cleared on any hash write
+    /// or weak-value removal so it can never dangle or go stale.
+    index_table: std::cell::Cell<u32>,
     /// The size `table.setn` remembered, 5.0's `n`-less `getn` (the client's `getsizes` store,
     /// `0x6f4fc0`), negative as given.
     pub setn: Option<i32>,
@@ -209,6 +216,7 @@ impl Table {
             firstfree: 0,
             meta: None,
             flags: 0,
+            index_table: std::cell::Cell::new(NO_INDEX_TABLE),
             setn: None,
             weak: 0,
             owner: 0,
@@ -232,6 +240,7 @@ impl Table {
             firstfree: 0,
             meta: None,
             flags: 0,
+            index_table: std::cell::Cell::new(NO_INDEX_TABLE),
             setn: None,
             weak: 0,
             owner: 0,
@@ -267,6 +276,8 @@ impl Table {
             n.dead = false;
         }
         self.hint_key.set(Value::Nil);
+        self.flags = 0;
+        self.index_table.set(NO_INDEX_TABLE);
     }
 
     /// The hash part is the dummy node: 5.0 shares one, which never keeps a key.
@@ -279,7 +290,11 @@ impl Table {
     }
 
     /// `hashmod`: modulo an odd number, for numbers and pointers.
+    #[inline(always)]
     fn hashmod(&self, h: u32) -> usize {
+        if self.lsizenode <= 1 {
+            return 0;
+        }
         (h % (((self.sizenode() - 1) as u32) | 1)) as usize
     }
 
@@ -373,8 +388,25 @@ impl Table {
     pub fn slot_mut(&mut self, s: Slot) -> &mut Value {
         match s {
             Slot::Array(i) => &mut self.array[i],
-            Slot::Node(i) => &mut self.node[i].val,
+            Slot::Node(i) => {
+                self.flags = 0;
+                self.index_table.set(NO_INDEX_TABLE);
+                &mut self.node[i].val
+            }
         }
+    }
+
+    /// Cached table-valued `__index` metamethod when this table is used as a metatable.
+    #[inline(always)]
+    pub(crate) fn cached_index_table(&self) -> Option<TableRef> {
+        let raw = self.index_table.get();
+        (raw != NO_INDEX_TABLE).then_some(TableRef(raw))
+    }
+
+    /// Populate the cached table-valued `__index` entry for this metatable.
+    #[inline(always)]
+    pub(crate) fn set_cached_index_table(&self, tr: TableRef) {
+        self.index_table.set(tr.0);
     }
 
     /// A raw read.
@@ -389,9 +421,13 @@ impl Table {
     /// `get` for a key known to be a string: the hash chain alone.
     #[inline(always)]
     pub fn get_str(&self, key: Value) -> Value {
-        let mut i = key.str_hash_bits() as usize & (self.node.len() - 1);
+        let nodes = self.node.as_slice();
+        debug_assert!(!nodes.is_empty());
+        let mut i = key.str_hash_bits() as usize & (nodes.len() - 1);
         loop {
-            let n = &self.node[i];
+            // SAFETY: `nodes.len()` is a non-zero power of two, and every non-negative `next` link
+            // in a live table is `< nodes.len()`.
+            let n = unsafe { nodes.get_unchecked(i) };
             if n.key == key {
                 return n.val;
             }
@@ -414,9 +450,29 @@ impl Table {
                 }
             }
             V::Str(s) => {
-                let mut i = s.hash as usize & (self.node.len() - 1);
+                let nodes = self.node.as_slice();
+                debug_assert!(!nodes.is_empty());
+                let mut i = s.hash as usize & (nodes.len() - 1);
                 loop {
-                    let n = &self.node[i];
+                    // SAFETY: as `get_str`.
+                    let n = unsafe { nodes.get_unchecked(i) };
+                    if n.key == *key {
+                        return n.val;
+                    }
+                    if n.next < 0 {
+                        return Value::Nil;
+                    }
+                    i = n.next as usize;
+                }
+            }
+            V::Table(r) => {
+                let nodes = self.node.as_slice();
+                debug_assert!(!nodes.is_empty());
+                let mut i = self.hashmod(r.0);
+                loop {
+                    // SAFETY: `hashmod` returns `< 2^lsizenode == nodes.len()`, and every
+                    // non-negative `next` link in a live table is `< nodes.len()`.
+                    let n = unsafe { nodes.get_unchecked(i) };
                     if n.key == *key {
                         return n.val;
                     }
@@ -482,11 +538,59 @@ impl Table {
         Ok(())
     }
 
+    /// `luaH_set` for a key known to be a string: walks the hash chain directly without array-index
+    /// or nil/NaN checks.
+    #[inline(always)]
+    pub fn set_str(&mut self, key: Value, val: Value) -> Result<(), KeyError> {
+        debug_assert!(matches!(key.unpack(), V::Str(_)));
+        self.flags = 0;
+        self.index_table.set(NO_INDEX_TABLE);
+        let mut i = key.str_hash_bits() as usize & (self.node.len() - 1);
+        loop {
+            let n = &mut self.node[i];
+            if n.key == key {
+                if !n.dead {
+                    n.val = val;
+                    return Ok(());
+                }
+                break;
+            }
+            if n.next < 0 {
+                break;
+            }
+            i = n.next as usize;
+        }
+        let s = self.newkey(key)?;
+        *self.slot_mut(s) = val;
+        Ok(())
+    }
+
+    /// Find an existing live hash slot for a key known to be a string.
+    #[inline(always)]
+    pub fn find_str(&self, key: Value) -> Option<usize> {
+        debug_assert!(matches!(key.unpack(), V::Str(_)));
+        let nodes = self.node.as_slice();
+        debug_assert!(!nodes.is_empty());
+        let mut i = key.str_hash_bits() as usize & (nodes.len() - 1);
+        loop {
+            // SAFETY: as `get_str`.
+            let n = unsafe { nodes.get_unchecked(i) };
+            if n.key == key {
+                return (!n.dead).then_some(i);
+            }
+            if n.next < 0 {
+                return None;
+            }
+            i = n.next as usize;
+        }
+    }
+
     /// `luaH_set`: the slot for `key`, made if absent. 5.0 makes a key even to store `nil`. A
     /// key found keeps its bits (`t[0]` finds a `-0` key and leaves it `-0`); a dead one is not
     /// found.
     pub fn slot_for(&mut self, key: Value) -> Result<Slot, KeyError> {
         self.flags = 0;
+        self.index_table.set(NO_INDEX_TABLE);
         match self.find(key) {
             Some(Slot::Node(i)) if self.node[i].dead => {}
             Some(s) => return Ok(s),
