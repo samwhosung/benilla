@@ -16,8 +16,9 @@ use benilla_protocol::{SessionEvent, SessionEventKind};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
-use crate::combat_text::{CombatTextSpawn, DamageTextGates};
+use crate::combat_text::{CombatTextSpawn, DamageTextGates, TextBody};
 use crate::entities::MissileMiss;
+use crate::nameplates::NameLineStrings;
 use crate::names::NameCache;
 use crate::net::{
     Guid, GuidIndex, NetHandlerApp, ObjectStore, Reputations, SelfGuid, ServerSoundMessage,
@@ -498,22 +499,30 @@ fn on_exploration_xp(
 }
 
 /// An honor credit (`0x625270`): the combat-log line, which raises the `HONOR_GAINED` word once
-/// written. The packet's handler writes nothing unless the client holds the active player
-/// (`0x48f703`, type mask `0x10`; `0x48f708`). A kill needs its victim held as a unit (`0x62529f`,
-/// `0x6252ab`), and an honorable one a victim on a side ([`honor_side`]); otherwise nothing at all.
-fn on_pvp_credit(In(ev): In<SessionEvent>, c: Ctx, l: Sinks) {
+/// written, and the kill text `0x6072e0` floats over the active player: `HK: <title>` for positive
+/// honor, `DK: <civilian title>` otherwise, category 5. The packet's handler writes nothing unless
+/// the client holds the active player (`0x48f703`, type mask `0x10`; `0x48f708`). A kill needs its
+/// victim held as a unit (`0x62529f`, `0x6252ab`), and an honorable one a victim on a side
+/// ([`honor_side`]); otherwise nothing at all.
+fn on_pvp_credit(
+    In(ev): In<SessionEvent>,
+    c: Ctx,
+    mut l: Sinks,
+    strings: Option<Res<NameLineStrings>>,
+) {
     let SessionEvent::PvpCredit(credit) = ev else {
         return;
     };
-    let me_held = c
-        .self_guid
-        .0
-        .and_then(|g| c.index.0.get(&g))
-        .and_then(|&e| l.stores.get(e).ok())
-        .is_some_and(|s| s.0.object_type() == Some(benilla_protocol::messages::ObjectType::Player));
-    if !me_held {
+    let Some(me) = c.self_guid.0.and_then(|g| c.index.0.get(&g).copied()) else {
+        return;
+    };
+    let Ok(me_store) = l.stores.get(me) else {
+        return;
+    };
+    if me_store.0.object_type() != Some(benilla_protocol::messages::ObjectType::Player) {
         return;
     }
+    let female = me_store.0.unit_gender() == Some(1);
     let rank = u8::try_from(credit.victim_rank).unwrap_or(0);
     let side = if credit.victim_guid == 0 {
         0
@@ -544,6 +553,36 @@ fn on_pvp_credit(In(ev): In<SessionEvent>, c: Ctx, l: Sinks) {
     };
     l.log
         .push_pvp_credit(credit.honor, credit.victim_guid, rank, side);
+    // The kill text (`0x6072e0`): `HK` or `DK` and the title above the active player, category 5.
+    // The title is the line's, resolved over the strings the UI feed cached without the VM.
+    if credit.victim_guid == 0 {
+        return;
+    }
+    let Some(strings) = strings.as_deref() else {
+        return;
+    };
+    let title = if credit.honor > 0 {
+        benilla_ui::script::rank_title(
+            &|key| strings.get(key).map(str::to_string),
+            benilla_ui::script::RankTitle {
+                rank,
+                team: side as i8,
+                female,
+            },
+        )
+    } else {
+        strings.get("PVP_RANK_CIVILIAN").map(str::to_string)
+    };
+    let Some(title) = title else {
+        return;
+    };
+    let label = if credit.honor > 0 { "HK" } else { "DK" };
+    l.text.write(CombatTextSpawn {
+        anchor: me,
+        text: TextBody::Literal(format!("{label}: {title}")),
+        category: 5,
+        color: None, // row 5's own gold; the kill text skips the damage colour law
+    });
 }
 
 /// The side an honorable kill's rank title is read on (`0x6252de`-`0x625321`): the victim's
@@ -893,6 +932,68 @@ mod tests {
         assert_eq!(credit(NEUTRAL, -40), [(NEUTRAL, -40, 8, 0)]);
         assert!(credit(77, 120).is_empty(), "not held");
         assert_eq!(credit(0, 25), [(0, 25, 8, 0)]);
+    }
+
+    /// `0x6072e0` floats `HK: <title>` over the active player for positive honor, `DK: <civilian
+    /// title>` otherwise, both category 5; an award with no victim and a title the strings miss
+    /// float nothing.
+    #[test]
+    fn an_honor_credit_floats_hk_or_dk_over_the_player() {
+        use crate::target::relations::fixture::factions;
+        let float = |victim_guid, honor, rank| {
+            let mut app = world(&[ME, MOB]);
+            app.insert_resource(factions());
+            let mut strings = NameLineStrings::default();
+            strings.set(
+                1,
+                [
+                    ("PVP_RANK_8_0", "Legionnaire"),
+                    ("PVP_RANK_CIVILIAN", "Civilian"),
+                ]
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            );
+            app.insert_resource(strings);
+            let packet = SessionEvent::PvpCredit(benilla_protocol::messages::PvpCredit {
+                honor,
+                victim_guid,
+                victim_rank: rank,
+            });
+            app.world_mut()
+                .run_system_once_with(on_pvp_credit, packet)
+                .unwrap();
+            let me = app.world().resource::<GuidIndex>().0[&ME];
+            let floats: Vec<_> = app
+                .world_mut()
+                .resource_mut::<Messages<CombatTextSpawn>>()
+                .drain()
+                .map(|spawn| {
+                    assert_eq!(spawn.anchor, me, "over the active player");
+                    let text = match spawn.text {
+                        TextBody::Literal(text) => text,
+                        TextBody::Word(key) => key.to_string(),
+                    };
+                    (spawn.category, spawn.color, text)
+                })
+                .collect();
+            let lines = app.world().resource::<ChatLog>().pending_honor().len();
+            (floats, lines)
+        };
+        assert_eq!(
+            float(MOB, 120, 8),
+            (vec![(5, None, "HK: Legionnaire".to_string())], 1)
+        );
+        assert_eq!(
+            float(MOB, -40, 8),
+            (vec![(5, None, "DK: Civilian".to_string())], 1)
+        );
+        assert_eq!(float(0, 25, 0), (vec![], 1), "an award floats nothing");
+        assert_eq!(
+            float(MOB, 120, 17),
+            (vec![], 1),
+            "a missing title floats nothing"
+        );
     }
 
     /// `0x48f690` hands the credit on only when the client holds the active player (`0x48f708`):

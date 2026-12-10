@@ -307,7 +307,7 @@ fn rank_title_gendered(lua: &Lua, title: RankTitle) -> Option<String> {
 
 /// [`rank_title_gendered`]'s key construction over a string lookup, so a caller with no VM (the
 /// world-text pass) resolves the same `_FEMALE` twin and fallback.
-fn rank_title(lookup: &impl Fn(&str) -> Option<String>, title: RankTitle) -> Option<String> {
+pub fn rank_title(lookup: &impl Fn(&str) -> Option<String>, title: RankTitle) -> Option<String> {
     title
         .female
         .then(|| lookup(&format!("PVP_RANK_{}_{}_FEMALE", title.rank, title.team)))
@@ -341,14 +341,16 @@ fn format_two_strings(fmt: &str, a: &str, b: &str) -> String {
     out
 }
 
-/// The install keys a name-line rank prefix can resolve: `UNIT_PVP_NAME` and every
-/// `PVP_RANK_<rank>_<team>[_FEMALE]` for ranks 1..=19 and both team digits. The range reaches 19
-/// because the builder is range-unchecked and the install's `PVP_RANK_19_*` names the racial
-/// "Leader", past the player rank byte's 0..=18. The world-text pass, which runs without the VM,
-/// reads them off each VM once; `UnitPVPName` looks them up live.
+/// The install keys a name-line rank prefix can resolve: `UNIT_PVP_NAME`, the civilian title a
+/// dishonorable credit's kill text names, and every `PVP_RANK_<rank>_<team>[_FEMALE]` for ranks
+/// 1..=19 and both team digits. The range reaches 19 because the builder is range-unchecked and
+/// the install's `PVP_RANK_19_*` names the racial "Leader", past the player rank byte's 0..=18.
+/// The world-text pass, which runs without the VM, reads them off each VM once; `UnitPVPName`
+/// looks them up live.
 pub fn pvp_name_global_keys() -> Vec<String> {
-    let mut keys = Vec::with_capacity(1 + 19 * 2 * 2);
+    let mut keys = Vec::with_capacity(2 + 19 * 2 * 2);
     keys.push("UNIT_PVP_NAME".to_string());
+    keys.push("PVP_RANK_CIVILIAN".to_string());
     for rank in 1..=19 {
         for team in 0..=1 {
             keys.push(format!("PVP_RANK_{rank}_{team}"));

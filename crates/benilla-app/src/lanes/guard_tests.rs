@@ -741,6 +741,10 @@ pub(super) const READ_ONLY_TO_HANDLERS: &[&str] = &[
     // The duration packet's stamps (`0x4e4390`), which the call host's buff timers read at the
     // call (`0x4e4450`); a hosted handler reads them, the packet's handler writes them.
     "::ui_aura::AuraDurations",
+    // The overhead name's rank strings, read off the VM after the tick by the feed
+    // (`0x70436e`, `0x5ec9e0`, `0x609370`), which the name line builder and the honor credit's
+    // kill text (`0x6072e0`) read; no handler writes them.
+    "::nameplates::NameLineStrings",
     // The host's two sinks that raise no event.
     "::sound::message::MessageSounds",
     "::creature_anim::edits::UnitEdits",
