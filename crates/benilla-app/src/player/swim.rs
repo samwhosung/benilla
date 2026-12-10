@@ -334,7 +334,7 @@ pub(super) fn breach_step(
     }
     // The leap's first frame through the reference body's fall (`0x635b00`), its vertical
     // speed read back off the arc.
-    super::mover::resolve_reference(player, world, time.delta_secs(), false, None);
+    super::mover::resolve_reference(player, world, time.delta_secs(), false, None, Vec3::ZERO);
     player.vel_y = -super::mover::reference_fall_speed(&player.ref_body.st);
     Outcome {
         held: false,

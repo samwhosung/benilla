@@ -496,10 +496,18 @@ pub(in crate::net) fn reckon(
         body.st.flags =
             (rm.flags & !OWN & !0x4000_0000) | (body.st.flags & OWN) | (modes & move_flags::HOVER);
         let falling = body.st.flags & move_flags::FALLING != 0;
-        let (dx, dy) = (pos[0] - rm.wow_pos[0], pos[1] - rm.wow_pos[1]);
-        if !falling && dt_s > 1.0e-6 {
+        // The step is the whole milliseconds the resolver takes: the fraction is carried, time
+        // and travel together, so a step under a millisecond moves nothing and loses nothing.
+        let total = dt_s * 1000.0 + carry;
+        let ms = total.floor().max(0.0);
+        let carry_out = total - ms;
+        let ms = ms as i32;
+        let secs = ms as f32 / 1000.0;
+        let (stepped, ..) = rm.advance(speeds, secs);
+        let (dx, dy) = (stepped[0] - rm.wow_pos[0], stepped[1] - rm.wow_pos[1]);
+        if !falling && ms > 0 {
             let travel = dx.hypot(dy);
-            body.st.f84 = travel / dt_s;
+            body.st.f84 = travel / secs;
             if travel > 0.0 {
                 body.st.f68 = dx / travel;
                 body.st.f6c = dy / travel;
@@ -509,11 +517,10 @@ pub(in crate::net) fn reckon(
         let water = (modes & move_flags::WATER_WALKING != 0 && modes & move_flags::SWIMMING == 0)
             .then(|| liquid.liquid_at(e, pos).map(|hit| hit.surface_z))
             .flatten();
-        let total = dt_s * 1000.0 + carry;
-        let ms = total.floor().max(0.0);
-        let carry_out = total - ms;
-        let ms = ms as i32;
-        let r = crate::player::mover::resolve_body(&mut body, world, [dx, dy, 0.0], ms, water);
+        // A body a pass lands early walks the rest as its direction bits say (`0x7c5360`).
+        let walk = || rm.ground_velocity(speeds);
+        let r =
+            crate::player::mover::resolve_body(&mut body, world, [dx, dy, 0.0], ms, water, walk);
         // Deviation: over a world not loaded yet (the query's gate refused), the reference skips
         // the time (`0x615ae0`) and the mover stands; here it keeps its flags' advance, because
         // benilla streams terrain later than the reference loads it, and a remote frozen at a
@@ -529,7 +536,7 @@ pub(in crate::net) fn reckon(
             };
         }
         let resolved = body.st.pos;
-        held = (pos[0] - resolved[0]).hypot(pos[1] - resolved[1]);
+        held = (stepped[0] - resolved[0]).hypot(stepped[1] - resolved[1]);
         pos = resolved;
         vertical_velocity = if body.st.flags & move_flags::FALLING != 0 {
             -crate::player::mover::reference_fall_speed(&body.st)
@@ -861,6 +868,59 @@ impl RemoteMotion {
         self.pending.is_empty() && tick.is_some_and(|t| fire_ms <= t)
     }
 
+    /// The direction `flags`' direction bits give at `orientation`, its length, and the speed
+    /// they move at (`0.0` with none set), as `0x7c5360`'s walk arm builds its displacement.
+    fn heading(&self, speeds: MoveSpeeds, orientation: f32, flags: u32) -> ([f32; 3], f32, f32) {
+        // Swimming, the forward axis is pitched: `0x7c5880` writes `(cosY cosP, sinY cosP, sinP)`;
+        // the strafe axis stays level.
+        let swimming = flags & move_flags::SWIMMING != 0;
+        let (hp, vp) = if swimming {
+            (self.pitch.cos(), self.pitch.sin())
+        } else {
+            (1.0, 0.0)
+        };
+        let (fwd, left) = (
+            [orientation.cos(), orientation.sin()],
+            [-orientation.sin(), orientation.cos()],
+        );
+        let mut fwd_amt = 0.0f32;
+        if flags & move_flags::FORWARD != 0 {
+            fwd_amt += 1.0;
+        }
+        if flags & move_flags::BACKWARD != 0 {
+            fwd_amt -= 1.0;
+        }
+        let mut left_amt = 0.0f32;
+        if flags & move_flags::STRAFE_LEFT != 0 {
+            left_amt += 1.0;
+        }
+        if flags & move_flags::STRAFE_RIGHT != 0 {
+            left_amt -= 1.0;
+        }
+        let dx = fwd_amt * fwd[0] * hp + left_amt * left[0];
+        let dy = fwd_amt * fwd[1] * hp + left_amt * left[1];
+        let dz = fwd_amt * vp;
+
+        let len = (dx * dx + dy * dy + dz * dz).sqrt();
+        if len <= 1.0e-4 {
+            return ([0.0; 3], len, 0.0);
+        }
+        // `GetCurrentSpeed` (`0x7c4c90`), shared with the local controller; its walk arm
+        // (`0x7c4d11`) comes before the run arm (`0x7c4d1d`), so a walking backpedal is a walk.
+        ([dx, dy, dz], len, crate::net::current_speed(&speeds, flags))
+    }
+
+    /// The horizontal velocity (WoW x and y) the direction bits give once the mover stands: the
+    /// walk a body landed inside a step goes on with.
+    pub(super) fn ground_velocity(&self, speeds: MoveSpeeds) -> [f32; 2] {
+        let flags = self.flags & !(move_flags::FALLING | move_flags::SWIMMING);
+        let (d, len, base) = self.heading(speeds, self.orientation, flags);
+        if base == 0.0 {
+            return [0.0; 2];
+        }
+        [d[0] * base / len, d[1] * base / len]
+    }
+
     /// One frame of dead-reckoning: `(position, facing, vertical speed, horizontal speed)`.
     pub(super) fn advance(&self, speeds: MoveSpeeds, dt: f32) -> ([f32; 3], f32, f32, f32) {
         // Airborne, the direction and turn flags are ignored.
@@ -892,46 +952,13 @@ impl RemoteMotion {
         }
         let orientation = self.orientation + turn * speeds.turn_rate * dt;
 
-        // Swimming, the forward axis is pitched: `0x7c5880` writes `(cosY cosP, sinY cosP, sinP)`;
-        // the strafe axis stays level.
-        let swimming = self.flags & move_flags::SWIMMING != 0;
-        let (hp, vp) = if swimming {
-            (self.pitch.cos(), self.pitch.sin())
-        } else {
-            (1.0, 0.0)
-        };
-        let (fwd, left) = (
-            [orientation.cos(), orientation.sin()],
-            [-orientation.sin(), orientation.cos()],
-        );
-        let mut fwd_amt = 0.0f32;
-        if self.flags & move_flags::FORWARD != 0 {
-            fwd_amt += 1.0;
-        }
-        if self.flags & move_flags::BACKWARD != 0 {
-            fwd_amt -= 1.0;
-        }
-        let mut left_amt = 0.0f32;
-        if self.flags & move_flags::STRAFE_LEFT != 0 {
-            left_amt += 1.0;
-        }
-        if self.flags & move_flags::STRAFE_RIGHT != 0 {
-            left_amt -= 1.0;
-        }
-        let dx = fwd_amt * fwd[0] * hp + left_amt * left[0];
-        let dy = fwd_amt * fwd[1] * hp + left_amt * left[1];
-        let dz = fwd_amt * vp;
-
-        let len = (dx * dx + dy * dy + dz * dz).sqrt();
-        // `GetCurrentSpeed` (`0x7c4c90`), shared with the local controller; its walk arm
-        // (`0x7c4d11`) comes before the run arm (`0x7c4d1d`), so a walking backpedal is a walk.
-        let base = crate::net::current_speed(&speeds, self.flags);
+        let (d, len, base) = self.heading(speeds, orientation, self.flags);
         let mut pos = self.wow_pos;
         let speed = if len > 1.0e-4 {
             let step = base * dt / len; // normalized
-            pos[0] += dx * step;
-            pos[1] += dy * step;
-            pos[2] += dz * step;
+            pos[0] += d[0] * step;
+            pos[1] += d[1] * step;
+            pos[2] += d[2] * step;
             base
         } else {
             0.0

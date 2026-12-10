@@ -122,23 +122,20 @@ impl PartialEq for Body {
 /// What one [`resolve`] did, beyond the fields it wrote into [`Body`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Resolution {
-    /// Milliseconds resolved (`0x634040`'s return).
+    /// Milliseconds resolved (`0x634040`'s return): under the step's when the loop ended early
+    /// ([`Self::speed_changed`]), and the caller runs the rest again (`0x616de0`).
     pub ms: u32,
     /// A query failed: the remaining time was not resolved, and `+0x58` lost it (the free advance
     /// `0x615ae0`, reported as skipped time).
     pub gated: bool,
-    /// The walk resolver started a fall (`0x7c61f0(0)`), applied to the flags and fall fields; the
-    /// mover re-anchors its direction from the held keys.
+    /// The walk resolver started a fall (`0x7c61f0(0)`), applied to the flags and fall fields.
     pub started_fall: bool,
-    /// A fall ended on the ground or by the stall rules (`0x7c6290`, 0x2000 cleared); the mover
-    /// re-anchors and updates its current speed.
+    /// A fall ended on the ground or by the stall rules (`0x7c6290`, 0x2000 cleared).
     pub landed: bool,
-    /// The walk resolver re-anchored (`0x7c5cd0`).
-    pub reanchor: bool,
     /// The record, in the last substep's list, of the facet the walk ended on or the fall landed
     /// on (`0x6173b0`'s owner, the ground or transport).
     pub ground_record: Option<usize>,
-    /// The current speed `+0x84` changed (`0x7c5c20`), which ends the loop early.
+    /// The current speed `+0x84` changed in a substep, which ended the loop there (`0x63427b`).
     pub speed_changed: bool,
     /// Substeps run.
     pub substeps: u32,
@@ -319,7 +316,6 @@ pub fn resolve(
         out.ground_record = None;
 
         let saved_speed = body.st.f84;
-        let rows: Vec<[f32; 2]> = (0..facets.len()).map(owner_row).collect();
         let hit_count = facets.len() as u32;
 
         let advanced: u32 = if flags & FREE_MOVE != 0 {
@@ -421,6 +417,7 @@ pub fn resolve(
         } else {
             let snapshot = *body;
             let facets_ref: &[HitRecord] = facets;
+            let rows: Vec<[f32; 2]> = (0..facets.len()).map(owner_row).collect();
             let mut seam = WalkSeam::default();
             let misses = std::cell::Cell::new(0u32);
             let cache_cell = std::cell::RefCell::new(&mut cache);
@@ -512,9 +509,8 @@ pub fn resolve(
                 fall_land,
             );
             out.cache_misses += misses.get();
-            if seam.begin_move {
-                out.reanchor = true;
-            }
+            // `seam.begin_move`, the walk's re-anchor (`0x7c5cd0`), has nothing to move here: the
+            // caller hands each step's displacement from the position, not from an anchor.
             if let Some(row) = seam.set_facing {
                 out.ground_record = row_record(row);
             }

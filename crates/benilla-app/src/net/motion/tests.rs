@@ -1228,6 +1228,71 @@ fn a_flag_still_remote_is_left_where_the_wire_put_it() {
     );
 }
 
+/// A step under a millisecond resolves nothing (`0x634040` takes whole milliseconds): its time and
+/// its travel are carried together, so a mover stepped faster than 1000 times a second covers the
+/// ground its speed gives.
+#[test]
+fn steps_under_a_millisecond_carry_their_travel_with_their_time() {
+    use avian3d::prelude::{Collider, RigidBody};
+    use bevy::prelude::*;
+    use bevy::transform::TransformPlugin;
+
+    let mut app = App::new();
+    app.init_resource::<benilla_world::collision::MoverTraceExclusions>();
+    app.add_plugins((
+        MinimalPlugins,
+        TransformPlugin,
+        bevy::asset::AssetPlugin::default(),
+        bevy::scene::ScenePlugin,
+        avian3d::prelude::PhysicsPlugins::new(bevy::app::PostUpdate),
+    ));
+    app.init_asset::<Mesh>()
+        .init_resource::<benilla_world::collision::ColliderEpoch>();
+    benilla_world::world_point::init_world_point_resources(app.world_mut());
+    app.finish();
+    app.cleanup();
+    app.add_systems(Update, super::remote::extrapolate_remote_units);
+    // A 10x10 up-wound floor at z = 0.
+    let verts = vec![
+        Vec3::new(-5.0, 0.0, -5.0),
+        Vec3::new(5.0, 0.0, -5.0),
+        Vec3::new(5.0, 0.0, 5.0),
+        Vec3::new(-5.0, 0.0, 5.0),
+    ];
+    app.world_mut().spawn((
+        RigidBody::Static,
+        Collider::trimesh(verts, vec![[0u32, 2, 1], [0, 3, 2]]),
+        Transform::default(),
+    ));
+    let runner = app
+        .world_mut()
+        .spawn((
+            Transform::default(),
+            motion(move_flags::FORWARD, 0.0),
+            crate::net::UnitSpeeds(speeds()),
+        ))
+        .id();
+    app.update();
+    let clock = |app: &App| app.world().resource::<Time<Real>>().elapsed_secs_f64();
+    let x = |app: &App| {
+        app.world()
+            .entity(runner)
+            .get::<RemoteMotion>()
+            .unwrap()
+            .wow_pos[0]
+    };
+    let (t0, x0) = (clock(&app), x(&app));
+    // Frames as fast as the machine turns them, well under a millisecond each.
+    while clock(&app) - t0 < 0.06 {
+        app.update();
+    }
+    let (elapsed, travel) = ((clock(&app) - t0) as f32, x(&app) - x0);
+    assert!(
+        (travel - 7.0 * elapsed).abs() < 0.02,
+        "{travel} yd in {elapsed} s at 7 yd/s"
+    );
+}
+
 // ── The observer leg of the movement-mode family ──────────────────────────────
 
 /// The `RelayMove` the six observer opcodes decode to: the server's flags word, which carries

@@ -769,14 +769,16 @@ struct WalkStep {
 }
 
 /// The walker's step from `from` (last frame's xz and Y) to `xz` with Δz = 0 (`0x616cb0` zeroes
-/// it for a ground path), through the walk resolver (`0x6367b0`, in `0x634040`) on a reference
-/// body of the unit's own size, not player-driven (`0x5fa550`: step height 2.0, the cos 80°
-/// limit), keeping only Y. A walk that loses its floor (it would start a fall) is `y: None`.
+/// it for a ground path) over the frame's time `dt`, through the walk resolver (`0x6367b0`, in
+/// `0x634040`) on a reference body of the unit's own size, not player-driven (`0x5fa550`: step
+/// height 2.0, the cos 80° limit), keeping only Y. A walk that loses its floor (it would start a
+/// fall) is `y: None`.
 fn walker_step(
     world: &benilla_world::collision::WorldCollision,
     (radius, height): (f32, f32),
     (pxz, py): ([f32; 2], f32),
     xz: [f32; 2],
+    dt: Duration,
     hover: bool,
     water: Option<f32>,
 ) -> WalkStep {
@@ -797,13 +799,16 @@ fn walker_step(
     body.st.flags = 0x1 | if hover { 0x4000_0000 } else { 0 };
     let d = [to[0] - from[0], to[1] - from[1], 0.0];
     let travel = d[0].hypot(d[1]);
+    // The step's whole milliseconds, one at least: `0x634040` resolves nothing over 0 ms.
+    let ms = ((dt.as_secs_f64() * 1000.0).round() as i32).max(1);
     if travel > 0.0 {
-        body.st.f84 = travel;
+        // The speed `+0x84` the walk's fall-away lookahead flies at (`0x635f80`).
+        body.st.f84 = travel / (ms as f32 * 0.001);
         body.st.f68 = d[0] / travel;
         body.st.f6c = d[1] / travel;
     }
-    // The frame's displacement over one second, as the walk takes a distance and a direction.
-    let r = crate::player::mover::resolve_body(&mut body, world, d, 1000, water);
+    // A path's unit stands when a pass ends early: its heading is the spline's, not a key's.
+    let r = crate::player::mover::resolve_body(&mut body, world, d, ms, water, || [0.0; 2]);
     let fell = body.st.flags & crate::creature_anim::move_flags::FALLING != 0;
     WalkStep {
         y: (!fell && !r.gated).then(|| wow_to_bevy(body.st.pos).y),
@@ -1027,7 +1032,7 @@ pub(in crate::net) fn ground_clamp_creatures(
             if let Some(from) = ended {
                 let water = water_at(t.translation);
                 let raw = t.translation.y;
-                let walked = walker_step(&world, shape, from, xz, hover, water).y;
+                let walked = walker_step(&world, shape, from, xz, time.delta(), hover, water).y;
                 let y = walked
                     .filter(|w| (raw - w).powi(2) < PATH_END_SNAP_SQ)
                     .unwrap_or(raw);
@@ -1159,7 +1164,7 @@ pub(in crate::net) fn ground_clamp_creatures(
         cast += 1;
         let (y, hit_ground) = if let Some((pxz, py)) = continuing {
             swept += 1;
-            let g = walker_step(&world, shape, (pxz, py), xz, hover, water);
+            let g = walker_step(&world, shape, (pxz, py), xz, time.delta(), hover, water);
             let delta = Vec3::new(xz[0] - pxz[0], 0.0, xz[1] - pxz[1]);
             // A sweep that finds no floor holds the server's pose, as `grounded_y` does: the step's
             // no-floor drop would ratchet below a surface the one-sided cast cannot find again.

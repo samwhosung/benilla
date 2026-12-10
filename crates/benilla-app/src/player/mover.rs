@@ -309,7 +309,14 @@ pub(super) fn step(
     let mut started_fall = false;
     let mut resolved = false;
     if !held && !anchored {
-        let (r, ground) = resolve_reference(player, world, dt, jumped || knocked, water_floor);
+        let (r, ground) = resolve_reference(
+            player,
+            world,
+            dt,
+            jumped || knocked,
+            water_floor,
+            input_horiz,
+        );
         gated_now = r.gated;
         started_fall = r.started_fall;
         resolved = r.substeps > 0;
@@ -430,6 +437,8 @@ pub(super) fn step(
 /// hover, swimming.
 pub(super) const FALLING_BIT: u32 = 0x2000;
 const SWIMMING_BIT: u32 = 0x0020_0000;
+/// Swimming or flag 0x800: the free-move resolver's movers (`0x6341b6`).
+const FREE_MOVE_BITS: u32 = 0x0020_0800;
 const STEEP_SUPPORT_BIT: u32 = 0x0400_0000;
 const FALLING_FAR_BIT: u32 = 0x4000;
 const SLOW_FALL_BIT: u32 = 0x2000_0000;
@@ -609,15 +618,88 @@ pub(super) fn resolve_swim(
     player.pos = wow_to_bevy(body.st.pos);
 }
 
-/// `CMovement::ResolveDisplacement` (`0x634040`) for a mover other than the local player (a remote
-/// player's dead-reckoned step): `body` already holds its pose, flags and motion; `water` is the
-/// liquid surface (WoW z) a water-walker stands on.
+/// The reference's substep caller (`0x616de0`) around `CMovement::ResolveDisplacement`
+/// (`0x634040`, [`benilla_collision::assemble::resolve`]): a pass that ends early, on a changed
+/// current speed `+0x84` (a landing a wall slowed, a fall restarted at rest), has resolved only
+/// part of `ms`, and the caller runs the time left again on the displacement the mover's new state
+/// gives (`0x7c5360`). A falling body flies its locked heading at the speed left; a standing one
+/// takes its current speed again (`0x7c5c20(0)`) and walks at `walk()`, the velocity its direction
+/// bits give (WoW x and y, yd/s), or stands when that is zero. The passes' answers are summed; the
+/// ground record is the last pass's.
+///
+/// Deviation: at most [`MAX_PASSES`] passes, where the reference repeats until the time is spent,
+/// because a body whose speed changed on every pass without using time would hold the frame for
+/// good; the time then left is dropped.
+fn resolve_passes(
+    body: &mut benilla_collision::assemble::Body,
+    q: &mut ReferenceWorld<'_, '_, '_>,
+    mut disp: [f32; 3],
+    ms: i32,
+    mut walk: impl FnMut() -> [f32; 2],
+) -> benilla_collision::assemble::Resolution {
+    let mut buf = Vec::new();
+    let mut out = benilla_collision::assemble::Resolution::default();
+    let mut done = 0i32;
+    for _ in 0..MAX_PASSES {
+        let r = benilla_collision::assemble::resolve(
+            body,
+            disp,
+            ms - done,
+            &mut buf,
+            q,
+            reference_fall_drop,
+        );
+        done += r.ms as i32;
+        out.ms += r.ms;
+        out.gated = r.gated;
+        out.started_fall |= r.started_fall;
+        out.landed |= r.landed;
+        out.speed_changed |= r.speed_changed;
+        out.substeps += r.substeps;
+        out.cache_misses += r.cache_misses;
+        if r.substeps > 0 {
+            out.ground_record = r.ground_record;
+        }
+        // The free-move resolver's caller keeps the step's own vertical (`0x616cfa`); only the
+        // walk and the fall are re-run here.
+        if done >= ms || !r.speed_changed || body.st.flags & FREE_MOVE_BITS != 0 {
+            break;
+        }
+        let secs = (ms - done) as f32 / 1000.0;
+        if body.st.flags & FALLING_BIT != 0 {
+            let v = body.st.f84;
+            disp = [body.st.f68 * v * secs, body.st.f6c * v * secs, 0.0];
+        } else {
+            let [x, y] = walk();
+            let speed = x.hypot(y);
+            body.st.flags &= !0xf;
+            if speed == 0.0 {
+                break;
+            }
+            body.st.flags |= 0x1;
+            body.st.f84 = speed;
+            body.st.f68 = x / speed;
+            body.st.f6c = y / speed;
+            disp = [x * secs, y * secs, 0.0];
+        }
+    }
+    out
+}
+
+/// [`resolve_passes`]'s pass limit.
+const MAX_PASSES: usize = 8;
+
+/// A mover's whole step (`0x616de0`, [`resolve_passes`]) for a body other than the local player's
+/// (a remote player's dead-reckoned step, a path walker's): `body` already holds its pose, flags
+/// and motion; `water` is the liquid surface (WoW z) a water-walker stands on, `walk` the
+/// velocity its direction bits give on the ground.
 pub(crate) fn resolve_body(
     body: &mut benilla_collision::assemble::Body,
     world: &benilla_world::collision::WorldCollision<'_, '_>,
     disp: [f32; 3],
     ms: i32,
     water: Option<f32>,
+    walk: impl FnMut() -> [f32; 2],
 ) -> benilla_collision::assemble::Resolution {
     let mut q = ReferenceWorld {
         world,
@@ -631,8 +713,7 @@ pub(crate) fn resolve_body(
         water,
         excluded: Vec::new(),
     };
-    let mut buf = Vec::new();
-    benilla_collision::assemble::resolve(body, disp, ms, &mut buf, &mut q, reference_fall_drop)
+    resolve_passes(body, &mut q, disp, ms, walk)
 }
 
 /// The transport's carrier push (`0x6343b0`): the rider's reference body swept from `from` to
@@ -719,15 +800,17 @@ pub(super) fn probe_down(
 }
 
 /// One frame of the reference mover: the body's flags and arc set from the frame's commands, then
-/// `CMovement::ResolveDisplacement` (`0x634040`, [`benilla_collision::assemble::resolve`]) over the
-/// world, in whole milliseconds; writes `player.pos` and returns the resolution and the collider
-/// of the facet the walk ended on.
+/// the mover's step (`0x616de0`, [`resolve_passes`]) over the world, in whole milliseconds; writes
+/// `player.pos` and returns the resolution and the collider of the facet the walk ended on.
+/// `walk` is the velocity the held keys give on the ground (Bevy), which a body landed by a pass
+/// that ended early walks the frame's rest at.
 pub(super) fn resolve_reference(
     player: &mut Player,
     world: &benilla_world::collision::WorldCollision<'_, '_>,
     dt: f32,
     launched: bool,
     water_floor: Option<f32>,
+    walk: Vec3,
 ) -> (benilla_collision::assemble::Resolution, Option<Entity>) {
     use benilla_assets::coords::bevy_to_wow;
     let total = dt * 1000.0 + player.ms_carry;
@@ -791,9 +874,8 @@ pub(super) fn resolve_reference(
         water: water_floor,
         excluded: Vec::new(),
     };
-    let mut buf = Vec::new();
-    let r =
-        benilla_collision::assemble::resolve(body, disp, ms, &mut buf, &mut q, reference_fall_drop);
+    let walk = bevy_to_wow(Vec3::new(walk.x, 0.0, walk.z));
+    let r = resolve_passes(body, &mut q, disp, ms, || [walk[0], walk[1]]);
     player.pos = wow_to_bevy(body.st.pos);
     let ground = r
         .ground_record
@@ -976,6 +1058,124 @@ mod tests {
         ));
         app.update();
         Some(app)
+    }
+
+    /// A floor with a wall across it at `x = 5`, taller than any jump and facing the body.
+    fn world_with_wall() -> App {
+        world_from_profile(&[(-20.0, 0.0), (5.0, 0.0), (5.0, 10.0)])
+    }
+
+    #[test]
+    fn a_jump_while_running_into_a_tall_wall_ends_on_its_launch_frame() {
+        // The launch frame's first airborne sweep starts in contact with the wall, and the
+        // airborne step's head-strike arm (`0x6351a0`) restarts the fall at rest (`0x633220`), so
+        // the body lands where it stands. Along the wall the same jump flies its arc.
+        let (into, along) = world_with_wall()
+            .world_mut()
+            .run_system_once(|world: benilla_world::collision::WorldCollision| {
+                let mut apex = [0.0f32; 2];
+                for (k, dir) in [Vec3::X, Vec3::Z].into_iter().enumerate() {
+                    let mut player = standing(Player {
+                        pos: Vec3::new(3.0, 0.0, -2.5),
+                        ..Default::default()
+                    });
+                    for _ in 0..60 {
+                        frame(&world, &mut player, Vec3::X, false);
+                    }
+                    assert!(
+                        player.pos.x > 4.6 && player.pos.y.abs() < 1.0e-3,
+                        "the run ends standing at the wall: {}",
+                        player.pos
+                    );
+                    assert!(frame(&world, &mut player, dir, true).jumped);
+                    for _ in 0..35 {
+                        apex[k] = apex[k].max(player.pos.y);
+                        frame(&world, &mut player, dir, false);
+                    }
+                }
+                (apex[0], apex[1])
+            })
+            .unwrap();
+        assert!(into < 0.01, "into the wall the jump never rises: {into}");
+        assert!(
+            (along - 1.64).abs() < 0.05,
+            "along the wall it flies its arc: {along}"
+        );
+    }
+
+    #[test]
+    fn a_landing_a_wall_slowed_walks_on_for_the_frames_rest() {
+        // A body landing aslant against the wall: the airborne step takes speed off `+0x84`
+        // (`0x635600`) and the landing ends `0x634040`'s loop on the changed speed with most of
+        // the step unresolved; its caller `0x616de0` walks the time left at the keys' velocity.
+        const MS: i32 = 20;
+        let ((first_ms, first_changed, first_along), (whole_ms, whole_along)) = world_with_wall()
+            .world_mut()
+            .run_system_once(|world: benilla_world::collision::WorldCollision| {
+                use benilla_assets::coords::bevy_to_wow;
+                let heading = bevy_to_wow(Vec3::new(1.0, 0.0, 1.0).normalize());
+                let along = bevy_to_wow(Vec3::Z);
+                let body = || {
+                    let mut b = benilla_collision::assemble::Body::default();
+                    b.st.pos = bevy_to_wow(Vec3::new(5.0 - CAPSULE_RADIUS - 0.02, 0.004, 0.0));
+                    b.st.radius = CAPSULE_RADIUS;
+                    b.height = CAPSULE_HEIGHT;
+                    b.step_height = 1.0;
+                    b.player_driven = true;
+                    b.hover_rise = HOVER_CLIMB_RATE;
+                    b.st.vmax_land = TERMINAL_VELOCITY;
+                    b.st.vmax_swim = FEATHER_TERMINAL_VELOCITY;
+                    b.support_pt = [0.0, 0.0, 1.0];
+                    b.st.flags = FALLING_BIT | 0x1;
+                    b.st.f7c = b.st.pos[2];
+                    b.st.fa0 = 3.0;
+                    b.st.f84 = 7.0;
+                    b.st.f68 = heading[0];
+                    b.st.f6c = heading[1];
+                    b
+                };
+                let secs = MS as f32 / 1000.0;
+                let keys = [heading[0] * 7.0, heading[1] * 7.0];
+                let disp = [keys[0] * secs, keys[1] * secs, 0.0];
+                let travel = |b: &benilla_collision::assemble::Body| {
+                    let from = body().st.pos;
+                    (b.st.pos[0] - from[0]) * along[0] + (b.st.pos[1] - from[1]) * along[1]
+                };
+                let mut one = body();
+                let mut q = ReferenceWorld {
+                    world: &world,
+                    mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS,
+                    facets: Default::default(),
+                    water: None,
+                    excluded: Vec::new(),
+                };
+                let first = benilla_collision::assemble::resolve(
+                    &mut one,
+                    disp,
+                    MS,
+                    &mut Vec::new(),
+                    &mut q,
+                    reference_fall_drop,
+                );
+                assert!(first.landed && one.st.flags & FALLING_BIT == 0);
+                let mut all = body();
+                let whole = resolve_body(&mut all, &world, disp, MS, None, || keys);
+                (
+                    (first.ms, first.speed_changed, travel(&one)),
+                    (whole.ms, travel(&all)),
+                )
+            })
+            .unwrap();
+        assert!(
+            first_changed && first_ms < MS as u32 / 2,
+            "the landing ends the first pass early: {first_ms} ms"
+        );
+        assert_eq!(whole_ms, MS as u32, "the step resolves its whole time");
+        // 19 ms along the wall at 7·cos 45° is 0.094 yd.
+        assert!(
+            whole_along > first_along + 0.08,
+            "and walks the rest along the wall: {whole_along} against {first_along}"
+        );
     }
 
     #[test]
