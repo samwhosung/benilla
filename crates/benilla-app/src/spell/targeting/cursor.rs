@@ -526,6 +526,7 @@ mod tests {
                     target: Some(chest),
                     guid: Some(0x1234),
                     distance,
+                    halo: false,
                 });
             }
             world.spawn((SelfPlayer, Transform::default()));
@@ -832,6 +833,7 @@ mod tests {
                 target: Some(chest),
                 guid: Some(CHEST),
                 distance: 5.0,
+                halo: false,
             });
             world.resource_mut::<SpellTargeting>().enter(
                 OPENER,

@@ -151,6 +151,9 @@ pub(crate) struct Hovered {
     /// The pick is the hovered plate's unit, the plate's enter publishing it (`0x7cb850`), not the
     /// world's own pick: it stands only while that plate still holds the hover.
     pub(crate) plate: bool,
+    /// The pick came from the halo pass, which the reference runs only when its one ray hit
+    /// nothing exactly; an exact GameObject hit outranks it ([`go_is_nearest`]).
+    pub(crate) halo: bool,
 }
 
 impl Hovered {
@@ -178,6 +181,8 @@ pub(crate) struct HoveredObject {
     pub(crate) guid: Option<u64>,
     /// World-space ray distance, compared against [`Hovered::distance`].
     pub(crate) distance: f32,
+    /// The pick came from the halo pass, the GameObject pick having hit nothing exactly.
+    pub(crate) halo: bool,
 }
 
 /// This frame's world hit along the cursor ray, by [`hover::update_pick_occlusion`]: a unit or
@@ -229,11 +234,14 @@ impl PressPick {
 }
 
 /// Whether the hovered GameObject, not the character pick, is what a click acts on. The reference
-/// makes one pick over all CGObjects; benilla makes two and keeps the GameObject only when strictly
-/// nearer. A corpse or a refused pick holds the ground as a unit does.
+/// makes one pick over all CGObjects (`0x7089c0`): its exact pass first, nearest wins, and the
+/// halo pass only when that hit nothing at all. benilla makes two picks, so an exact GameObject hit
+/// outranks a character picked by its halo, two exact hits go to the strictly nearer, and a
+/// GameObject's halo never outranks a character (the halo ladder puts every unit above it). A
+/// corpse or a refused pick holds the ground as a unit does.
 pub(crate) fn go_is_nearest(character: &Hovered, go: &HoveredObject) -> bool {
     match (character.any().is_some() || character.refused, go.target) {
-        (true, Some(_)) => go.distance < character.distance,
+        (true, Some(_)) => !go.halo && (character.halo || go.distance < character.distance),
         (false, Some(_)) => true,
         _ => false,
     }
@@ -436,6 +444,7 @@ mod tests {
             target: t.then_some(Entity::PLACEHOLDER),
             guid: None,
             distance: d,
+            halo: false,
         };
         // No GameObject hovered: the unit path keeps the click.
         assert!(!go_is_nearest(&hov(true, 5.0), &obj(false, 0.0)));
@@ -460,5 +469,41 @@ mod tests {
         assert!(!go_is_nearest(&refused(4.0), &obj(true, 10.0)));
         assert!(!go_is_nearest(&refused(5.0), &obj(true, 5.0)));
         assert!(go_is_nearest(&refused(10.0), &obj(true, 4.0)));
+    }
+
+    /// The reference's one ray runs its halo pass only when nothing hit exactly (`0x7089c0`): a
+    /// unit drifting in front of an altar whose geometry the cursor rests on wins only where its
+    /// own mesh is under the cursor, never by its halo's distance. Seen at Ameth'Aran's Ancient
+    /// Flame, which flickered with a Wailing Highborne passing in front of it.
+    #[test]
+    fn an_exact_gameobject_hit_outranks_a_unit_picked_by_its_halo() {
+        let unit = |d: f32, halo: bool| Hovered {
+            target: Some(Entity::PLACEHOLDER),
+            distance: d,
+            halo,
+            ..Hovered::default()
+        };
+        let obj = |d: f32, halo: bool| HoveredObject {
+            target: Some(Entity::PLACEHOLDER),
+            guid: None,
+            distance: d,
+            halo,
+        };
+        // The halo of a unit nearer the camera does not take an exact hit, at any distance.
+        assert!(go_is_nearest(&unit(20.0, true), &obj(26.0, false)));
+        assert!(go_is_nearest(&unit(26.5, true), &obj(26.0, false)));
+        // The unit's own mesh in front of the object does.
+        assert!(!go_is_nearest(&unit(20.0, false), &obj(26.0, false)));
+        // A GameObject's halo never outranks a unit, exact or halo.
+        assert!(!go_is_nearest(&unit(30.0, false), &obj(26.0, true)));
+        assert!(!go_is_nearest(&unit(30.0, true), &obj(26.0, true)));
+        // A corpse's halo yields to an exact hit as a unit's does.
+        let corpse = Hovered {
+            corpse: Some(Entity::PLACEHOLDER),
+            distance: 20.0,
+            halo: true,
+            ..Hovered::default()
+        };
+        assert!(go_is_nearest(&corpse, &obj(26.0, false)));
     }
 }

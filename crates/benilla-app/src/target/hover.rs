@@ -496,7 +496,8 @@ impl UnitPicker<'_, '_> {
         }
 
         // Pass 2, when nothing hit exactly: the halo, won by the priority ladder, not distance.
-        if best.is_none() {
+        let halo = best.is_none();
+        if halo {
             let mut best2: Option<(f32, u32, Entity)> = None;
             let posed = candidates
                 .iter()
@@ -560,6 +561,7 @@ impl UnitPicker<'_, '_> {
             }
             // Set on every arm, the refusal included (`Hovered::refused`).
             hovered.distance = t;
+            hovered.halo = halo;
         }
         *sticky = best.map(|(_, e)| e);
         hovered
@@ -755,6 +757,7 @@ impl ObjectPicker<'_, '_> {
             target: None,
             guid: None,
             distance: f32::MAX,
+            halo: false,
         };
         let Self {
             child_of,
@@ -837,7 +840,8 @@ impl ObjectPicker<'_, '_> {
         // wispy herb clickable around its leaves. Every unit outranks every GameObject on that
         // ladder, so a unit hover keeps it shut. The reference's sticky pick is cross-type and can
         // hold a GameObject over a unit's halo; here the unit wins that pick.
-        if best.is_none() {
+        let halo = best.is_none();
+        if halo {
             if unit_hovered.target.is_some() {
                 *sticky = None;
                 return nothing;
@@ -972,6 +976,7 @@ impl ObjectPicker<'_, '_> {
             target: Some(net_entity),
             guid: Some(guid.0),
             distance,
+            halo,
         }
     }
 }

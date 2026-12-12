@@ -222,6 +222,7 @@ impl Client {
                 target: Some(self.chest),
                 guid: Some(CHEST),
                 distance: 2.0,
+                halo: false,
             },
             cursor: WorldCursor {
                 kind: cursor_mode::CursorKind::Interact,
