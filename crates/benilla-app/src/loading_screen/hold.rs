@@ -343,6 +343,11 @@ fn at_the_live_cursor(held: &mut Vec<WindowEvent>, live: Option<(Entity, Vec2)>)
     }
 }
 
+/// The set of [`hand_back_the_pointer`], which the loading cover's own hand-back runs ahead of
+/// ([`super::input`]), so the two restore in reverse order of their blanks.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct PointerHandBack;
+
 /// `PostUpdate`, after every reader: a held frame hands winit's position back, so the window
 /// leaves the frame as winit left it; a frame shown notes where the pointer was.
 fn hand_back_the_pointer(
@@ -366,7 +371,13 @@ pub(super) fn build(app: &mut App) {
         .init_resource::<PresentHold>()
         .init_resource::<HeldInput>()
         .init_resource::<HeldPointer>()
-        .add_systems(PostUpdate, (hand_back_the_pointer, decide_present_hold))
+        .add_systems(
+            PostUpdate,
+            (
+                hand_back_the_pointer.in_set(PointerHandBack),
+                decide_present_hold,
+            ),
+        )
         .add_systems(
             PreUpdate,
             defer_input_through_the_hold.before(bevy::input::InputSystems),
