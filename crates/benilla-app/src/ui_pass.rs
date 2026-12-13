@@ -663,7 +663,11 @@ struct BatchPools {
     /// minimap tiles) costs no `Assets<Mesh>` write, whose `AssetChanged` probe sweeps every
     /// `Mesh3d` in the scene.
     offsets: Vec<Vec2>,
-    materials: std::collections::HashMap<MatKey, Handle<UiQuadMaterial>>,
+    /// Each material by identity key, with the rebuild that last used it: a steady interface
+    /// reuses every run's material, and the cache sheds only keys that stopped appearing.
+    materials: std::collections::HashMap<MatKey, (Handle<UiQuadMaterial>, u32)>,
+    /// Rebuilds so far, the clock [`Self::materials`] ages by.
+    rebuilds: u32,
     /// Per slot: the material the batch entity carries.
     bound: Vec<Option<AssetId<UiQuadMaterial>>>,
     /// Per slot: the batch entity's [`MeshTag`], the run's one colour ([`tint_tag`]).
@@ -830,7 +834,7 @@ fn rebuild_ui_mesh(
             .filter(|(key, _)| {
                 replaced.contains(&key.0) || key.7.is_some_and(|m| replaced.contains(&m))
             })
-            .map(|(_, handle)| handle.id())
+            .map(|(_, (handle, _))| handle.id())
             .collect();
         for id in over {
             stores.1.get_mut(id);
@@ -1001,10 +1005,25 @@ fn rebuild_ui_mesh(
     // ±450, inside the camera's ±1000 near/far whatever the run count.
     let us_split = lap();
     let run_count = runs.len().max(1) as f32;
-    // The key set is unbounded (a resize moves every mask rect), so it resets; live batches keep
-    // their materials through their own handles, which re-enter on the next miss.
-    if pools.materials.len() > 256 {
-        pools.materials.clear();
+    // A key unused for `MAT_TTL_REBUILDS` rebuilds goes; the key set is still unbounded (a
+    // resize moves every mask rect), so past `MAT_CACHE_MAX` the older half goes too. Live
+    // batches keep their materials through their own handles, which re-enter on the next miss.
+    // A wholesale clear here minted every run's material again (the render app prepares each
+    // anew: a bind group and two uniform buffers) on every rebuild once the interface held more
+    // keys than the cap.
+    const MAT_TTL_REBUILDS: u32 = 240;
+    const MAT_CACHE_MAX: usize = 4096;
+    let rebuild_no = pools.rebuilds;
+    pools.rebuilds = pools.rebuilds.wrapping_add(1);
+    let age = |at: u32| rebuild_no.wrapping_sub(at);
+    pools
+        .materials
+        .retain(|_, (_, at)| age(*at) <= MAT_TTL_REBUILDS);
+    if pools.materials.len() > MAT_CACHE_MAX {
+        let mut ages: Vec<u32> = pools.materials.values().map(|(_, at)| age(*at)).collect();
+        let mid = ages.len() / 2;
+        let cut = *ages.select_nth_unstable(mid).1;
+        pools.materials.retain(|_, (_, at)| age(*at) <= cut);
     }
     let mut used = 0usize;
     let mut n_rewrites = 0usize;
@@ -1074,10 +1093,8 @@ fn rebuild_ui_mesh(
             pools.bound.push(None);
             pools.tags.push(None);
         }
-        let material_handle = pools
-            .materials
-            .entry(key)
-            .or_insert_with(|| {
+        let (material_handle, last_used) = pools.materials.entry(key).or_insert_with(|| {
+            (
                 materials.add(UiQuadMaterial {
                     blend: run.blend as u32,
                     texture: Some(run.texture.clone()),
@@ -1090,9 +1107,12 @@ fn rebuild_ui_mesh(
                     mask: mask.clone(),
                     mask_rgb: u32::from(mask_rgb),
                     uv_clamp,
-                })
-            })
-            .clone();
+                }),
+                rebuild_no,
+            )
+        });
+        *last_used = rebuild_no;
+        let material_handle = material_handle.clone();
         // The pan gate: a run matching its slot's base up to one XY delta moves on the entity's
         // `Transform`, with no mesh write; the unchanged case, `Some(ZERO)`, writes it only to
         // undo an earlier pan. A changed material or tag is one component write.
