@@ -231,9 +231,11 @@ pub fn billboard_basis(
             let by = bz.cross(bx);
             (bx, by, bz)
         }
+        // Looking along the kept Y degenerates the cross, and `-fwd` is then parallel to it: X
+        // holds screen-up, as lock-X's Z does.
         BillboardKind::LockY => {
             let by = (kept_rot * -Vec3::X).normalize_or(right);
-            let bx = fwd.cross(by).try_normalize().unwrap_or(-fwd);
+            let bx = fwd.cross(by).try_normalize().unwrap_or(up);
             let bz = bx.cross(by);
             (bx, by, bz)
         }
@@ -532,6 +534,39 @@ impl Plugin for BillboardPlugin {
 mod tests {
     use super::*;
     use benilla_assets::BillboardInfo;
+
+    /// A camera looking straight along a lock arm's kept axis degenerates its cross product; the
+    /// basis must still be a rotation, not a zero column that `Quat::from_mat3` turns into NaNs
+    /// (a lock-Y card stretched across the frame).
+    #[test]
+    fn a_camera_along_the_kept_axis_keeps_every_lock_arm_a_rotation() {
+        // The kept axes at identity: lock-X `-Z`, lock-Y `-X`, lock-Z `Y`, each looked along both
+        // ways, with a right-handed screen pair perpendicular to it.
+        let along = |fwd: Vec3| {
+            let right = fwd.any_orthonormal_vector();
+            (fwd, right, right.cross(fwd))
+        };
+        for (kind, axis) in [
+            (BillboardKind::LockX, Vec3::Z),
+            (BillboardKind::LockY, Vec3::X),
+            (BillboardKind::LockZ, Vec3::Y),
+        ] {
+            for fwd in [axis, -axis] {
+                let (fwd, right, up) = along(fwd);
+                let q = billboard_basis(kind, Quat::IDENTITY, fwd, right, up);
+                assert!(q.is_finite(), "{kind:?} along {fwd:?}: {q:?}");
+                let det = Mat3::from_quat(q).determinant();
+                assert!(
+                    (det - 1.0).abs() < 1e-4,
+                    "{kind:?} along {fwd:?}: det {det}"
+                );
+                assert!(
+                    (q.length() - 1.0).abs() < 1e-4,
+                    "{kind:?} along {fwd:?}: {q:?}"
+                );
+            }
+        }
+    }
 
     /// The R14 pauldron's spikes run along WoW −Z (`seamswing`), Bevy −Y: a spherical billboard
     /// points them screen-down from every camera and discards the pre-billboard rotation
