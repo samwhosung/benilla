@@ -78,8 +78,9 @@ pub fn sprite_key(path: &str) -> String {
 pub fn sprite_candidates(path: &str) -> [String; 2] {
     let stem = sprite_key(path);
     let normalized = normalize_path(path);
-    // `normalize_path` has already folded case, so a plain compare is the case-insensitive one.
-    if normalized.len() >= 4 && normalized[normalized.len() - 4..] == *".tga" {
+    // `normalize_path` has already folded case, so a plain compare is the case-insensitive one;
+    // a byte compare, so a name ending in a multi-byte character is no slice to cut.
+    if normalized.ends_with(".tga") {
         [format!("{stem}.tga"), format!("{stem}.blp")]
     } else {
         [format!("{stem}.blp"), format!("{stem}.tga")]
@@ -1060,6 +1061,17 @@ pub enum AssetSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path whose last four bytes split a character (an addon's art named in CJK, no
+    /// extension) is a `.blp`-first stem like any other, not a slice through a character.
+    #[test]
+    fn a_name_ending_in_a_multibyte_character_is_a_blp_first_stem() {
+        let [first, second] = sprite_candidates("Interface\\AddOns\\X\\图标");
+        assert_eq!(first, "interface\\addons\\x\\图标.blp");
+        assert_eq!(second, "interface\\addons\\x\\图标.tga");
+        let [first, _] = sprite_candidates("Interface\\AddOns\\X\\图标.TGA");
+        assert_eq!(first, "interface\\addons\\x\\图标.tga");
+    }
 
     /// A model texture the clutter and skybox loads name resolves whatever extension it spells.
     #[test]

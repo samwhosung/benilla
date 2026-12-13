@@ -90,7 +90,8 @@ fn archive_names(path: &Path) -> Result<Vec<String>, AssetReaderError> {
         None => (raw.to_string(), false),
     };
     // A `.tga` named outright (a mip file, `<name>_mip1.tga`) is that file alone.
-    let is_blp = name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".blp");
+    // Bytes, so a name ending in a multi-byte character is no slice to cut.
+    let is_blp = name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".blp");
     if !is_blp && !tga_first {
         return Ok(vec![name]);
     }
@@ -544,6 +545,11 @@ mod tests {
         assert_eq!(
             texture_url("Foo\\Bar.jpeg", (true, true)),
             "mpq://foo/bar.jpeg.blp"
+        );
+        // A name ending in a multi-byte character is no texture name either, and no panic.
+        assert_eq!(
+            archive_names(Path::new("interface/x/图标")).unwrap(),
+            ["interface/x/图标"]
         );
         // A path that is no texture stands as itself.
         assert_eq!(
