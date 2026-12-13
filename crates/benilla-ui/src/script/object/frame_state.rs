@@ -430,7 +430,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             let h = frame_handle_of(lua, &this)?;
             let bd = match args.into_iter().next() {
                 Some(Value::Nil) => None,
-                Some(Value::Table(t)) => Some(backdrop_from_table(&t)?),
+                Some(Value::Table(t)) => Some(backdrop_from_table(lua, &t)?),
                 _ => return Err(binding_abi::usage(lua, &this, SET_BACKDROP_USAGE)),
             };
             let mut model = lua.app_data_mut::<Model>().expect("model");
@@ -693,8 +693,10 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
 }
 
 /// Parse a `SetBackdrop` table (`0x7776e0`): exactly the reference's keys, a wrong-typed one read
-/// as absent and a missing one left at the ctor default (`edgeSize` 32); no colour keys.
-fn backdrop_from_table(t: &Table) -> mlua::Result<Backdrop> {
+/// as absent and a missing one left at the ctor default (`edgeSize` 32); no colour keys. Each
+/// length is `lua_isnumber` then `lua_tonumber` (`0x6f34d0`/`0x6f3620`, from `0x77790c` for
+/// `tileSize` on), so a numeric string such as `edgeSize = "8"` counts.
+fn backdrop_from_table(lua: &Lua, t: &Table) -> mlua::Result<Backdrop> {
     let mut bd = Backdrop::default();
     if let Ok(Value::String(s)) = t.get::<Value>("bgFile") {
         bd.bg_file = Some(s.to_str()?.to_string());
@@ -705,29 +707,24 @@ fn backdrop_from_table(t: &Table) -> mlua::Result<Backdrop> {
     // `GetBoolOrDefault` (`0x7778a3`) with default 0 on the `tile` key's value, so `tile = "0"`
     // and `tile = 0` are off and `tile = "yes"` is on.
     bd.tile = bool_or_default(Some(&t.get::<Value>("tile").unwrap_or(Value::Nil)), false);
-    if let Ok(Value::Number(n)) = t.get::<Value>("tileSize") {
-        bd.tile_size = Len::Script(n as f32);
-    } else if let Ok(Value::Integer(n)) = t.get::<Value>("tileSize") {
-        bd.tile_size = Len::Script(n as f32);
+    let number = |t: &Table, k: &str| -> mlua::Result<Option<f32>> {
+        let v = t.get::<Value>(k).unwrap_or(Value::Nil);
+        Ok(lua.coerce_number(v)?.map(|n| n as f32))
+    };
+    if let Some(n) = number(t, "tileSize")? {
+        bd.tile_size = Len::Script(n);
     }
-    if let Ok(Value::Number(n)) = t.get::<Value>("edgeSize") {
-        bd.edge_size = Len::Script(n as f32);
-    } else if let Ok(Value::Integer(n)) = t.get::<Value>("edgeSize") {
-        bd.edge_size = Len::Script(n as f32);
+    if let Some(n) = number(t, "edgeSize")? {
+        bd.edge_size = Len::Script(n);
     }
     if let Ok(Value::Table(ins)) = t.get::<Value>("insets") {
-        let num = |k: &str| -> Len {
-            Len::Script(match ins.get::<Value>(k) {
-                Ok(Value::Number(n)) => n as f32,
-                Ok(Value::Integer(n)) => n as f32,
-                _ => 0.0,
-            })
-        };
+        let num =
+            |k: &str| -> mlua::Result<Len> { Ok(Len::Script(number(&ins, k)?.unwrap_or(0.0))) };
         bd.insets = Insets {
-            left: num("left"),
-            right: num("right"),
-            top: num("top"),
-            bottom: num("bottom"),
+            left: num("left")?,
+            right: num("right")?,
+            top: num("top")?,
+            bottom: num("bottom")?,
         };
     }
     Ok(bd)
