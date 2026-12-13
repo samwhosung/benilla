@@ -2,8 +2,11 @@
 //! paladin auras' rings, Consecration's burn disc) drawn as decals through the shared projector.
 //!
 //! Deviation: the 1.12 client draws these flat quads as ordinary depth-tested M2 batches, so an
-//! up-slope buries them and a down-slope leaves them floating; here they drape the terrain like
-//! the selection ring, because an effect meant for ground level should sit on it.
+//! up-slope buries them and a down-slope leaves them floating; here a unit-anchored effect's quads
+//! drape the terrain like the selection ring, because an effect meant for ground level should sit
+//! on it. A dest-anchored model (a DynamicObject's area model, a dest one-shot, a shard) is not
+//! draped and draws as the reference draws it (`0x5d57c0`): a large area quad is authored to be
+//! mostly buried, and draped it covered its whole footprint (Dirk of the Beast's dark flare).
 
 use avian3d::prelude::Collider;
 use benilla_assets::coords::wow_to_bevy;

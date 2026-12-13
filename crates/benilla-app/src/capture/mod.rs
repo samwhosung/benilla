@@ -174,7 +174,8 @@ fn glue_capture() -> bool {
 /// Knobs, defaults in parentheses: `WOW_FX_AGE` s after attach (1.0), `WOW_FX_AZ`/`WOW_FX_EL`
 /// orbit degrees (0/10), `WOW_FX_DIST` yd (5), `WOW_FX_FLY` yd/s along the facing (0),
 /// `WOW_FX_YAW` degrees (0), `WOW_FX_TURN` deg/s after spawn (0), `WOW_FX_GROUND=1` seats it on
-/// the terrain for ground decals, `WOW_FX_HOLD=1` keeps it past one sequence pass,
+/// the terrain and drapes its flat quads as ground decals (to compare against the model's own flat
+/// meshes), `WOW_FX_HOLD=1` keeps it past one sequence pass,
 /// `WOW_FX_MINUTE` the clock (720).
 #[derive(Resource)]
 pub(crate) struct FxViewRequest {

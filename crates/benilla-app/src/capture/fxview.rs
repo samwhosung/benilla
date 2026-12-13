@@ -183,7 +183,9 @@ pub(crate) fn drive_fx_view(
             root,
             &fx.models[&req.model_path],
             time.elapsed_secs(),
-            true, // planted at a world point: ground quads decal onto the terrain
+            // `WOW_FX_GROUND=1` plants it on a world point, where its flat quads drape onto the
+            // terrain; without it they draw as the model's own flat meshes.
+            req.ground,
             // No host model in a preview, so the pool keeps the drain.
             EffectHost { parent: None },
             // `WOW_FX_HOLD=1` shows the persistent lifecycle (birth then `Hold`); otherwise a

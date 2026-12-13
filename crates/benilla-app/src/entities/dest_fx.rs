@@ -259,7 +259,10 @@ pub(super) fn attach_ground_fx_models(
                 entity,
                 dm,
                 now,
-                true, // a dest-anchored model's flat quads are ground decals
+                // Not draped: the reference draws a dest-anchored model's flat quads as plain
+                // depth-tested batches at the object's position (`0x5d57c0`, `0x6e8088`), so a
+                // slope buries most of a large area quad and its dark flare stays a faint ring.
+                false,
                 // Chained to nothing: its trail stays world-frozen and its pool finishes in place.
                 super::spell_fx::EffectHost::default(),
                 // Not a `CEffect` on a unit: its own span clock, the plain single-clip arm.
