@@ -226,8 +226,75 @@ fn disabling_a_button_takes_its_whole_highlight_layer() {
     let v = art(&s);
     assert!(
         v.contains(&"Interface\\Own.blp".to_string()),
-        "one array, one writer: Enable() clears the addon's own disable too: {v:?}"
+        "Enable() on the hovered button re-runs its enter, which clears the addon's own disable \
+         too: {v:?}"
     );
+    assert!(s.errors().is_empty(), "{:?}", s.errors());
+}
+
+/// A frame is built with HIGHLIGHT off (`0x76933e`): the base enter turns it on and the base
+/// leave off (`0x76b6a0`, `0x76b6f0`), for any frame, not only a Button's highlight texture.
+/// `LockHighlight` (`0x76c2e0`) turns it on without the hover, and an unlock keeps it on while the
+/// frame holds the hover; `Enable()` off the hover leaves it off.
+#[test]
+fn the_highlight_layer_draws_only_while_hovered_or_locked() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    s.run(
+        r#"
+        local f = CreateFrame("Frame", "HoverFrame")
+        f:SetPoint("BOTTOMLEFT", 0, 0); f:SetWidth(100); f:SetHeight(100)
+        f:EnableMouse(true)
+        local art = f:CreateTexture(nil, "ARTWORK")
+        art:SetAllPoints(f); art:SetTexture("Interface\\Art.blp")
+        local hl = f:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints(f); hl:SetTexture("Interface\\Hl.blp")
+        local b = CreateFrame("Button", "LockBtn")
+        b:SetPoint("BOTTOMLEFT", 200, 0); b:SetWidth(100); b:SetHeight(100)
+        local own = b:CreateTexture(nil, "HIGHLIGHT")
+        own:SetAllPoints(b); own:SetTexture("Interface\\Own.blp")
+    "#,
+    )
+    .unwrap();
+    s.resolve();
+    let art = |s: &UiScript, owner: &str| -> Vec<String> {
+        s.extract()
+            .iter()
+            .filter(|q| s.quad_owner_name(q.target).as_deref() == Some(owner))
+            .filter_map(|q| match &q.content {
+                QuadContent::Texture { path: Some(p), .. } => Some(p.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let (artwork, hl, own) = (
+        "Interface\\Art.blp".to_string(),
+        "Interface\\Hl.blp".to_string(),
+        "Interface\\Own.blp".to_string(),
+    );
+
+    assert_eq!(art(&s, "HoverFrame"), vec![artwork.clone()], "not hovered");
+    s.mouse_move(50.0, 50.0);
+    assert!(art(&s, "HoverFrame").contains(&hl), "hovered");
+    s.mouse_move(500.0, 500.0);
+    assert_eq!(art(&s, "HoverFrame"), vec![artwork], "left");
+
+    assert!(
+        art(&s, "LockBtn").is_empty(),
+        "a button's own HIGHLIGHT starts off"
+    );
+    s.run("LockBtn:Disable() LockBtn:Enable()").unwrap();
+    assert!(
+        art(&s, "LockBtn").is_empty(),
+        "Enable() off the hover leaves it off"
+    );
+    s.run("LockBtn:LockHighlight()").unwrap();
+    assert_eq!(art(&s, "LockBtn"), vec![own.clone()], "locked");
+    s.mouse_move(250.0, 50.0);
+    s.run("LockBtn:UnlockHighlight()").unwrap();
+    assert_eq!(art(&s, "LockBtn"), vec![own], "unlocked under the hover");
+    s.mouse_move(500.0, 500.0);
+    assert!(art(&s, "LockBtn").is_empty(), "the leave takes it");
     assert!(s.errors().is_empty(), "{:?}", s.errors());
 }
 

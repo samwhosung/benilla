@@ -328,9 +328,9 @@ fn with_button_shown(
 
 /// `Enable()`/`Disable()`. `Disable` (`0x77ffd0`) reaches `SetEnabled` (`0x779160`), which also
 /// turns draw layer 4, HIGHLIGHT, off (`0x7791bb`) in the array `DisableDrawLayer` writes, so every
-/// region in that layer goes dark, not only the HighlightTexture. `Enable()` here turns it back
-/// on; the reference restores it only on a hovered button, by re-running its `<OnEnter>`
-/// (`0x779183`), and never while `LockHighlight` holds (`[frame+0xf8]`).
+/// region in that layer goes dark, not only the HighlightTexture. `Enable()` leaves the layer: it
+/// comes back only on a hovered button, through the enter notify (`0x779183`), whose base enter
+/// skips it while `LockHighlight` holds (`[frame+0xf8]`).
 ///
 /// On the hovered frame (`[[this+0xa0]+0x7c]`, `0x7791a3`, `0x779189`) a change runs the leave
 /// notify with 1 (`0x7791b4`) first, while the state still enables it, and the enter notify
@@ -378,11 +378,8 @@ fn apply_enabled(lua: &Lua, h: FrameHandle, on: bool) -> mlua::Result<()> {
         KindState::Button(bs) => bs.set_enabled(on),
         _ => return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
     };
-    let bit = 1u8 << DrawLayer::Highlight.index();
-    if on {
-        frame.disabled_layers &= !bit;
-    } else {
-        frame.disabled_layers |= bit;
+    if !on {
+        frame.disabled_layers |= crate::widget::HIGHLIGHT_LAYER_BIT;
     }
     super::region::apply_shown_writes(&mut model, writes);
     relink_after_change(&mut model, h);
@@ -944,14 +941,27 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // LockHighlight (`0x782840`) and UnlockHighlight: the highlight shows regardless of hover,
-    // then the label refresh (`0x495a98`).
+    // then the label refresh (`0x495a98`). The lock's setter (`0x76c2e0`) does nothing on an
+    // unchanged value; a lock turns HIGHLIGHT on, an unlock turns it off unless the frame holds
+    // the hover (`0x76c309`).
     for (name, on) in [("LockHighlight", true), ("UnlockHighlight", false)] {
         m.set(
             name,
             lua.create_function(move |lua, this: Table| {
                 let h = frame_handle_of(lua, &this)?;
-                with_button(lua, &this, |bs| bs.locked_highlight = on)?;
-                refresh_label(&mut lua.app_data_mut::<Model>().expect("model app_data"), h);
+                let changed = with_button(lua, &this, |bs| {
+                    std::mem::replace(&mut bs.locked_highlight, on) != on
+                })?;
+                let mut model = lua.app_data_mut::<Model>().expect("model app_data");
+                let hovered = model.mouseover == Some(h);
+                if let (true, Some(frame)) = (changed, model.arena.frame_mut(h)) {
+                    if on {
+                        frame.disabled_layers &= !crate::widget::HIGHLIGHT_LAYER_BIT;
+                    } else if !hovered {
+                        frame.disabled_layers |= crate::widget::HIGHLIGHT_LAYER_BIT;
+                    }
+                }
+                refresh_label(&mut model, h);
                 Ok(())
             })?,
         )?;
