@@ -104,6 +104,12 @@ pub(crate) fn gx_perf_enabled() -> bool {
 /// Lifetime bytes of texture-array VRAM the pool has allocated, never decremented.
 pub(crate) static GX_VRAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Pool layers in use and free (reusable), refreshed each frame under `WOW_GX_PERF`.
+pub(crate) static GX_LAYERS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
 /// Nanosecond accumulators: flush, cull, publish, prepare, node.
 pub(crate) static GX_PERF: [std::sync::atomic::AtomicU64; 5] = [
     std::sync::atomic::AtomicU64::new(0),

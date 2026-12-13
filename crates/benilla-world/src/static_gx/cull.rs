@@ -558,13 +558,15 @@ pub(super) fn cull_cells(
             .collect();
         println!(
             "GX_PERF ms/frame flush={:.3} cull={:.3} publish={:.3} prepare={:.3} node={:.3} \
-             arrays_mb={}",
+             arrays_mb={} layers_used={} layers_free={}",
             ms[0],
             ms[1],
             ms[2],
             ms[3],
             ms[4],
-            super::GX_VRAM.load(Relaxed) / (1024 * 1024)
+            super::GX_VRAM.load(Relaxed) / (1024 * 1024),
+            super::GX_LAYERS[0].load(Relaxed),
+            super::GX_LAYERS[1].load(Relaxed)
         );
     }
 }

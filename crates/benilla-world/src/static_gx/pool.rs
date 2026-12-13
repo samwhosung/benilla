@@ -21,12 +21,53 @@ struct GxPoolClass {
     members: u32,
     /// Queued (source, layer) copies, encoded once by [`GxTexturePool::drain_pending`].
     pending: Vec<(Texture, u32)>,
+    /// Per layer, how many cached regions' items use it.
+    refs: Vec<u32>,
+    /// Per layer, the texture it holds (`None` for the white layer).
+    owner: Vec<Option<AssetId<Image>>>,
+    /// Layers whose count fell to zero, most recent last; an entry is stale once its count rose
+    /// again. A free layer keeps its texture (a revisit reuses it) until a new one needs the room.
+    free: Vec<u32>,
+    in_free: Vec<bool>,
 }
 
-/// A key's first capacity; each sibling opens at four times the largest, up to the layer limit.
+impl GxPoolClass {
+    /// Append a fresh layer (the caller checked `members < capacity`).
+    fn push_layer(&mut self, refs: u32) -> u32 {
+        let layer = self.members;
+        self.members += 1;
+        self.refs.push(refs);
+        self.owner.push(None);
+        self.in_free.push(false);
+        layer
+    }
+}
+
+/// A key's first capacity; each sibling opens at four times the largest, up to the layer limit
+/// and [`POOL_CAP_BYTES`].
 const POOL_BASE_CAPACITY: u32 = 8;
 
-/// The render-world pool: a texture id keeps its (class, layer) until the map clears.
+/// The most one sibling array may take, in bytes. A key's siblings grow 8, 32, 128, 512, 2048
+/// layers and the pool lives until the map changes, so without a cap one new sibling of
+/// 1024x1024 art asked for gigabytes at once, mostly unused.
+const POOL_CAP_BYTES: u64 = 256 * 1024 * 1024;
+
+/// One layer's bytes: BC at block rate else 4 B/texel, ×4/3 with mips.
+fn layer_bytes(key: (Extent3d, TextureFormat, u32)) -> u64 {
+    let texels = u64::from(key.0.width) * u64::from(key.0.height);
+    let base = match key.1 {
+        TextureFormat::Bc1RgbaUnorm | TextureFormat::Bc1RgbaUnormSrgb => texels / 2,
+        TextureFormat::Bc2RgbaUnorm
+        | TextureFormat::Bc2RgbaUnormSrgb
+        | TextureFormat::Bc3RgbaUnorm
+        | TextureFormat::Bc3RgbaUnormSrgb => texels,
+        _ => texels * 4,
+    };
+    (if key.2 > 1 { base * 4 / 3 } else { base }).max(1)
+}
+
+/// The render-world pool: a texture id keeps its (class, layer) while a cached region holds it,
+/// and after, until a new texture needs the layer or the map clears.
 #[derive(bevy::prelude::Resource, Default)]
 pub(super) struct GxTexturePool {
     classes: Vec<GxPoolClass>,
@@ -34,7 +75,8 @@ pub(super) struct GxTexturePool {
 }
 
 impl GxTexturePool {
-    /// The pool slot for `id`, assigning one (and queueing its layer copy) on first sight.
+    /// The pool slot for `id`, assigning one (and queueing its layer copy) on first sight. Each
+    /// call holds the slot once; the caller gives it back with [`Self::release`].
     pub(super) fn assign(
         &mut self,
         id: AssetId<Image>,
@@ -42,6 +84,8 @@ impl GxTexturePool {
         render_device: &RenderDevice,
     ) -> (u16, u16) {
         if let Some(&slot) = self.assigned.get(&id) {
+            let class = &mut self.classes[usize::from(slot.0)];
+            class.refs[usize::from(slot.1)] += 1;
             return slot;
         }
         let sz = g.texture.size();
@@ -51,10 +95,28 @@ impl GxTexturePool {
             depth_or_array_layers: 1,
         };
         let key = (size, g.texture.format(), g.texture.mip_level_count());
-        let ci = self.class_with_room(key, render_device);
+        // Spare room in an open array first, then a layer no cached region uses any more
+        // (evicting its old texture), and only then a new sibling: a texture unloaded and loaded
+        // again comes back under a new id, so layers that are never given back fill the card
+        // over a long session on one map.
+        let spare = self
+            .classes
+            .iter()
+            .any(|c| (c.size, c.format, c.mips) == key && c.members < c.capacity);
+        let reused = if spare { None } else { self.pop_free(key) };
+        let (ci, layer) = match reused {
+            Some(slot) => slot,
+            None => {
+                let ci = self.class_with_room(key, render_device);
+                (ci, self.classes[ci].push_layer(0))
+            }
+        };
         let class = &mut self.classes[ci];
-        let layer = class.members;
-        class.members += 1;
+        let li = layer as usize;
+        if let Some(old) = class.owner[li].replace(id) {
+            self.assigned.remove(&old);
+        }
+        class.refs[li] += 1;
         class.pending.push((g.texture.clone(), layer));
         let slot = (
             u16::try_from(ci).expect("gx pool under u16 classes"),
@@ -62,6 +124,55 @@ impl GxTexturePool {
         );
         self.assigned.insert(id, slot);
         slot
+    }
+
+    /// Give back one hold on `slot` taken by [`Self::assign`]; at zero the layer becomes reusable.
+    pub(super) fn release(&mut self, slot: (u16, u16)) {
+        let Some(class) = self.classes.get_mut(usize::from(slot.0)) else {
+            return;
+        };
+        let li = usize::from(slot.1);
+        let Some(refs) = class.refs.get_mut(li) else {
+            return;
+        };
+        *refs = refs.saturating_sub(1);
+        if *refs == 0 && !class.in_free[li] {
+            class.in_free[li] = true;
+            class.free.push(u32::from(slot.1));
+        }
+    }
+
+    /// A free layer of `key` (count still zero), taken off its class's free list.
+    fn pop_free(&mut self, key: (Extent3d, TextureFormat, u32)) -> Option<(usize, u32)> {
+        for (ci, c) in self.classes.iter_mut().enumerate() {
+            if (c.size, c.format, c.mips) != key {
+                continue;
+            }
+            while let Some(layer) = c.free.pop() {
+                let li = layer as usize;
+                c.in_free[li] = false;
+                if c.refs[li] == 0 {
+                    return Some((ci, layer));
+                }
+            }
+        }
+        None
+    }
+
+    /// Layers in use and layers free (count zero), across all classes, for `WOW_GX_PERF`.
+    pub(super) fn layer_census(&self) -> (u64, u64) {
+        let mut used = 0;
+        let mut free = 0;
+        for c in &self.classes {
+            for &r in &c.refs {
+                if r == 0 {
+                    free += 1;
+                } else {
+                    used += 1;
+                }
+            }
+        }
+        (used, free)
     }
 
     /// The 1×1 white class untextured items bind: never sampled, but the bind group needs a view.
@@ -88,7 +199,8 @@ impl GxTexturePool {
         }
         let ci = self.class_with_room(key, render_device);
         let class = &mut self.classes[ci];
-        class.members = 1; // layer 0: white, written directly (no GpuImage source)
+        // layer 0: white, written directly (no GpuImage source); held for good, never reused.
+        class.push_layer(1);
         render_queue.write_texture(
             class.array.as_image_copy(),
             &[255, 255, 255, 255],
@@ -133,21 +245,13 @@ impl GxTexturePool {
             .max()
             .map_or(POOL_BASE_CAPACITY, |c| c.saturating_mul(4))
             .min(max_layers);
-        // `GX_VRAM`: the array at capacity, BC at block rate else 4 B/texel, ×4/3 with mips.
+        // No sibling larger than the byte cap (always at least one layer).
+        let per_layer = layer_bytes(key);
+        let fits = u32::try_from((POOL_CAP_BYTES / per_layer).max(1)).unwrap_or(u32::MAX);
+        let capacity = capacity.min(fits).max(1);
+        // `GX_VRAM`: the array at capacity.
         if super::gx_perf_enabled() {
-            let per_layer = match key.1 {
-                TextureFormat::Bc1RgbaUnorm | TextureFormat::Bc1RgbaUnormSrgb => {
-                    u64::from(key.0.width) * u64::from(key.0.height) / 2
-                }
-                TextureFormat::Bc2RgbaUnorm
-                | TextureFormat::Bc2RgbaUnormSrgb
-                | TextureFormat::Bc3RgbaUnorm
-                | TextureFormat::Bc3RgbaUnormSrgb => {
-                    u64::from(key.0.width) * u64::from(key.0.height)
-                }
-                _ => u64::from(key.0.width) * u64::from(key.0.height) * 4,
-            };
-            let bytes = per_layer * u64::from(capacity) * if key.2 > 1 { 4 } else { 3 } / 3;
+            let bytes = per_layer * u64::from(capacity);
             super::GX_VRAM.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         }
         let array = render_device.create_texture(&TextureDescriptor {
@@ -177,6 +281,10 @@ impl GxTexturePool {
             capacity,
             members: 0,
             pending: Vec::new(),
+            refs: Vec::new(),
+            owner: Vec::new(),
+            free: Vec::new(),
+            in_free: Vec::new(),
         });
         self.classes.len() - 1
     }
