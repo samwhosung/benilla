@@ -102,6 +102,9 @@ pub struct Table {
     pub(crate) array_block: Block,
 }
 
+/// Two cache lines, as the layout note on [`Table`] needs.
+const _: () = assert!(std::mem::size_of::<Table>() == 128);
+
 /// The result of a key lookup: where its slot is, if it has one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {

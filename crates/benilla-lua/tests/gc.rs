@@ -380,3 +380,41 @@ fn a_weak_keyed_tables_empty_string_key_survives_a_collection() {
         "true"
     );
 }
+
+#[test]
+fn a_metatables_index_follows_every_write_and_its_weak_clearing() {
+    let mut vm = benilla_lua::new_state();
+    // A metatable with no metatable of its own is written by `set`; one with a metatable by the
+    // fast path's overwrite of an existing slot. Each read follows the `__index` just written.
+    assert_eq!(
+        run(
+            &mut vm,
+            "local out = '' for _, mm in ipairs({false, true}) do \
+               local mt = {} if mm then setmetatable(mt, {}) end \
+               local t = setmetatable({}, mt) \
+               mt.__index = {k = 'a'} out = out .. t.k \
+               mt.__index = {k = 'b'} out = out .. t.k \
+               rawset(mt, '__index', {k = 'c'}) out = out .. t.k \
+               mt.__index = function() return 'f' end out = out .. t.k \
+               mt.__index = {k = 'd'} out = out .. t.k \
+               mt.__index = nil out = out .. tostring(t.k) \
+             end return out"
+        ),
+        "abcfdnilabcfdnil"
+    );
+    // A weak-valued metatable loses an `__index` table nothing else holds: the read finds no
+    // `__index`, never the table that took the freed one's handle.
+    run(
+        &mut vm,
+        "local mt = setmetatable({}, {__mode = 'v'}) mt.__index = {k = 'gone'} \
+         T = setmetatable({}, mt) Seen = T.k",
+    );
+    vm.full_gc();
+    assert_eq!(
+        run(
+            &mut vm,
+            "Keep = {} for i = 1, 2000 do Keep[i] = {k = 'reused'} end return Seen .. ',' .. tostring(T.k)"
+        ),
+        "gone,nil"
+    );
+}
