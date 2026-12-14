@@ -3432,14 +3432,20 @@ impl Vm {
                                     // down to `cb`, nil past those given; those then copy into
                                     // the variables. A body can read past its variables
                                     // (`Proto::clears`).
-                                    if !SLOW && nv == 2 {
-                                        // Normal `for k, v in pairs(t) do` with no `Proto::clears`
-                                        // active (`self.clear_below == 0`): write the two loop
-                                        // variables directly without touching scratch slots above.
+                                    // `for k, v in pairs(t)`, the steps below unrolled: a
+                                    // step leaves `k, v, k, v` from `cb`, the end three nils.
+                                    // The collector marks the whole frame, so each is written.
+                                    if nv == 2 {
+                                        let max = maxstack!();
                                         match step {
                                             Some((k, v)) => {
                                                 r!(ctl) = k;
                                                 r!(ctl + 1) = v;
+                                                for (i, x) in [k, v, k, v].into_iter().enumerate() {
+                                                    if cb + i < max {
+                                                        r!(cb + i) = x;
+                                                    }
+                                                }
                                                 // SAFETY: a `TForLoop` is always followed by its `Jmp`.
                                                 let Op::Jmp(back) = (unsafe { *ip }) else {
                                                     unreachable!()
@@ -3447,6 +3453,11 @@ impl Vm {
                                                 jump!(1 + back);
                                             }
                                             None => {
+                                                for i in 0..3 {
+                                                    if cb + i < max {
+                                                        r!(cb + i) = Value::Nil;
+                                                    }
+                                                }
                                                 r!(ctl) = Value::Nil;
                                                 r!(ctl + 1) = Value::Nil;
                                                 skip!(1);

@@ -418,3 +418,21 @@ fn a_metatables_index_follows_every_write_and_its_weak_clearing() {
         "gone,nil"
     );
 }
+
+#[test]
+fn a_pairs_step_overwrites_the_registers_above_its_variables() {
+    let mut vm = benilla_lua::new_state();
+    vm.gc_stress = true;
+    // `x6` sits in the register a step of the loop below writes `v` into, above `k` and `v`:
+    // once the first step runs, nothing holds its table, and the body's collection takes it.
+    assert_eq!(
+        run(
+            &mut vm,
+            "local wk = setmetatable({}, {__mode = 'k'}) local t = {a = 1} \
+             do local x1, x2, x3, x4, x5, x6 = 1, 2, 3, 4, 5, {} wk[x6] = true end \
+             for k, v in pairs(t) do local y = {} end \
+             return tostring(next(wk) == nil)"
+        ),
+        "true"
+    );
+}
