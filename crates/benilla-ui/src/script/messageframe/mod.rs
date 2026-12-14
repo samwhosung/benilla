@@ -332,9 +332,7 @@ pub(crate) fn ensure_font_region_in(
         crate::order::DrawLayer::Overlay,
         0,
     )?;
-    if let Some(r) = model.arena.region_mut(rh) {
-        r.detached = true;
-    }
+    model.arena.detach_region(rh);
     if let Some(slot) = model
         .arena
         .frame_mut(fh)

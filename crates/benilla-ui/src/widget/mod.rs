@@ -55,9 +55,6 @@ struct Slot<T> {
 struct Arena<T> {
     slots: Vec<Slot<T>>,
     free: Vec<u32>,
-    /// Bumped by every access that can change a value or the set: an equal count since a read
-    /// means nothing changed in between.
-    mutations: u64,
 }
 
 impl<T> Arena<T> {
@@ -65,12 +62,10 @@ impl<T> Arena<T> {
         Arena {
             slots: Vec::new(),
             free: Vec::new(),
-            mutations: 0,
         }
     }
 
     fn insert(&mut self, value: T) -> (u32, u32) {
-        self.mutations = self.mutations.wrapping_add(1);
         if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.value = Some(value);
@@ -86,7 +81,6 @@ impl<T> Arena<T> {
     }
 
     fn remove(&mut self, index: u32, generation: u32) -> Option<T> {
-        self.mutations = self.mutations.wrapping_add(1);
         let slot = self.slots.get_mut(index as usize)?;
         if slot.generation != generation {
             return None;
@@ -108,7 +102,6 @@ impl<T> Arena<T> {
     }
 
     fn get_mut(&mut self, index: u32, generation: u32) -> Option<&mut T> {
-        self.mutations = self.mutations.wrapping_add(1);
         let slot = self.slots.get_mut(index as usize)?;
         if slot.generation != generation {
             return None;
@@ -124,7 +117,6 @@ impl<T> Arena<T> {
     }
 
     fn iter_mut(&mut self) -> impl Iterator<Item = (u32, u32, &mut T)> + '_ {
-        self.mutations = self.mutations.wrapping_add(1);
         self.slots
             .iter_mut()
             .enumerate()
@@ -354,6 +346,8 @@ pub struct WidgetArena {
     link_log: Option<Vec<FrameHandle>>,
     /// The draw list's fingerprint cache ([`crate::order::traversal`]).
     pub(crate) order_cache: crate::order::OrderCache,
+    /// How many times something the draw or pick order reads has changed ([`Self::order_changed`]).
+    order_mutations: u64,
     /// The live model panes, so the host's passes over them (the paint list, the implicit rects)
     /// skip the rest of the arena. Added at creation, as kinds never change; `destroy` removes its
     /// own.
@@ -412,6 +406,7 @@ impl WidgetArena {
             renumbers: 0,
             link_log: None,
             order_cache: Default::default(),
+            order_mutations: 0,
             model_kinds: Vec::new(),
             walked_kinds: Vec::new(),
             tooltip_kinds: Vec::new(),
@@ -462,10 +457,40 @@ impl WidgetArena {
         self.regions.get_mut(h.index, h.generation)
     }
 
-    /// How many times the frames could have changed: any frame borrowed mutably, created or
-    /// destroyed. An equal count since a read means every frame is as that read saw it.
-    pub(crate) fn frame_mutations(&self) -> u64 {
-        self.frames.mutations
+    /// How many times something [`crate::order::traversal`] or [`crate::order::pick_order`]
+    /// reads could have changed: a frame or region created or destroyed, a link stamp, a
+    /// visibility, strata or level, a parent, a scroll flag or child, a region's owner, layer,
+    /// declaration seq or detach, a mouse stamp. An equal count since a walk means the walk would
+    /// give the same list. Other frame and region edits (alpha, text, rects) leave it alone.
+    pub(crate) fn order_mutations(&self) -> u64 {
+        self.order_mutations
+    }
+
+    /// Note a change to something the draw or pick order reads. Every write to those fields goes
+    /// through a mutator that calls this; a debug build checks the cached lists against a fresh
+    /// walk, so a write that skips it fails the tests.
+    pub(crate) fn order_changed(&mut self) {
+        self.order_mutations = self.order_mutations.wrapping_add(1);
+    }
+
+    /// Set a region's draw layer (`SetDrawLayer`); whether it changed.
+    pub(crate) fn set_region_draw_layer(&mut self, rh: RegionHandle, layer: DrawLayer) -> bool {
+        let changed = self
+            .region_mut(rh)
+            .is_some_and(|r| std::mem::replace(&mut r.draw_layer, layer) != layer);
+        if changed {
+            self.order_changed();
+        }
+        changed
+    }
+
+    /// Take a region out of every draw layer until it is re-parented.
+    pub(crate) fn detach_region(&mut self, rh: RegionHandle) {
+        if let Some(r) = self.region_mut(rh) {
+            if !std::mem::replace(&mut r.detached, true) {
+                self.order_changed();
+            }
+        }
     }
 
     /// Every live frame, in arena order, not draw order.
@@ -477,6 +502,8 @@ impl WidgetArena {
 
     /// Every live frame, mutably, for [`Frame::kind_state`].
     pub fn iter_frames_mut(&mut self) -> impl Iterator<Item = (FrameHandle, &mut Frame)> + '_ {
+        // A bulk borrow could touch anything.
+        self.order_changed();
         self.frames
             .iter_mut()
             .map(|(index, generation, f)| (FrameHandle { index, generation }, f))
@@ -518,6 +545,7 @@ impl WidgetArena {
         if let Some((strata, level)) = linked {
             self.link_bound(strata, level);
         }
+        self.order_changed();
     }
 
     /// A visible frame linked into `strata` at `level`: the stratum's bound grows to one above it
@@ -721,6 +749,7 @@ impl WidgetArena {
         if matches!(kind, FrameKind::Minimap) {
             self.minimap_kinds.push(handle);
         }
+        self.order_changed();
         handle
     }
 
@@ -778,6 +807,7 @@ impl WidgetArena {
             }
         }
         self.frames.remove(h.index, h.generation);
+        self.order_changed();
     }
 
     pub fn create_region(
@@ -831,6 +861,8 @@ impl WidgetArena {
         let f = self.frame_mut(owner)?;
         let d = f.next_decl;
         f.next_decl += 1;
+        // Every caller gives a region this seq: a new one, a re-registered one, a moved one.
+        self.order_changed();
         Some(d)
     }
 
@@ -862,6 +894,7 @@ impl WidgetArena {
                 f.title_region = None;
             }
         }
+        self.order_changed();
         self.regions.remove(h.index, h.generation).is_some()
     }
 }

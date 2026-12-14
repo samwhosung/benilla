@@ -63,6 +63,7 @@ impl WidgetArena {
                 if let KindState::Model(m) = &mut f.kind_state {
                     m.release_on_hide();
                 }
+                self.order_changed();
                 true
             }
             _ => false,
@@ -133,6 +134,7 @@ impl WidgetArena {
             }
             None => return,
         };
+        self.order_changed();
         if visible {
             self.resequence_to_tail(h);
         }
@@ -157,6 +159,7 @@ impl WidgetArena {
             }
             None => return,
         };
+        self.order_changed();
         // Only a visible frame relinks (`0x76a541`); a hidden one is in no bucket.
         if self.frame(h).is_some_and(|f| f.effective_visible) {
             self.resequence_to_tail(h);
@@ -354,6 +357,7 @@ impl WidgetArena {
         if let Some(np) = new_parent {
             self.frame_mut(np).unwrap().children.push(h);
         }
+        self.order_changed();
 
         let (pstrata, plevel) = match new_parent {
             Some(np) => {
@@ -387,6 +391,7 @@ impl WidgetArena {
             return None;
         };
         let old = std::mem::replace(&mut s.child, child);
+        self.order_changed();
         if let Some(old) = old {
             self.set_scroll_flags(old, false, Some(false));
         }
@@ -414,6 +419,7 @@ impl WidgetArena {
                 stack.extend_from_slice(&cf.children);
             }
         }
+        self.order_changed();
     }
 
     /// `SetParent` whole, for a caller with no handler to fire: the frames that lost visibility,
@@ -463,9 +469,7 @@ impl WidgetArena {
             }
         }
         let Some(new_owner) = new_owner else {
-            if let Some(r) = self.region_mut(rh) {
-                r.detached = true;
-            }
+            self.detach_region(rh);
             return true;
         };
         if let Some(of) = self.frame_mut(old_owner) {
@@ -499,6 +503,9 @@ impl WidgetArena {
             }
         }
         self.next_kb_stamp += u64::from(joined);
+        if joined {
+            self.order_changed();
+        }
     }
 
     /// `EnableKeyboard` (`0x776ec0`): the char and key bits the key walks filter on, both.

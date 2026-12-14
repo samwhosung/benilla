@@ -325,11 +325,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             };
             let mut model = lua.app_data_mut::<Model>().expect("model");
             let drew = model.region_draws(rh);
-            let relayered = model
-                .arena
-                .region_mut(rh)
-                .map(|r| std::mem::replace(&mut r.draw_layer, dl) != dl)
-                .unwrap_or(false);
+            let relayered = model.arena.set_region_draw_layer(rh, dl);
             model.note_region_registered(rh, drew, relayered);
             Ok(())
         })?,
