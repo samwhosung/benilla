@@ -453,12 +453,23 @@ impl<T: super::key_anim::Lerp + PartialEq> ChannelTrack<T> {
             .map_or((0, last), |&(lo, hi)| (lo as usize, hi as usize));
         let at = |t| super::key_anim::sample_window(&self.keys, self.step, lo, hi, t);
         let rebase = |ts: u32| (ts.saturating_sub(start)) as f32 / 1000.0;
-        let in_band: Vec<(u32, T)> = self
+        let mut in_band: Vec<(u32, T)> = self
             .keys
             .iter()
             .copied()
             .filter(|&(ts, _)| ts >= start && ts <= end)
             .collect();
+        // Keys that share a timestamp read as the run's last one: the reference takes the last
+        // window key at or before `t` (`0x713d50`). Kept apart, Bevy's curve refuses the
+        // duplicate time and the bone falls back to its bind pose, though the reference holds
+        // the value (a one-frame constant track authors both keys at one time).
+        in_band.dedup_by(|later, earlier| {
+            let same = later.0 == earlier.0;
+            if same {
+                *earlier = *later;
+            }
+            same
+        });
         let Some(&(first_ms, first_v)) = in_band.first() else {
             // An empty band holds the window's value; two keys only when the bracket lerp moves.
             let head = match at(start) {
@@ -792,6 +803,31 @@ pub fn parse_m2_global_sequence_bones(b: &[u8]) -> Vec<GlobalSeqBone> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-frame constant track authors two keys at one time (a helm's translation, both at
+    /// 3333 ms): the band holds one key, the run's last as the reference samples it
+    /// (`0x713d50`), not two that a curve refuses and drops to the bind pose.
+    #[test]
+    fn same_time_keys_hold_the_runs_last_value() {
+        let track = ChannelTrack {
+            step: false,
+            gseq: 0xffff,
+            ranges: vec![(0, 1)],
+            keys: vec![(3333, [0.01, 0.0, -0.195]), (3333, [0.02, 0.0, -0.195])],
+        };
+        assert_eq!(track.band(0, 3333, 6666), vec![(0.0, [0.02, 0.0, -0.195])]);
+        // A later key still follows the run.
+        let track = ChannelTrack {
+            step: false,
+            gseq: 0xffff,
+            ranges: vec![(0, 2)],
+            keys: vec![(0, [0.0; 3]), (0, [1.0, 0.0, 0.0]), (1000, [2.0, 0.0, 0.0])],
+        };
+        assert_eq!(
+            track.band(0, 0, 1000),
+            vec![(0.0, [1.0, 0.0, 0.0]), (1.0, [2.0, 0.0, 0.0])]
+        );
+    }
 
     #[test]
     fn hostile_event_and_key_counts_reserve_only_what_the_file_holds() {
