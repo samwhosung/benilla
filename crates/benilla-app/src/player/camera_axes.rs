@@ -159,7 +159,8 @@ pub(super) fn tick(
     }
     let yaw = look.yaw_speed.to_radians() * (at(ViewAxis::Right) - at(ViewAxis::Left));
     if !rig.follow.move_target(yaw) {
-        cam.yaw += yaw;
+        // Wrapped, as the axes wrap the yaw into 0 to 2π (`0x5112d0`).
+        cam.yaw = crate::creature_anim::wrap_pi(cam.yaw + yaw);
     }
     let pitch = (look.pitch_speed * PITCH_RATE_SCALE).to_radians()
         * (at(ViewAxis::Down) - at(ViewAxis::Up));
@@ -208,7 +209,8 @@ mod tests {
     fn each_axis_moves_at_its_cvar_speed() {
         let (mut r, mut c) = (rig(10.0), cam());
         run(&mut r, &mut c, &[(ViewAxis::Right, true)], 11, 0.1);
-        assert!((c.yaw - 180f32.to_radians()).abs() < 1e-4, "{}", c.yaw);
+        let wrap = crate::creature_anim::wrap_pi;
+        assert!(wrap(c.yaw - 180f32.to_radians()).abs() < 1e-4, "{}", c.yaw);
 
         let (mut r, mut c) = (rig(10.0), cam());
         run(&mut r, &mut c, &[(ViewAxis::Down, true)], 11, 0.1);
@@ -221,6 +223,16 @@ mod tests {
             r.distance, r.target_distance,
             "the live distance moves with it"
         );
+    }
+
+    /// The axes wrap the yaw into one turn (`0x5112d0`): an hour of turning keeps it there, so
+    /// the body's chase of it never loses its resolution.
+    #[test]
+    fn a_long_turn_keeps_the_yaw_inside_one_turn() {
+        let (mut r, mut c) = (rig(10.0), cam());
+        run(&mut r, &mut c, &[(ViewAxis::Right, true)], 3600 * 10, 0.1);
+        let pi = std::f32::consts::PI;
+        assert!(c.yaw > -pi && c.yaw <= pi, "{}", c.yaw);
     }
 
     /// Any running axis sets mode bit 6 (`0x51131e`); with none running the tick never comes
