@@ -293,7 +293,11 @@ impl Table {
     }
 
     /// `hashmod`: modulo an odd number, for numbers and pointers.
+    #[inline(always)]
     fn hashmod(&self, h: u32) -> usize {
+        if self.lsizenode <= 1 {
+            return 0;
+        }
         (h % (((self.sizenode() - 1) as u32) | 1)) as usize
     }
 
@@ -457,6 +461,19 @@ impl Table {
                     i = n.next as usize;
                 }
             }
+            V::Table(r) => {
+                let mut i = self.hashmod(r.0);
+                loop {
+                    let n = &self.node[i];
+                    if n.key == *key {
+                        return n.val;
+                    }
+                    if n.next < 0 {
+                        return Value::Nil;
+                    }
+                    i = n.next as usize;
+                }
+            }
             _ => {}
         }
         self.get(*key)
@@ -511,6 +528,50 @@ impl Table {
         };
         *self.slot_mut(s) = val;
         Ok(())
+    }
+
+    /// `luaH_set` for a key known to be a string: walks the hash chain directly without array-index
+    /// or nil/NaN checks.
+    #[inline(always)]
+    pub fn set_str(&mut self, key: Value, val: Value) -> Result<(), KeyError> {
+        debug_assert!(matches!(key.unpack(), V::Str(_)));
+        self.flags = 0;
+        self.index_table.set(NO_INDEX_TABLE);
+        let mut i = key.str_hash_bits() as usize & (self.node.len() - 1);
+        loop {
+            let n = &mut self.node[i];
+            if n.key == key {
+                if !n.dead {
+                    n.val = val;
+                    return Ok(());
+                }
+                break;
+            }
+            if n.next < 0 {
+                break;
+            }
+            i = n.next as usize;
+        }
+        let s = self.newkey(key)?;
+        *self.slot_mut(s) = val;
+        Ok(())
+    }
+
+    /// Find an existing live hash slot for a key known to be a string.
+    #[inline(always)]
+    pub fn find_str(&self, key: Value) -> Option<usize> {
+        debug_assert!(matches!(key.unpack(), V::Str(_)));
+        let mut i = key.str_hash_bits() as usize & (self.node.len() - 1);
+        loop {
+            let n = &self.node[i];
+            if n.key == key {
+                return (!n.dead).then_some(i);
+            }
+            if n.next < 0 {
+                return None;
+            }
+            i = n.next as usize;
+        }
     }
 
     /// `luaH_set`: the slot for `key`, made if absent. 5.0 makes a key even to store `nil`. A
