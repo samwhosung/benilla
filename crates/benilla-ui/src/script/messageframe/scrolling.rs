@@ -15,8 +15,6 @@ use crate::widget::{KindState, ScrollingMessageState, Viewport};
 pub(crate) const REG_SCROLLINGMESSAGEFRAME_METHODS: &str =
     "__benilla_scrollingmessageframe_methods";
 
-/// Run `f` over a ScrollingMessageFrame's state under one short borrow; any other frame, reachable
-/// only through a misapplied method table, is an error.
 /// The message frame state of frame `h`, read-only, for a [`getter`].
 fn smf_of(model: &Model, h: crate::widget::FrameHandle) -> mlua::Result<&ScrollingMessageState> {
     match model.arena.frame(h).map(|f| &f.kind_state) {
@@ -26,6 +24,8 @@ fn smf_of(model: &Model, h: crate::widget::FrameHandle) -> mlua::Result<&Scrolli
     }
 }
 
+/// Run `f` over a ScrollingMessageFrame's state under one short borrow; any other frame, reachable
+/// only through a misapplied method table, is an error.
 fn with_smf<T>(
     lua: &Lua,
     this: &Table,

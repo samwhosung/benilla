@@ -442,6 +442,33 @@ fn an_on_update_error_reaches_the_handler_with_its_this_and_arg1() {
     );
 }
 
+/// The handler an `OnUpdate` error reaches is the one set when it errs, not the one set at the
+/// first tick, and a script swapped or cleared between ticks is the one that runs.
+#[test]
+fn an_on_update_follows_a_later_handler_and_script() {
+    let mut s = crate::script::UiScript::new().unwrap();
+    s.set_screen_size(1024.0, 768.0);
+    s.run(
+        "heard = {} ticks = 0 \
+         seterrorhandler(function(m) table.insert(heard, 'first ' .. m) end) \
+         local f = CreateFrame('Frame', 'Ticker') \
+         f:SetScript('OnUpdate', function() ticks = ticks + 1 end)",
+    )
+    .unwrap();
+    s.tick(0.1);
+    s.run(
+        "seterrorhandler(function(m) table.insert(heard, 'second ' .. m) end) \
+         Ticker:SetScript('OnUpdate', function() error('late fault', 0) end)",
+    )
+    .unwrap();
+    s.tick(0.1);
+    s.run("Ticker:SetScript('OnUpdate', nil)").unwrap();
+    s.tick(0.1);
+    assert_eq!(s.eval::<u32>("return ticks").unwrap(), 1);
+    let heard: Vec<String> = s.eval("return heard").unwrap();
+    assert_eq!(heard, ["second late fault"]);
+}
+
 /// A file chunk runs under the error function too (`0x704ae0`, `0x704b68`): the handler hears
 /// its error inside the run, with the file's frame on the stack. A file that fails to compile
 /// goes to the error function directly (`0x704b42`), before the run answers its error.

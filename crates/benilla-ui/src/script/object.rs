@@ -77,13 +77,17 @@ where
     F: Fn(&Model, FrameHandle) -> mlua::Result<R> + 'static,
 {
     let method = lua.create_function(move |lua, this: mlua::Receiver| {
-        let model = lua.app_data_ref::<Model>().expect("model app_data");
-        let id = match this {
+        let p = match this {
             mlua::Receiver::NotTable => return Err(mlua::Error::runtime(ERR_NON_TABLE)),
             mlua::Receiver::NoObject => return Err(mlua::Error::runtime(ERR_NO_OBJECT)),
-            mlua::Receiver::Object(p) if class.admits(&model, p as u32) => p as u32,
-            mlua::Receiver::Object(_) => return Err(mlua::Error::runtime(ERR_WRONG_TYPE)),
+            mlua::Receiver::Object(p) => p as u32,
         };
+        // Borrowed only once the receiver is an object, as the guard borrows it for the class test.
+        let model = lua.app_data_ref::<Model>().expect("model app_data");
+        if !class.admits(&model, p) {
+            return Err(mlua::Error::runtime(ERR_WRONG_TYPE));
+        }
+        let id = p;
         // Every class a getter is built for admits frames alone, so the lookup holds.
         let h = model
             .id_to_frame

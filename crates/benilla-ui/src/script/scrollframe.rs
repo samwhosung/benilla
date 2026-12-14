@@ -299,7 +299,6 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// The screen-scale cells the range getters convert through (`0x7916f0`, `0x7917d0`).
 /// The scroll state of frame `h`, read-only, for a [`getter`].
 fn scroll_of(model: &Model, h: crate::widget::FrameHandle) -> mlua::Result<&ScrollFrameState> {
     match model.arena.frame(h).map(|f| &f.kind_state) {
@@ -309,6 +308,7 @@ fn scroll_of(model: &Model, h: crate::widget::FrameHandle) -> mlua::Result<&Scro
     }
 }
 
+/// The screen-scale cells the range getters convert through (`0x7916f0`, `0x7917d0`).
 fn script_units(lua: &Lua) -> crate::layout::LayoutUnits {
     lua.app_data_ref::<Model>()
         .expect("model app_data")
