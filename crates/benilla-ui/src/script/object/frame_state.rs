@@ -11,7 +11,7 @@ use crate::order::{DrawLayer, Strata};
 use crate::script::{visibility, Backdrop, Insets, Model};
 use crate::widget::FrameKind;
 
-use super::{draw_layer_from_str, frame_handle_of, frame_wrapper, strata_from_str};
+use super::{draw_layer_from_str, frame_handle_of, frame_wrapper, getter, strata_from_str, Class};
 
 /// `Usage: %s:SetBackdrop(…)` (`0x8798a8`), the line after the receiver's name.
 const SET_BACKDROP_USAGE: &str =
@@ -32,9 +32,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "IsShown",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        getter(lua, Class::Frame, |model, h| {
             Ok(crate::script::binding_abi::flag(
                 model.arena.frame(h).map(|f| f.shown).unwrap_or(false),
             ))
@@ -42,9 +40,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "IsVisible",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        getter(lua, Class::Frame, |model, h| {
             Ok(crate::script::binding_abi::flag(
                 model
                     .arena
@@ -71,9 +67,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // `Usage: %s:SetID(ID)` (`0x87976c`, `0x77540b`).
     m.set(
         "GetID",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        getter(lua, Class::Frame, |model, h| {
             Ok(model.arena.frame(h).map(|f| f.wow_id).unwrap_or(0))
         })?,
     )?;
@@ -315,9 +309,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetFrameStrata",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        getter(lua, Class::Frame, |model, h| {
             let s = model.arena.frame(h).map(|f| f.strata).unwrap_or_default();
             Ok(strata_name(s).to_string())
         })?,
@@ -354,9 +346,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetFrameLevel",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        getter(lua, Class::Frame, |model, h| {
             Ok(i64::from(
                 model.arena.frame(h).map(|f| f.level).unwrap_or(0),
             ))
@@ -386,9 +376,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetScale",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        getter(lua, Class::Frame, |model, h| {
             Ok(model.arena.frame(h).map(|f| f.scale).unwrap_or(1.0))
         })?,
     )?;
@@ -410,9 +398,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetAlpha",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        getter(lua, Class::Frame, |model, h| {
             Ok(model
                 .arena
                 .frame(h)
@@ -547,9 +533,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "IsMouseEnabled",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        getter(lua, Class::Frame, |model, h| {
             Ok(crate::script::binding_abi::flag(
                 model.arena.is_mouse_enabled(h),
             ))
@@ -571,9 +555,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "IsKeyboardEnabled",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        getter(lua, Class::Frame, |model, h| {
             Ok(crate::script::binding_abi::flag(
                 model.arena.is_keyboard_enabled(h),
             ))

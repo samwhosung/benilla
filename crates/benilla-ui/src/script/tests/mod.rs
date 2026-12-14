@@ -33,6 +33,7 @@ mod font_object;
 mod frame_api;
 mod frame_state;
 mod generic_for;
+mod getter_prologue;
 mod glue_surface;
 mod gm_ticket;
 mod handler_prof;

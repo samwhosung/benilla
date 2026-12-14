@@ -7,7 +7,7 @@
 use mlua::{Lua, MultiValue, Table, Value};
 
 use super::{channel, is_number};
-use crate::script::object::frame_handle_of;
+use crate::script::object::{frame_handle_of, getter, Class};
 use crate::script::{Model, UiScript};
 use crate::widget::{KindState, ScrollingMessageState, Viewport};
 
@@ -17,6 +17,15 @@ pub(crate) const REG_SCROLLINGMESSAGEFRAME_METHODS: &str =
 
 /// Run `f` over a ScrollingMessageFrame's state under one short borrow; any other frame, reachable
 /// only through a misapplied method table, is an error.
+/// The message frame state of frame `h`, read-only, for a [`getter`].
+fn smf_of(model: &Model, h: crate::widget::FrameHandle) -> mlua::Result<&ScrollingMessageState> {
+    match model.arena.frame(h).map(|f| &f.kind_state) {
+        Some(KindState::ScrollingMessage(smf)) => Ok(smf),
+        Some(_) => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+        None => Err(mlua::Error::runtime("stale frame handle")),
+    }
+}
+
 fn with_smf<T>(
     lua: &Lua,
     this: &Table,
@@ -200,34 +209,50 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // (`0x7931b5`); AtBottom (`0x7931f0`) the same off `+0x354` (`0x793275`).
     m.set(
         "AtTop",
-        lua.create_function(|lua, this: Table| {
-            with_smf(lua, &this, |smf| {
-                crate::script::binding_abi::flag(smf.at_top)
-            })
-        })?,
+        getter(
+            lua,
+            Class::FrameKind(REG_SCROLLINGMESSAGEFRAME_METHODS),
+            |model, h| {
+                let smf = smf_of(model, h)?;
+                Ok(crate::script::binding_abi::flag(smf.at_top))
+            },
+        )?,
     )?;
     m.set(
         "AtBottom",
-        lua.create_function(|lua, this: Table| {
-            with_smf(lua, &this, |smf| {
-                crate::script::binding_abi::flag(smf.at_bottom)
-            })
-        })?,
+        getter(
+            lua,
+            Class::FrameKind(REG_SCROLLINGMESSAGEFRAME_METHODS),
+            |model, h| {
+                let smf = smf_of(model, h)?;
+                Ok(crate::script::binding_abi::flag(smf.at_bottom))
+            },
+        )?,
     )?;
     // The line-position reads push one number each: GetCurrentLine the write position, −1 when
     // empty (`0x7937bf`); GetCurrentScroll `0x788ac0` (`0x7936f3`); GetNumLinesDisplayed the
     // cached lines shown (`0x79362f`).
     m.set(
         "GetCurrentLine",
-        lua.create_function(|lua, this: Table| {
-            with_smf(lua, &this, |smf| f64::from(smf.write_pos))
-        })?,
+        getter(
+            lua,
+            Class::FrameKind(REG_SCROLLINGMESSAGEFRAME_METHODS),
+            |model, h| {
+                let smf = smf_of(model, h)?;
+                Ok(f64::from(smf.write_pos))
+            },
+        )?,
     )?;
     m.set(
         "GetCurrentScroll",
-        lua.create_function(|lua, this: Table| {
-            with_smf(lua, &this, |smf| f64::from(smf.current_scroll()))
-        })?,
+        getter(
+            lua,
+            Class::FrameKind(REG_SCROLLINGMESSAGEFRAME_METHODS),
+            |model, h| {
+                let smf = smf_of(model, h)?;
+                Ok(f64::from(smf.current_scroll()))
+            },
+        )?,
     )?;
     m.set(
         "GetNumLinesDisplayed",

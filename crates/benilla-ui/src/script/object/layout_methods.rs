@@ -11,7 +11,7 @@ use super::anchor_args::{
     get_point_index, get_point_values, parse_set_all_points, parse_set_point, resolve_rel_target,
     UNNAMED,
 };
-use super::{frame_handle_of, frame_parent_token_base, frame_wrapper};
+use super::{frame_handle_of, frame_parent_token_base, frame_wrapper, getter, Class};
 
 /// The receiver's name for the error strings and its `$parent` base, read under one short `Model`
 /// borrow that ends before the ladder's `_G` read.
@@ -202,10 +202,8 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // frame outside `UIParent` does not carry it.
     m.set(
         "GetEffectiveScale",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
-            Ok(f64::from(eff_scale(&model, h)))
+        getter(lua, Class::Frame, |model, h| {
+            Ok(f64::from(eff_scale(model, h)))
         })?,
     )?;
 

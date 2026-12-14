@@ -8,7 +8,7 @@
 
 use std::ffi::c_void;
 
-use mlua::{LightUserData, Lua, MultiValue, ObjectLike, Table, Value};
+use mlua::{Function, LightUserData, Lua, MultiValue, ObjectLike, Table, Value};
 
 use super::binding_abi::optional_string;
 use super::glue::VmKind;
@@ -66,10 +66,47 @@ pub(super) fn frame_handle_of(lua: &Lua, this: &Table) -> mlua::Result<FrameHand
         .ok_or_else(|| mlua::Error::runtime(ERR_WRONG_TYPE))
 }
 
+/// A frame getter that runs the member prologue itself, in the one host call: the receiver read
+/// in place ([`mlua::Receiver`], no handle made for it), the three prologue lines in order, then
+/// `f` on the receiver's frame under a model borrow that holds the app data's `Rc`. For a method
+/// that only reads the model: the borrow is held across `f`, so `f` reaches no Lua.
+/// [`guard_receivers`] leaves the function as it is ([`OwnPrologue`]).
+pub(super) fn getter<R, F>(lua: &Lua, class: Class, f: F) -> mlua::Result<Function>
+where
+    R: mlua::IntoLuaMulti,
+    F: Fn(&Model, FrameHandle) -> mlua::Result<R> + 'static,
+{
+    let method = lua.create_function(move |lua, this: mlua::Receiver| {
+        let model = lua.app_data_ref::<Model>().expect("model app_data");
+        let id = match this {
+            mlua::Receiver::NotTable => return Err(mlua::Error::runtime(ERR_NON_TABLE)),
+            mlua::Receiver::NoObject => return Err(mlua::Error::runtime(ERR_NO_OBJECT)),
+            mlua::Receiver::Object(p) if class.admits(&model, p as u32) => p as u32,
+            mlua::Receiver::Object(_) => return Err(mlua::Error::runtime(ERR_WRONG_TYPE)),
+        };
+        // Every class a getter is built for admits frames alone, so the lookup holds.
+        let h = model
+            .id_to_frame
+            .get(&id)
+            .copied()
+            .ok_or_else(|| mlua::Error::runtime(ERR_WRONG_TYPE))?;
+        f(&model, h)
+    })?;
+    let mut own = lua.remove_app_data::<OwnPrologue>().unwrap_or_default();
+    own.0.push(Value::Function(method.clone()));
+    lua.set_app_data(own);
+    Ok(method)
+}
+
+/// The methods [`getter`] built, which open with the member prologue already: [`guard_receivers`]
+/// takes the list and wraps none of them a second time.
+#[derive(Default)]
+struct OwnPrologue(Vec<Value>);
+
 /// The class a method table's methods test their receiver against, the type id the reference's
 /// prologue hands the object's `IsA` slot (`call [eax+0x10]`, `0x775894`).
 #[derive(Clone, Copy)]
-enum Class {
+pub(super) enum Class {
     /// Any frame: the `Frame` table (`[0xcf0c10]`).
     Frame,
     /// A frame whose kind's method chain reaches this table ([`kind_method_registries`]): a
@@ -156,6 +193,7 @@ pub(super) fn guard_receivers(lua: &Lua) -> mlua::Result<()> {
             }
         }
     }
+    let own = lua.remove_app_data::<OwnPrologue>().unwrap_or_default().0;
     let region: Table = lua.named_registry_value(super::REG_REGION_METHODS)?;
     let shared: Vec<Value> = super::REGION_MAP_METHODS
         .iter()
@@ -169,7 +207,7 @@ pub(super) fn guard_receivers(lua: &Lua) -> mlua::Result<()> {
             .pairs::<Value, Value>()
             .collect::<mlua::Result<_>>()?;
         for (name, method) in entries {
-            if shared.contains(&method) {
+            if shared.contains(&method) || own.contains(&method) {
                 continue;
             }
             if let Value::String(n) = &name {
