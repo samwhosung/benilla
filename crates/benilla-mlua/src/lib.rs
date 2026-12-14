@@ -761,15 +761,7 @@ impl Lua {
             }
         };
         let host: HostFn = Rc::new(move |vm: &mut Vm, nargs: usize| {
-            let receiver = match vm.args(nargs).first().map(|v| v.unpack()) {
-                Some(V::Table(t)) => {
-                    match vm.heap.table(t).get(benilla_lua::Value::Num(0.0)).unpack() {
-                        V::Light(p) => Receiver::Object(p),
-                        _ => Receiver::NoObject,
-                    }
-                }
-                _ => Receiver::NotTable,
-            };
+            let receiver = Receiver::of_raw(vm, vm.args(nargs).first().copied());
             let lua = Lua::of_vm(vm);
             in_callback(&lua, vm, || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1040,12 +1032,25 @@ impl Lua {
     ) -> Result<()> {
         let f = self.unref(&func.0);
         let h = handler.map(|h| self.unref(&h.0));
-        let sets: Vec<(benilla_lua::value::StrRef, benilla_lua::Value)> = globals
-            .iter()
-            .map(|(name, v)| (self.vm().heap.intern(name.as_bytes()), self.unwrap(v)))
-            .collect();
+        let set =
+            |(name, v): &(&str, Value)| (self.vm().heap.intern(name.as_bytes()), self.unwrap(v));
+        // A handler's globals are `this` and a few `argN`: they go on the stack, not the heap.
+        let mut few = [(
+            benilla_lua::value::StrRef { id: 0, hash: 0 },
+            benilla_lua::Value::Nil,
+        ); 8];
+        let many: Vec<_>;
+        let sets = if globals.len() <= few.len() {
+            for (slot, g) in few.iter_mut().zip(globals) {
+                *slot = set(g);
+            }
+            &few[..globals.len()]
+        } else {
+            many = globals.iter().map(set).collect();
+            &many[..]
+        };
         self.vm()
-            .call_with_globals(f, &sets, h)
+            .call_with_globals(f, sets, h)
             .map_err(|e| self.error_from(e))
     }
 
@@ -1169,6 +1174,35 @@ pub enum Receiver {
     NoObject,
     /// The light userdata at `[0]`, as its address.
     Object(usize),
+}
+
+impl Receiver {
+    /// Argument 1 as the prologue reads it: `lua_type`, then `lua_rawgeti(1, 0)` and
+    /// `lua_touserdata`, raw, with no metamethod and no handle made.
+    fn of_raw(vm: &Vm, arg: Option<benilla_lua::Value>) -> Receiver {
+        match arg.map(|v| v.unpack()) {
+            Some(V::Table(t)) => {
+                match vm.heap.table(t).get(benilla_lua::Value::Num(0.0)).unpack() {
+                    V::Light(p) => Receiver::Object(p),
+                    _ => Receiver::NoObject,
+                }
+            }
+            _ => Receiver::NotTable,
+        }
+    }
+}
+
+/// A host function's receiver read in place: a method that runs the member prologue itself takes
+/// `Receiver` as argument 1 and roots no table for it. Never fails.
+impl FromLua for Receiver {
+    fn from_lua(v: Value, lua: &Lua) -> Result<Self> {
+        let raw = lua.unwrap(&v);
+        Ok(Receiver::of_raw(lua.vm(), Some(raw)))
+    }
+
+    fn from_raw(v: benilla_lua::Value, lua: &Lua) -> Result<Self> {
+        Ok(Receiver::of_raw(lua.vm(), Some(v)))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
