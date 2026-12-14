@@ -758,10 +758,15 @@ impl Vm {
                 let old = self.heap.table(self.globals).get_str(Value::Str(k));
                 self.push(old);
             }
+            let mut set = Ok(());
             for &(k, v) in globals {
-                let _ = self.heap.table_mut(self.globals).set_str(Value::Str(k), v);
+                if let Err(e) = self.heap.table_mut(self.globals).set_str(Value::Str(k), v) {
+                    // Raised as `setindex` raises it, inside a protected call of its own.
+                    set = self.protected(|vm| Err(vm.rt_error(e.message())));
+                    break;
+                }
             }
-            Ok(())
+            set
         } else {
             let read = self.protected(|vm| {
                 for &(k, _) in globals {

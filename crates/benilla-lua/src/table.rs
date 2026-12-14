@@ -424,13 +424,9 @@ impl Table {
     /// `get` for a key known to be a string: the hash chain alone.
     #[inline(always)]
     pub fn get_str(&self, key: Value) -> Value {
-        let nodes = self.node.as_slice();
-        debug_assert!(!nodes.is_empty());
-        let mut i = key.str_hash_bits() as usize & (nodes.len() - 1);
+        let mut i = key.str_hash_bits() as usize & (self.node.len() - 1);
         loop {
-            // SAFETY: `nodes.len()` is a non-zero power of two, and every non-negative `next` link
-            // in a live table is `< nodes.len()`.
-            let n = unsafe { nodes.get_unchecked(i) };
+            let n = &self.node[i];
             if n.key == key {
                 return n.val;
             }
@@ -453,12 +449,9 @@ impl Table {
                 }
             }
             V::Str(s) => {
-                let nodes = self.node.as_slice();
-                debug_assert!(!nodes.is_empty());
-                let mut i = s.hash as usize & (nodes.len() - 1);
+                let mut i = s.hash as usize & (self.node.len() - 1);
                 loop {
-                    // SAFETY: as `get_str`.
-                    let n = unsafe { nodes.get_unchecked(i) };
+                    let n = &self.node[i];
                     if n.key == *key {
                         return n.val;
                     }
@@ -469,13 +462,9 @@ impl Table {
                 }
             }
             V::Table(r) => {
-                let nodes = self.node.as_slice();
-                debug_assert!(!nodes.is_empty());
                 let mut i = self.hashmod(r.0);
                 loop {
-                    // SAFETY: `hashmod` returns `< 2^lsizenode == nodes.len()`, and every
-                    // non-negative `next` link in a live table is `< nodes.len()`.
-                    let n = unsafe { nodes.get_unchecked(i) };
+                    let n = &self.node[i];
                     if n.key == *key {
                         return n.val;
                     }
@@ -572,12 +561,9 @@ impl Table {
     #[inline(always)]
     pub fn find_str(&self, key: Value) -> Option<usize> {
         debug_assert!(matches!(key.unpack(), V::Str(_)));
-        let nodes = self.node.as_slice();
-        debug_assert!(!nodes.is_empty());
-        let mut i = key.str_hash_bits() as usize & (nodes.len() - 1);
+        let mut i = key.str_hash_bits() as usize & (self.node.len() - 1);
         loop {
-            // SAFETY: as `get_str`.
-            let n = unsafe { nodes.get_unchecked(i) };
+            let n = &self.node[i];
             if n.key == key {
                 return (!n.dead).then_some(i);
             }
