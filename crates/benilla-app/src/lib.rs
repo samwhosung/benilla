@@ -19,6 +19,12 @@
 #[global_allocator]
 static ALLOC: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
+/// Release builds allocate through mimalloc: the frame allocates and frees small blocks on the
+/// main thread all the time, and the system allocator is slower at it.
+#[cfg(not(debug_assertions))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod account_data;
 pub mod addon_harness;
 mod area;
