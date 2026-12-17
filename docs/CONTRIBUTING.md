@@ -102,6 +102,9 @@ When what would land is mostly ours, we land our own version with you as a co-au
 yours with a note, and when main already has the fix, we close yours and say where. One that is
 out of scope is closed with the reason.
 
+Members of the benilla-dev organization push branches here and review each other's pull
+requests by [`docs/REVIEWING.md`](REVIEWING.md); a merge to main needs a maintainer's approval.
+
 ## Setting up
 
 - **The toolchain.** Stable Rust (`rust-toolchain.toml` adds clippy and rustfmt) and a C
