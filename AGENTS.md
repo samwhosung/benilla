@@ -9,6 +9,8 @@ Read, in this order:
 2. `docs/MAP.md` — what is built right now, generated from the code. Orient here before
    touching anything.
 3. `docs/CONTRIBUTING.md` — what gets in and how a change is judged.
+4. `docs/REVIEWING.md` — how a pull request is reviewed, before you review one or ask for a
+   review of yours.
 
 What the real client does comes from [benilla-re](https://github.com/samwhosung/benilla-re), the
 reverse engineering of 1.12.1, before you build: clone it beside this repo and grep it, or look an
