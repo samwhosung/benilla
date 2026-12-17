@@ -1,6 +1,6 @@
 # `reference/`: benilla-re's tables, vendored
 
-Byte-for-byte copies of the [benilla-re](https://github.com/samwhosung/benilla-re) tables benilla
+Byte-for-byte copies of the [benilla-re](https://github.com/benilla-dev/benilla-re) tables benilla
 reads, under their benilla-re names, taken at the commit `PIN` holds (40 hex digits). benilla-re
 documents every column (`tables/README.md`) and rebuilds each table from the client's exe; nothing
 here is edited by hand, and nothing here is Blizzard content.

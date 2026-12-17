@@ -7,12 +7,12 @@ top of benilla, in a crate of its own or a fork, and both are welcome.
 
 ## Where to start
 
-The [issues](https://github.com/samwhosung/benilla/issues) the maintainers file are checked
+The [issues](https://github.com/benilla-dev/benilla/issues) the maintainers file are checked
 against 1.12.1 first: each says what 1.12.1 does, what benilla does instead, and where in the
 code, and any of them is a place to start. The open
-[milestone](https://github.com/samwhosung/benilla/milestones) is the next release, and its
+[milestone](https://github.com/benilla-dev/benilla/milestones) is the next release, and its
 description says what done means; its issues come first. Those labelled
-[`good first issue`](https://github.com/samwhosung/benilla/labels/good%20first%20issue) are small
+[`good first issue`](https://github.com/benilla-dev/benilla/labels/good%20first%20issue) are small
 and self-contained. One labelled `in progress` is taken: someone is working on it or a pull
 request is open for it, so pick another. Once you start one, open a draft pull request that says
 `Fixes #N` as soon as you have a first commit, so the issue shows it is taken.
@@ -55,12 +55,12 @@ pins the benilla revision it builds on. What a crate cannot reach stays a fork's
 
 ## The reference
 
-[benilla-re](https://github.com/samwhosung/benilla-re) is the reverse engineering of the 1.12.1
+[benilla-re](https://github.com/benilla-dev/benilla-re) is the reverse engineering of the 1.12.1
 client that benilla is built against, read at its bytes, and the place to find what 1.12.1 does
 before you change benilla. Every client address a comment here cites is backed there, by a row
 or a finding.
 
-- **Look it up.** The site, `https://samwhosung.github.io/benilla-re/`, has a page per function,
+- **Look it up.** The site, `https://benilla-dev.github.io/benilla-re/`, has a page per function,
   global and struct, per system, and per Lua function, event, CVar and opcode;
   `?0x5e6853` goes to whatever holds an address. For an agent, a clone beside this repo is
   quicker: grep `symbols/functions.tsv` (a row per function: name, meaning, confidence, the
@@ -84,7 +84,7 @@ or a finding.
    checks. A pull request from a fork runs the ones that need neither the install nor a display
    in CI, on Linux; the rest run on the maintainer's machine before it lands.
 2. The reference fact is stated: what 1.12.1 does, and where that is known from (an entry in
-   [benilla-re](https://github.com/samwhosung/benilla-re) by client address, the client's
+   [benilla-re](https://github.com/benilla-dev/benilla-re) by client address, the client's
    behaviour you observed, a DBC field, a FrameXML line, a packet capture). The names and shapes
    under `reference/` are the surface benilla tracks. A fact benilla-re does not have yet is
    added there first ("The reference").
@@ -96,7 +96,7 @@ or a finding.
 
 A maintainer reads it, checks it against the reference, runs it and finishes it here: a rebase
 onto main, a fix, a test or a comment, added as commits on top of yours on your branch, so leave
-"Allow edits by maintainers" ticked, and fork samwhosung/benilla itself: GitHub refuses those
+"Allow edits by maintainers" ticked, and fork benilla-dev/benilla itself: GitHub refuses those
 edits on a fork of a fork. It lands as one squash-merged commit with you as its author.
 When what would land is mostly ours, we land our own version with you as a co-author and close
 yours with a note, and when main already has the fix, we close yours and say where. One that is
