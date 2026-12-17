@@ -16,7 +16,7 @@ the interface engine are written from scratch, with no original client code, no 
 crates and no bundled game assets.
 
 What the real client does is read at its bytes in
-[benilla-re](https://github.com/samwhosung/benilla-re), the reverse engineering benilla is built
+[benilla-re](https://github.com/benilla-dev/benilla-re), the reverse engineering benilla is built
 against, by the same client addresses the comments here cite.
 
 ## What's inside
@@ -52,13 +52,13 @@ Fully playable on a 1.12.1 server that doesn't enforce Warden or need client cha
 MPQ archives. What is left:
 
 - The long tail of small differences from 1.12.1, tracked as
-  [issues](https://github.com/samwhosung/benilla/issues).
+  [issues](https://github.com/benilla-dev/benilla/issues).
 - Addon compatibility, the remaining options and performance, ongoing.
 
 benilla is a faithful 1.12.1 client and the foundation people build on. There are no prebuilt
 downloads: a packaged build, a particular server's changes or anything 1.12.1 never had belongs
 in a fork, and forks are welcome. GitHub lists
-[every public fork](https://github.com/samwhosung/benilla/forks).
+[every public fork](https://github.com/benilla-dev/benilla/forks).
 
 Not planned: other expansions or client versions, Warden (anticheat). For Wrath of the Lich King
 (3.3.5a), [benilla-wotlk](https://github.com/Onixaz/benilla-wotlk) is a separate client built from
@@ -88,7 +88,7 @@ On Windows, in PowerShell:
 $env:WOW_DATA="C:\path\to\WoW\Data"; cargo run --release -p benilla
 ```
 
-Each release is a tag on the [Releases page](https://github.com/samwhosung/benilla/releases):
+Each release is a tag on the [Releases page](https://github.com/benilla-dev/benilla/releases):
 `git checkout <tag>` first runs that release, and `main` is the development tip.
 
 `WOW_DATA` names the install's `Data` folder; a link to the install named `WoW` at the repo root
