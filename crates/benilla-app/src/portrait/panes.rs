@@ -709,7 +709,7 @@ pub(super) fn sync_panes(
         for (mut emitter, layers) in &mut emitters {
             let star = stars
                 .iter()
-                .find(|(layer, _)| layers.intersects(&RenderLayers::layer(*layer)))
+                .find(|(layer, _)| layers.intersects(&pane_layers(*layer)))
                 .map(|&(_, star)| star);
             if let Some(star) = star.filter(|&s| s != emitter.size_scale()) {
                 emitter.set_size_scale(star);
@@ -721,6 +721,13 @@ pub(super) fn sync_panes(
     if render.displays.0 != wanted_displays {
         render.displays.0 = wanted_displays;
     }
+}
+
+/// A pane booth's layer set. The block grows with the panes on screen and passes layer 63 once
+/// some 35 draw at once, where `RenderLayers::layer` (one inline block, const) panics, so it is
+/// built on the heap.
+fn pane_layers(layer: usize) -> RenderLayers {
+    RenderLayers::from_layers(&[layer])
 }
 
 /// A pane's target size: its device-pixel rect, scaled down whole to fit [`PANE_TARGET_MAX`].
@@ -746,7 +753,7 @@ fn open(
 ) -> PaneBooth {
     let key = format!("pane:{:?}", pane.handle);
     let image = kept.unwrap_or_else(|| images.add(new_target_image_sized(size.x, size.y)));
-    let layers = RenderLayers::layer(layer);
+    let layers = pane_layers(layer);
     let root = commands
         .spawn((
             Name::new(format!("pane booth root {key}")),
