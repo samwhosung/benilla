@@ -17,7 +17,8 @@
 //!
 //! Taken: the button planes ([`swallow`]), the raw message queues and the window's event stream
 //! (no reader but the input records'), the mouse accumulators, and the window's cursor position,
-//! blanked so every hit-test takes its pointer-outside-the-window path ([`CoveredPointer`]). Not taken: synthetic probe input, written in `Update` or ordered after
+//! blanked within each covered frame so every hit-test takes its pointer-outside-the-window path
+//! ([`CoveredPointer`]). Not taken: synthetic probe input, written in `Update` or ordered after
 //! [`CoverInput`]. The cursor art (`0x6e4940`, the plain arrow) lives in [`crate::cursor`]. There
 //! is no dev exemption; a stuck load is diagnosed by [`super::WAIT_LOG_AFTER`].
 
@@ -27,7 +28,7 @@ use bevy::input::mouse::{
 };
 use bevy::math::DVec2;
 use bevy::prelude::*;
-use bevy::window::{CursorLeft, CursorMoved, PrimaryWindow, WindowEvent};
+use bevy::window::{CursorMoved, PrimaryWindow, WindowEvent};
 
 use super::LoadingScreen;
 
@@ -36,22 +37,18 @@ use super::LoadingScreen;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CoverInput;
 
-/// Where the OS pointer is while the cover has the window's cursor position blanked, re-read every
-/// covered frame and handed back when the cover drops, so hover works without a mouse move.
+/// winit's cursor position, kept while the cover has the window's blanked for one frame: blanked
+/// in [`CoverInput`], handed back in `PostUpdate` ([`hand_back_the_covered_pointer`]), so the window
+/// leaves every frame as winit left it and the pointer is live again the frame the cover drops.
 ///
-/// `Window::set_physical_cursor_position` with `Some` is a hardware warp (`changed_windows` calls
-/// winit's `set_cursor_position`), so the hand-back writes only a position still true: none when
-/// winit already has a fresher one, none when the pointer left or the window lacks focus, and
-/// otherwise the stash, where the pointer still is.
+/// Both writes bypass change detection. `changed_windows` warps the OS pointer whenever a changed
+/// `Window` holds a position its cache does not, and something marks the window changed every frame
+/// in play, so a blank it saw would make winit's next position a warp; Wayland refuses one on an
+/// unlocked pointer ("cursor position can be set only for locked cursor").
 #[derive(Resource, Default)]
 pub(crate) struct CoveredPointer {
-    /// The last position seen while covered, in physical pixels.
-    stashed: Option<DVec2>,
-    /// Whether the window's cursor position is currently our blank rather than winit's.
-    blanked: bool,
-    /// Whether winit reported `CursorLeft` since the stash; the window's `None` cannot tell that
-    /// from our blank, and restoring over it would warp the pointer back into the window.
-    left: bool,
+    /// winit's position under this frame's blank, in physical pixels; `None` with no blank.
+    blanked: Option<DVec2>,
 }
 
 /// One frame's swallow of one button plane: a press arriving under the cover is erased, and a
@@ -133,65 +130,67 @@ fn swallow_input_under_the_cover(
     screen: Res<LoadingScreen>,
     mut pointer: ResMut<CoveredPointer>,
     mut window: Query<&mut Window, With<PrimaryWindow>>,
-    mut departures: MessageReader<CursorLeft>,
     mut buttons: Buttons,
     mut raw: RawInput,
 ) {
-    // Read before anything below writes it: bevy_winit has already applied this frame's cursor
-    // events, so `Some` is the live pointer. Departures drain every frame, so none goes stale.
-    let departed = departures.read().count() > 0;
-    let here = window
-        .single()
-        .ok()
-        .and_then(|w| w.physical_cursor_position());
-    if here.is_some() {
-        pointer.left = false;
-    } else if departed {
-        pointer.left = true;
-    }
-
     if !screen.covering() {
-        // Hand the pointer back once, only when the stash is still true (see [`CoveredPointer`]).
-        if pointer.blanked {
-            pointer.blanked = false;
-            let stashed = pointer.stashed.take();
-            let left = std::mem::take(&mut pointer.left);
-            if let Ok(mut window) = window.single_mut() {
-                if here.is_none() && !left && window.focused {
-                    window.set_physical_cursor_position(stashed);
-                }
-            }
-        }
         return;
     }
 
     buttons.swallow_all();
     raw.drain();
 
-    // Re-stash before blanking so the stash tracks the real cursor through the load.
+    // bevy_winit has already applied this frame's cursor events, so `Some` is the live pointer;
+    // a pointer outside the window has nothing to blank.
     if let Ok(mut window) = window.single_mut() {
-        if let Some(seen) = here {
-            pointer.stashed = Some(seen.as_dvec2());
-            // Writing `None` does not warp. Only when there is something to blank: a spurious
-            // `Changed<Window>` reconfigures the surface.
-            window.set_physical_cursor_position(None);
+        if let Some(here) = window.physical_cursor_position() {
+            pointer.blanked = Some(here.as_dvec2());
+            window
+                .bypass_change_detection()
+                .set_physical_cursor_position(None);
         }
-        pointer.blanked = true;
+    }
+}
+
+/// `PostUpdate`, after every reader: hand winit's position back under this frame's blank, unless
+/// something wrote the window's position since. Ahead of the present hold's own hand-back
+/// ([`super::hold`]), which restores what was there before both.
+fn hand_back_the_covered_pointer(
+    mut pointer: ResMut<CoveredPointer>,
+    mut window: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    let Some(live) = pointer.blanked.take() else {
+        return;
+    };
+    if let Ok(mut window) = window.single_mut() {
+        if window.physical_cursor_position().is_none() {
+            window
+                .bypass_change_detection()
+                .set_physical_cursor_position(Some(live));
+        }
     }
 }
 
 /// Wire the gate; called by [`super::LoadingScreenPlugin`] so the cover and its input rule are
 /// never registered apart.
 pub(super) fn build(app: &mut App) {
-    app.init_resource::<CoveredPointer>().add_systems(
-        PreUpdate,
-        swallow_input_under_the_cover
-            .in_set(CoverInput)
-            // Before `UiSystems::Focus`, Bevy's own `PreUpdate` reader, which hit-tests the cursor
-            // into `Interaction`.
-            .after(bevy::input::InputSystems)
-            .before(bevy::ui::UiSystems::Focus),
-    );
+    app.init_resource::<CoveredPointer>()
+        .add_systems(
+            PreUpdate,
+            swallow_input_under_the_cover
+                .in_set(CoverInput)
+                // Before `UiSystems::Focus`, Bevy's own `PreUpdate` reader, which hit-tests the
+                // cursor into `Interaction`.
+                .after(bevy::input::InputSystems)
+                .before(bevy::ui::UiSystems::Focus),
+        )
+        .add_systems(
+            PostUpdate,
+            // After the camera update, the other reader of the window in this schedule.
+            hand_back_the_covered_pointer
+                .after(bevy::camera::CameraUpdateSystems)
+                .before(super::hold::PointerHandBack),
+        );
 }
 
 #[cfg(test)]
@@ -249,8 +248,21 @@ mod tests {
     }
 
     /// Against a real `App` and Bevy's `InputSystems`.
-    #[test]
-    fn a_covered_frame_hands_no_input_to_anyone_and_gives_the_pointer_back() {
+    /// What the frame's readers saw of the pointer, written in `Update`.
+    #[derive(Resource, Default)]
+    struct Seen(Vec<Option<Vec2>>);
+
+    fn see(window: Query<&Window, With<PrimaryWindow>>, mut seen: ResMut<Seen>) {
+        seen.0.push(
+            window
+                .single()
+                .ok()
+                .and_then(|w| w.physical_cursor_position()),
+        );
+    }
+
+    /// The cover's systems as the plugin wires them, an `Update` reader between, and a window.
+    fn cover_app() -> (App, Entity) {
         let mut app = App::new();
         app.add_plugins((
             bevy::input::InputPlugin,
@@ -263,12 +275,15 @@ mod tests {
         ))
         .init_resource::<LoadingScreen>()
         .init_resource::<CoveredPointer>()
+        .init_resource::<Seen>()
         .add_systems(
             PreUpdate,
             swallow_input_under_the_cover
                 .in_set(CoverInput)
                 .after(bevy::input::InputSystems),
-        );
+        )
+        .add_systems(Update, see)
+        .add_systems(PostUpdate, hand_back_the_covered_pointer);
         let window = app
             .world_mut()
             .spawn((
@@ -279,29 +294,48 @@ mod tests {
                 PrimaryWindow,
             ))
             .id();
+        (app, window)
+    }
 
-        let seen = |app: &App| {
-            app.world()
-                .entity(window)
-                .get::<Window>()
-                .unwrap()
-                .physical_cursor_position()
-        };
-        let put_cursor = |app: &mut App, at: Option<DVec2>| {
-            app.world_mut()
-                .entity_mut(window)
-                .get_mut::<Window>()
-                .unwrap()
-                .set_physical_cursor_position(at);
-        };
+    /// winit writing the pointer, as its `CursorMoved` and `CursorLeft` handlers do.
+    fn put(app: &mut App, window: Entity, at: Option<DVec2>) {
+        app.world_mut()
+            .entity_mut(window)
+            .get_mut::<Window>()
+            .unwrap()
+            .set_physical_cursor_position(at);
+    }
 
-        put_cursor(&mut app, Some(DVec2::new(400.0, 300.0)));
+    fn position(app: &App, window: Entity) -> Option<Vec2> {
+        app.world()
+            .entity(window)
+            .get::<Window>()
+            .unwrap()
+            .physical_cursor_position()
+    }
+
+    fn last_changed(app: &App, window: Entity) -> impl PartialEq + std::fmt::Debug {
+        app.world()
+            .entity(window)
+            .get_ref::<Window>()
+            .unwrap()
+            .last_changed()
+    }
+
+    #[test]
+    fn a_covered_frame_hands_no_input_to_anyone_and_no_pointer_to_its_readers() {
+        let (mut app, window) = cover_app();
+        put(&mut app, window, Some(DVec2::new(400.0, 300.0)));
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::KeyW);
 
         app.update();
-        assert!(seen(&app).is_some(), "no cover, no blanking");
+        assert_eq!(
+            app.world().resource::<Seen>().0,
+            [Some(Vec2::new(400.0, 300.0))],
+            "no cover, no blanking"
+        );
         assert!(
             app.world()
                 .resource::<ButtonInput<KeyCode>>()
@@ -320,8 +354,9 @@ mod tests {
         });
         app.update();
 
-        assert!(
-            seen(&app).is_none(),
+        assert_eq!(
+            app.world().resource::<Seen>().0[1],
+            None,
             "the pointer is not in the window while the cover is up — the one fact every \
              hit-test in the client already handles"
         );
@@ -339,117 +374,64 @@ mod tests {
             app.world().resource::<Messages<KeyboardInput>>().is_empty(),
             "the raw queue is drained too, so a MessageReader sees nothing either"
         );
+        assert_eq!(
+            position(&app, window),
+            Some(Vec2::new(400.0, 300.0)),
+            "the frame ends with winit's position, as winit left it"
+        );
 
         app.world_mut().resource_mut::<LoadingScreen>().active = false;
         app.update();
         assert_eq!(
-            seen(&app),
+            app.world().resource::<Seen>().0[2],
             Some(Vec2::new(400.0, 300.0)),
-            "the position is handed back on the frame the cover drops"
+            "the pointer is live on the frame the cover drops, without a mouse move"
         );
     }
 
-    /// Writing the cursor position is a hardware warp, so the hand-back writes only a true one.
+    /// bevy_winit warps the OS pointer for a changed window whose position its cache lacks, and
+    /// Wayland refuses a warp of an unlocked pointer, so the cover never marks the window changed.
     #[test]
-    fn the_hand_back_never_writes_a_position_it_does_not_know_to_be_true() {
-        /// Cover, blank, then drop the cover under `arrange`; returns what the cover wrote back.
-        fn round_trip(arrange: impl FnOnce(&mut App, Entity)) -> Option<Vec2> {
-            let mut app = App::new();
-            app.add_plugins((
-                bevy::input::InputPlugin,
-                bevy::window::WindowPlugin {
-                    primary_window: None,
-                    exit_condition: bevy::window::ExitCondition::DontExit,
-                    ..default()
-                },
-            ))
-            .init_resource::<LoadingScreen>()
-            .init_resource::<CoveredPointer>()
-            .add_systems(
-                PreUpdate,
-                swallow_input_under_the_cover
-                    .in_set(CoverInput)
-                    .after(bevy::input::InputSystems),
-            );
-            let window = app
-                .world_mut()
-                .spawn((
-                    Window {
-                        resolution: bevy::window::WindowResolution::new(800, 600),
-                        ..default()
-                    },
-                    PrimaryWindow,
-                ))
-                .id();
-            let put = |app: &mut App, at: Option<DVec2>| {
-                app.world_mut()
-                    .entity_mut(window)
-                    .get_mut::<Window>()
-                    .unwrap()
-                    .set_physical_cursor_position(at);
-            };
+    fn the_cover_never_moves_the_os_pointer() {
+        let (mut app, window) = cover_app();
+        put(&mut app, window, Some(DVec2::new(400.0, 300.0)));
+        app.update();
+        app.world_mut().resource_mut::<LoadingScreen>().active = true;
 
-            put(&mut app, Some(DVec2::new(400.0, 300.0)));
-            app.world_mut().resource_mut::<LoadingScreen>().active = true;
-            app.update();
-            assert!(
-                app.world()
-                    .entity(window)
-                    .get::<Window>()
-                    .unwrap()
-                    .physical_cursor_position()
-                    .is_none(),
-                "the cover blanked the position"
-            );
-
-            app.world_mut().resource_mut::<LoadingScreen>().active = false;
-            arrange(&mut app, window);
-            app.update();
-            app.world()
-                .entity(window)
-                .get::<Window>()
-                .unwrap()
-                .physical_cursor_position()
-        }
-
+        let before = last_changed(&app, window);
+        app.update();
+        app.update();
         assert_eq!(
-            round_trip(|_, _| {}),
-            Some(Vec2::new(400.0, 300.0)),
-            "a pointer that never moved gets its stash back — writing it warps nothing, because \
-             that is where the pointer already is"
+            last_changed(&app, window),
+            before,
+            "blank and hand-back both bypass change detection"
         );
+        assert_eq!(position(&app, window), Some(Vec2::new(400.0, 300.0)));
 
-        // A `Some` on the drop frame is winit's live pointer, the case a moving mouse takes.
-        assert_eq!(
-            round_trip(|app, window| {
-                app.world_mut()
-                    .entity_mut(window)
-                    .get_mut::<Window>()
+        // A moving mouse: winit's fresher position is the one handed back.
+        put(&mut app, window, Some(DVec2::new(120.0, 90.0)));
+        app.update();
+        assert_eq!(app.world().resource::<Seen>().0.last(), Some(&None));
+        assert_eq!(position(&app, window), Some(Vec2::new(120.0, 90.0)));
+
+        // A pointer the player took out of the window: nothing to blank, nothing written back.
+        put(&mut app, window, None);
+        let before = last_changed(&app, window);
+        app.update();
+        assert_eq!(position(&app, window), None);
+        assert_eq!(last_changed(&app, window), before);
+
+        // A position written under the blank (a probe's aim) is left standing.
+        put(&mut app, window, Some(DVec2::new(10.0, 10.0)));
+        app.add_systems(
+            Update,
+            move |mut w: Query<&mut Window, With<PrimaryWindow>>| {
+                w.single_mut()
                     .unwrap()
-                    .set_physical_cursor_position(Some(DVec2::new(120.0, 90.0)));
-            }),
-            Some(Vec2::new(120.0, 90.0)),
-            "winit's fresher answer is left alone, never clobbered with the stash"
+                    .set_physical_cursor_position(Some(DVec2::new(50.0, 60.0)));
+            },
         );
-
-        assert_eq!(
-            round_trip(|app, window| {
-                app.world_mut().write_message(CursorLeft { window });
-            }),
-            None,
-            "a pointer the player took out of the window is not dragged back into it"
-        );
-
-        assert_eq!(
-            round_trip(|app, window| {
-                app.world_mut()
-                    .entity_mut(window)
-                    .get_mut::<Window>()
-                    .unwrap()
-                    .focused = false;
-            }),
-            None,
-            "a window without the keyboard does not move the system pointer at all"
-        );
+        app.update();
+        assert_eq!(position(&app, window), Some(Vec2::new(50.0, 60.0)));
     }
 }

@@ -69,15 +69,6 @@ const VERDICTS: &[(&str, Verdict)] = &[
              name it refreshes must be current when the cover lifts",
         ),
     ),
-    (
-        "CursorLeft",
-        Open(
-            "the cover READS it rather than taking it: a `None` in the window's \
-             position field is either winit's departure or the cover's own blank, and the hand-back \
-             must not confuse them — restoring the stash over a pointer the player took out of the \
-             window would warp it back in. Draining it would blind the gate to its own signal.",
-        ),
-    ),
     // ── Not input at all ────────────────────────────────────────────────────────────────────
     ("ButtonState", Plumbing),
     // Cursor outputs benilla writes; nothing arrives through them.
