@@ -16,12 +16,16 @@ struct GxPoolClass {
     mips: u32,
     array: Texture,
     view: TextureView,
-    capacity: u32,
-    /// Layers assigned so far (≤ capacity).
-    members: u32,
     /// Queued (source, layer) copies, encoded once by [`GxTexturePool::drain_pending`].
     pending: Vec<(Texture, u32)>,
-    /// Per layer, how many cached regions' items use it.
+    layers: LayerSlots,
+}
+
+/// Which layers of one array are held, by whom, and which can be reused.
+#[derive(Default)]
+struct LayerSlots {
+    capacity: u32,
+    /// Per layer handed out, how many cached regions' items use it.
     refs: Vec<u32>,
     /// Per layer, the texture it holds (`None` for the white layer).
     owner: Vec<Option<AssetId<Image>>>,
@@ -31,15 +35,48 @@ struct GxPoolClass {
     in_free: Vec<bool>,
 }
 
-impl GxPoolClass {
-    /// Append a fresh layer (the caller checked `members < capacity`).
-    fn push_layer(&mut self, refs: u32) -> u32 {
-        let layer = self.members;
-        self.members += 1;
-        self.refs.push(refs);
-        self.owner.push(None);
+impl LayerSlots {
+    fn has_room(&self) -> bool {
+        self.refs.len() < self.capacity as usize
+    }
+
+    /// Append a fresh layer, held once (the caller checked [`Self::has_room`]).
+    fn push(&mut self, owner: Option<AssetId<Image>>) -> u32 {
+        let layer = self.refs.len() as u32;
+        self.refs.push(1);
+        self.owner.push(owner);
         self.in_free.push(false);
         layer
+    }
+
+    fn hold(&mut self, layer: u16) {
+        self.refs[usize::from(layer)] += 1;
+    }
+
+    /// Give back one hold; at zero the layer becomes reusable.
+    fn release(&mut self, layer: u16) {
+        let li = usize::from(layer);
+        let Some(refs) = self.refs.get_mut(li) else {
+            return;
+        };
+        *refs = refs.saturating_sub(1);
+        if *refs == 0 && !self.in_free[li] {
+            self.in_free[li] = true;
+            self.free.push(u32::from(layer));
+        }
+    }
+
+    /// Hand a free layer to `id`, held once, with the texture it evicts; `None` with none free.
+    fn reuse(&mut self, id: AssetId<Image>) -> Option<(u32, Option<AssetId<Image>>)> {
+        while let Some(layer) = self.free.pop() {
+            let li = layer as usize;
+            self.in_free[li] = false;
+            if self.refs[li] == 0 {
+                self.refs[li] = 1;
+                return Some((layer, self.owner[li].replace(id)));
+            }
+        }
+        None
     }
 }
 
@@ -66,6 +103,16 @@ fn layer_bytes(key: (Extent3d, TextureFormat, u32)) -> u64 {
     (if key.2 > 1 { base * 4 / 3 } else { base }).max(1)
 }
 
+/// The capacity of a key's next sibling, `largest` being its widest array so far.
+fn sibling_capacity(largest: Option<u32>, per_layer: u64, max_layers: u32) -> u32 {
+    let fits = u32::try_from((POOL_CAP_BYTES / per_layer).max(1)).unwrap_or(u32::MAX);
+    largest
+        .map_or(POOL_BASE_CAPACITY, |c| c.saturating_mul(4))
+        .min(max_layers)
+        .min(fits)
+        .max(1)
+}
+
 /// The render-world pool: a texture id keeps its (class, layer) while a cached region holds it,
 /// and after, until a new texture needs the layer or the map clears.
 #[derive(bevy::prelude::Resource, Default)]
@@ -84,8 +131,7 @@ impl GxTexturePool {
         render_device: &RenderDevice,
     ) -> (u16, u16) {
         if let Some(&slot) = self.assigned.get(&id) {
-            let class = &mut self.classes[usize::from(slot.0)];
-            class.refs[usize::from(slot.1)] += 1;
+            self.classes[usize::from(slot.0)].layers.hold(slot.1);
             return slot;
         }
         let sz = g.texture.size();
@@ -99,25 +145,27 @@ impl GxTexturePool {
         // (evicting its old texture), and only then a new sibling: a texture unloaded and loaded
         // again comes back under a new id, so layers that are never given back fill the card
         // over a long session on one map.
+        let of_key = |c: &GxPoolClass| (c.size, c.format, c.mips) == key;
         let spare = self
             .classes
             .iter()
-            .any(|c| (c.size, c.format, c.mips) == key && c.members < c.capacity);
-        let reused = if spare { None } else { self.pop_free(key) };
-        let (ci, layer) = match reused {
-            Some(slot) => slot,
-            None => {
-                let ci = self.class_with_room(key, render_device);
-                (ci, self.classes[ci].push_layer(0))
-            }
-        };
-        let class = &mut self.classes[ci];
-        let li = layer as usize;
-        if let Some(old) = class.owner[li].replace(id) {
+            .any(|c| of_key(c) && c.layers.has_room());
+        let reused = (!spare)
+            .then(|| {
+                let classes = self.classes.iter_mut().enumerate();
+                classes
+                    .filter(|(_, c)| of_key(c))
+                    .find_map(|(ci, c)| c.layers.reuse(id).map(|(l, old)| (ci, l, old)))
+            })
+            .flatten();
+        let (ci, layer, evicted) = reused.unwrap_or_else(|| {
+            let ci = self.class_with_room(key, render_device);
+            (ci, self.classes[ci].layers.push(Some(id)), None)
+        });
+        if let Some(old) = evicted {
             self.assigned.remove(&old);
         }
-        class.refs[li] += 1;
-        class.pending.push((g.texture.clone(), layer));
+        self.classes[ci].pending.push((g.texture.clone(), layer));
         let slot = (
             u16::try_from(ci).expect("gx pool under u16 classes"),
             u16::try_from(layer).expect("layer under u16 (device limit is 2048)"),
@@ -128,35 +176,9 @@ impl GxTexturePool {
 
     /// Give back one hold on `slot` taken by [`Self::assign`]; at zero the layer becomes reusable.
     pub(super) fn release(&mut self, slot: (u16, u16)) {
-        let Some(class) = self.classes.get_mut(usize::from(slot.0)) else {
-            return;
-        };
-        let li = usize::from(slot.1);
-        let Some(refs) = class.refs.get_mut(li) else {
-            return;
-        };
-        *refs = refs.saturating_sub(1);
-        if *refs == 0 && !class.in_free[li] {
-            class.in_free[li] = true;
-            class.free.push(u32::from(slot.1));
+        if let Some(class) = self.classes.get_mut(usize::from(slot.0)) {
+            class.layers.release(slot.1);
         }
-    }
-
-    /// A free layer of `key` (count still zero), taken off its class's free list.
-    fn pop_free(&mut self, key: (Extent3d, TextureFormat, u32)) -> Option<(usize, u32)> {
-        for (ci, c) in self.classes.iter_mut().enumerate() {
-            if (c.size, c.format, c.mips) != key {
-                continue;
-            }
-            while let Some(layer) = c.free.pop() {
-                let li = layer as usize;
-                c.in_free[li] = false;
-                if c.refs[li] == 0 {
-                    return Some((ci, layer));
-                }
-            }
-        }
-        None
     }
 
     /// Layers in use and layers free (count zero), across all classes, for `WOW_GX_PERF`.
@@ -164,7 +186,7 @@ impl GxTexturePool {
         let mut used = 0;
         let mut free = 0;
         for c in &self.classes {
-            for &r in &c.refs {
+            for &r in &c.layers.refs {
                 if r == 0 {
                     free += 1;
                 } else {
@@ -200,7 +222,7 @@ impl GxTexturePool {
         let ci = self.class_with_room(key, render_device);
         let class = &mut self.classes[ci];
         // layer 0: white, written directly (no GpuImage source); held for good, never reused.
-        class.push_layer(1);
+        class.layers.push(None);
         render_queue.write_texture(
             class.array.as_image_copy(),
             &[255, 255, 255, 255],
@@ -233,22 +255,18 @@ impl GxTexturePool {
         if let Some(ci) = self
             .classes
             .iter()
-            .position(|c| (c.size, c.format, c.mips) == key && c.members < c.capacity)
+            .position(|c| (c.size, c.format, c.mips) == key && c.layers.has_room())
         {
             return ci;
         }
-        let capacity = self
+        let largest = self
             .classes
             .iter()
             .filter(|c| (c.size, c.format, c.mips) == key)
-            .map(|c| c.capacity)
-            .max()
-            .map_or(POOL_BASE_CAPACITY, |c| c.saturating_mul(4))
-            .min(max_layers);
-        // No sibling larger than the byte cap (always at least one layer).
+            .map(|c| c.layers.capacity)
+            .max();
         let per_layer = layer_bytes(key);
-        let fits = u32::try_from((POOL_CAP_BYTES / per_layer).max(1)).unwrap_or(u32::MAX);
-        let capacity = capacity.min(fits).max(1);
+        let capacity = sibling_capacity(largest, per_layer, max_layers);
         // `GX_VRAM`: the array at capacity.
         if super::gx_perf_enabled() {
             let bytes = per_layer * u64::from(capacity);
@@ -278,13 +296,11 @@ impl GxTexturePool {
             mips: key.2,
             array,
             view,
-            capacity,
-            members: 0,
             pending: Vec::new(),
-            refs: Vec::new(),
-            owner: Vec::new(),
-            free: Vec::new(),
-            in_free: Vec::new(),
+            layers: LayerSlots {
+                capacity,
+                ..Default::default()
+            },
         });
         self.classes.len() - 1
     }
@@ -327,5 +343,61 @@ impl GxTexturePool {
             }
         }
         render_queue.submit([encoder.finish()]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: u128) -> AssetId<Image> {
+        AssetId::Uuid {
+            uuid: bevy::asset::uuid::Uuid::from_u128(n),
+        }
+    }
+
+    /// Two regions share a layer, so it is reusable only once both gave it back; until a new
+    /// texture takes it, it keeps the old one.
+    #[test]
+    fn a_layer_is_reused_only_after_its_last_hold() {
+        let mut l = LayerSlots {
+            capacity: 1,
+            ..Default::default()
+        };
+        assert!(l.has_room());
+        assert_eq!(l.push(Some(id(1))), 0);
+        assert!(!l.has_room());
+        l.hold(0);
+        l.release(0);
+        assert_eq!(l.reuse(id(2)), None, "one region still draws it");
+        l.release(0);
+        assert_eq!(l.owner[0], Some(id(1)), "kept for a revisit");
+        assert_eq!(l.reuse(id(2)), Some((0, Some(id(1)))));
+        assert_eq!(l.reuse(id(3)), None, "the new texture holds it");
+    }
+
+    /// A revisit holds a free layer again without taking its entry off the free list.
+    #[test]
+    fn a_layer_held_again_is_not_handed_out() {
+        let mut l = LayerSlots {
+            capacity: 1,
+            ..Default::default()
+        };
+        l.push(Some(id(1)));
+        l.release(0);
+        l.hold(0);
+        assert_eq!(l.reuse(id(2)), None);
+        l.release(0);
+        assert_eq!(l.reuse(id(2)), Some((0, Some(id(1)))));
+    }
+
+    #[test]
+    fn a_sibling_grows_four_times_up_to_the_byte_cap() {
+        let mib = 1024 * 1024;
+        assert_eq!(sibling_capacity(None, mib, 2048), 8);
+        assert_eq!(sibling_capacity(Some(8), mib, 2048), 32);
+        assert_eq!(sibling_capacity(Some(128), mib, 2048), 256);
+        assert_eq!(sibling_capacity(Some(512), 1024, 1024), 1024);
+        assert_eq!(sibling_capacity(None, 2 * POOL_CAP_BYTES, 2048), 1);
     }
 }
