@@ -80,11 +80,7 @@ pub(super) fn link_region(
         // the region keeps its rect until the resolve reaches it.
         model.unsettle_region(rh);
     }
-    let relayered = model
-        .arena
-        .region_mut(rh)
-        .map(|r| std::mem::replace(&mut r.draw_layer, layer) != layer)
-        .unwrap_or(false);
+    let relayered = model.arena.set_region_draw_layer(rh, layer);
     model.relink_region_layout(rh, drew, old_loading, moved, Some(shown));
     // A new owner's link took the tail already; the same owner registers again on a start or on a
     // new layer, which unregisters first (`0x77fda5`-`0x77fdbb`).

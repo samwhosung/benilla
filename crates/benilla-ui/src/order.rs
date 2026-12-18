@@ -447,9 +447,11 @@ pub type PickList = std::sync::Arc<[(FrameHandle, PickKey)]>;
 #[derive(Clone, Default, Debug)]
 pub struct OrderCache {
     draw: Memo<DrawEntry>,
+    /// The arena's [`WidgetArena::order_mutations`] when `draw` was last walked: with nothing it
+    /// reads changed since, its list stands without a walk.
+    draw_at: std::cell::Cell<Option<u64>>,
     pick: Memo<(FrameHandle, PickKey)>,
-    /// The arena's [`WidgetArena::frame_mutations`] when `pick` was last walked: with no frame
-    /// changed since, its list stands without a walk.
+    /// The same for `pick`.
     pick_at: std::cell::Cell<Option<u64>>,
 }
 
@@ -644,9 +646,18 @@ fn walk(arena: &WidgetArena, out: &mut Vec<DrawEntry>) {
 /// frame is listed; hidden ones (`region+0xc4`, set by `0x77fcb0`) are dropped by
 /// [`UiScript::extract`](crate::script::UiScript::extract), as the client never meets them at
 /// draw time: hiding a region in a shown frame (`Texture::Hide` `0x79b830`, `FontString::Hide`
-/// `0x79ce70`) unlinks it from its layer list (`0x77fc60` → `0x77fc95` → `0x76a910`). An unchanged walk returns the last list.
+/// `0x79ce70`) unlinks it from its layer list (`0x77fc60` → `0x77fc95` → `0x76a910`). With
+/// nothing it reads changed since the last call ([`WidgetArena::order_mutations`]) it returns the
+/// last list without a walk, and an unchanged walk returns the last list too.
 pub fn traversal(arena: &WidgetArena) -> DrawList {
-    memo(&arena.order_cache.draw, |v| walk(arena, v), |e| e.key)
+    let cache = &arena.order_cache;
+    stamped_memo(
+        &cache.draw,
+        &cache.draw_at,
+        arena.order_mutations(),
+        |v| walk(arena, v),
+        |e| e.key,
+    )
 }
 
 /// Every shown frame in the mouse list's order (`0x764aa0`), scroll children included: by strata
@@ -655,15 +666,10 @@ pub fn traversal(arena: &WidgetArena) -> DrawList {
 /// probe treats the scroll subtree apart (`0x76b034`).
 pub fn pick_order(arena: &WidgetArena) -> PickList {
     let cache = &arena.order_cache;
-    let at = arena.frame_mutations();
-    if cache.pick_at.get() == Some(at) {
-        if let Some((_, list)) = cache.pick.borrow().as_ref() {
-            return list.clone();
-        }
-    }
-    cache.pick_at.set(Some(at));
-    memo(
+    stamped_memo(
         &cache.pick,
+        &cache.pick_at,
+        arena.order_mutations(),
         |v| {
             for (fh, frame) in arena.iter_frames() {
                 if frame.effective_visible {
@@ -693,6 +699,34 @@ pub fn link_order(arena: &WidgetArena) -> PickList {
         .collect();
     v.sort_by_key(|&(_, k)| k);
     v.into()
+}
+
+/// [`memo`] skipped while the arena's [`WidgetArena::order_mutations`] still reads `at` as it did
+/// at the last walk: nothing the walk reads has changed, so the last list stands. A debug build
+/// walks anyway and checks the walk is the one it skipped, so a write that misses
+/// [`WidgetArena::order_changed`] fails there instead of drawing or picking from a stale list.
+fn stamped_memo<T: Clone + PartialEq, K: Ord>(
+    cache: &Memo<T>,
+    walked_at: &std::cell::Cell<Option<u64>>,
+    at: u64,
+    walk: impl Fn(&mut Vec<T>),
+    key: impl Fn(&T) -> K,
+) -> std::sync::Arc<[T]> {
+    if walked_at.get() == Some(at) {
+        if let Some((prev, list)) = cache.borrow().as_ref() {
+            if cfg!(debug_assertions) {
+                let mut fresh = Vec::with_capacity(prev.len());
+                walk(&mut fresh);
+                assert!(
+                    *prev == fresh,
+                    "an order field changed without WidgetArena::order_changed"
+                );
+            }
+            return list.clone();
+        }
+    }
+    walked_at.set(Some(at));
+    memo(cache, walk, key)
 }
 
 /// Walk into a scratch vector and return the last sorted list when the walk is unchanged, else
@@ -1232,7 +1266,7 @@ mod tests {
     /// With no frame changed since the last pick order, the same list stands without a walk; any
     /// frame borrowed mutably walks again, and a change that moves the order shows.
     #[test]
-    fn the_pick_order_stands_until_a_frame_changes() {
+    fn the_pick_order_stands_until_something_it_reads_changes() {
         let mut a = WidgetArena::new();
         let low = a.create(FrameKind::Frame, None, None);
         let high = a.create(FrameKind::Frame, None, None);
@@ -1243,9 +1277,49 @@ mod tests {
         a.set_frame_level(low, 3, false);
         let moved = pick_order(&a);
         assert_eq!(hit_test(&moved, |_| true), Some(low));
-        // A direct edit is seen as well.
+        // A direct edit is seen once it is noted.
         a.frame_mut(high).expect("live").level = 4;
+        a.order_changed();
         assert_eq!(hit_test(&pick_order(&a), |_| true), Some(high));
+        // An edit nothing orders by keeps the list.
+        let kept = pick_order(&a);
+        a.set_alpha(high, 128);
+        assert!(std::sync::Arc::ptr_eq(&kept, &pick_order(&a)));
+    }
+
+    #[test]
+    fn the_draw_list_stands_until_something_it_reads_changes() {
+        let mut a = WidgetArena::new();
+        let low = a.create(FrameKind::Frame, None, None);
+        let high = a.create(FrameKind::Frame, None, None);
+        let tex = a
+            .create_region(low, RegionKind::Texture, DrawLayer::Artwork, 0)
+            .unwrap();
+        let first = traversal(&a);
+        a.set_alpha(low, 128);
+        a.frame_mut(high).expect("live").alpha = 64;
+        assert!(std::sync::Arc::ptr_eq(&first, &traversal(&a)));
+        assert!(a.set_region_draw_layer(tex, DrawLayer::Overlay));
+        let relayered = traversal(&a);
+        assert!(relayered.iter().any(|e| e.target == ZTarget::Region(tex)
+            && e.key.parts().layer == DrawLayer::Overlay.index()));
+        a.set_frame_level(high, 5, false);
+        assert!(!std::sync::Arc::ptr_eq(&relayered, &traversal(&a)));
+        a.detach_region(tex);
+        assert!(!traversal(&a)
+            .iter()
+            .any(|e| e.target == ZTarget::Region(tex)));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "without WidgetArena::order_changed")]
+    fn a_debug_build_catches_an_order_edit_that_is_not_noted() {
+        let mut a = WidgetArena::new();
+        let f = a.create(FrameKind::Frame, None, None);
+        let _ = traversal(&a);
+        a.frame_mut(f).expect("live").level = 7;
+        let _ = traversal(&a);
     }
 
     // ── Hit-testing (pure core) ─────────────────────────────────────────────────────────────────

@@ -425,8 +425,8 @@ pub(crate) fn xml_title_region(lua: &Lua, this: &Table) -> mlua::Result<Table> {
         .arena
         .frame_mut(owner)
         .and_then(|f| f.title_region.replace(rh));
-    if let Some(r) = old.and_then(|old| model.arena.region_mut(old)) {
-        r.detached = true;
+    if let Some(old) = old {
+        model.arena.detach_region(old);
     }
     Ok(wrapper)
 }
