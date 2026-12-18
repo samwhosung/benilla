@@ -176,7 +176,8 @@ pub struct Frame {
     pub alpha: u8,
     /// The frame's own Show/Hide bit (`+0xd0`, default true).
     pub shown: bool,
-    /// Whether this frame currently has a Lua `OnUpdate` handler registered (`SetScript`).
+    /// Whether the frame holds an `OnUpdate` handler: the update walk's skip test, written only
+    /// where the handler joins and leaves the script host's `OnUpdate` list.
     pub has_on_update: bool,
     /// `shown` and every ancestor effectively visible (`+0xd4`).
     pub effective_visible: bool,

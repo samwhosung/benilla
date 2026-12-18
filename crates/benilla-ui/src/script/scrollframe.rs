@@ -339,6 +339,17 @@ fn fire_scroll(lua: &Lua, this: &Table, script: &str, value: f64) -> mlua::Resul
     Ok(())
 }
 
+/// Note the frame's size ([`see_size`]) and say whether [`update`] then has nothing to do: no
+/// range marked.
+pub(super) fn idle(model: &mut Model, h: FrameHandle) -> bool {
+    let rect = model.frame_rects.get(&h).copied();
+    let Some(s) = scroll_state(model, h) else {
+        return false;
+    };
+    see_size(s, rect, SIZE_EPS);
+    !s.range_dirty
+}
+
 /// The frame's update (`0x787140`, the walk's slot after its `OnUpdate`), so only while shown. A
 /// resize since the last one marks the range, as the size slot `0x7871f0` does (`0x787205`). A
 /// marked range is recomputed (`0x787152`–`0x7871a0`, `0x786e30`) unless the frame has no rect

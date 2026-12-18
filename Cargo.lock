@@ -671,6 +671,7 @@ dependencies = [
  "benilla-movie",
  "libc",
  "roxmltree",
+ "rustc-hash 2.1.2",
 ]
 
 [[package]]

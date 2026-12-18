@@ -639,6 +639,14 @@ pub(super) fn anchor_cursor_tooltips(model: &mut Model) {
     }
 }
 
+/// Whether [`update`] has nothing to do: no fade running.
+pub(in crate::script) fn idle(model: &super::Model, h: FrameHandle) -> bool {
+    matches!(
+        model.arena.frame(h).map(|f| &f.kind_state),
+        Some(crate::widget::KindState::Tooltip(t)) if t.fade_left.is_none()
+    )
+}
+
 /// The tooltip's own update after its `OnUpdate` (`0x530b20`, from `0x530b9c`): an armed fade
 /// counts down by the elapsed time (`0x530baa`–`0x530bc2`). At zero or below it ends in the full
 /// hide (`0x530bd8` full alpha, `0x530be9` the hide slot), whose `OnHide` runs here, in the

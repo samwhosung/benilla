@@ -18,10 +18,10 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::fast_map::{FastHashMap, FastHashSet};
 use crate::widget::{FrameHandle, KindUpdate};
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{editbox, event, messageframe, scrollframe, statusbar, tooltip, UiScript};
+use super::{editbox, event, messageframe, scrollframe, statusbar, tick, tooltip, UiScript};
 
 /// A place in the walk: stratum, level, then within the level the frames linked before the walk
 /// began (0, by link stamp) ahead of those linked during it (1, by the order they linked).
@@ -57,8 +57,8 @@ struct UpdateWalkScratch {
     initial: Vec<(Place, FrameHandle)>,
     dynamic: BinaryHeap<HeapEntry>,
     plates: Vec<FrameHandle>,
-    seen: FastHashSet<FrameHandle>,
-    relinked: FastHashMap<FrameHandle, u64>,
+    seen: FxHashSet<FrameHandle>,
+    relinked: FxHashMap<FrameHandle, u64>,
     joined: Vec<FrameHandle>,
 }
 
@@ -160,74 +160,28 @@ impl UiScript {
                     if here && !sc.plates.is_empty() {
                         super::nameplate::update(&mut model, h, elapsed);
                     }
-                    // Fast paths: when a frame has no `OnUpdate`, run pure-state updates or skip
-                    // no-op kind updates inline under this borrow, avoiding two extra `model_mut()`
-                    // locks and a link-log drain.
+                    // With no `OnUpdate`, a kind whose update has nothing to do is passed here,
+                    // under this borrow; the status bar's fill runs here in full.
                     let mut fire_scroll_only = false;
                     if !on_update {
-                        match kind_update {
+                        let idle = match kind_update {
                             Some(KindUpdate::StatusBar) => {
                                 statusbar::update(&mut model, h);
-                                continue;
+                                true
                             }
-                            Some(KindUpdate::Tooltip) => {
-                                if matches!(
-                                    model.arena.frame(h).map(|f| &f.kind_state),
-                                    Some(crate::widget::KindState::Tooltip(t))
-                                        if t.fade_left.is_none()
-                                ) {
-                                    continue;
-                                }
-                            }
-                            Some(KindUpdate::EditBox) => {
-                                if model.focused_editbox != Some(h)
-                                    && matches!(
-                                        model.arena.frame(h).map(|f| &f.kind_state),
-                                        Some(crate::widget::KindState::EditBox(eb))
-                                            if eb.dirty == 0 && !eb.relayout_owed
-                                    )
-                                {
-                                    continue;
-                                }
-                            }
-                            Some(KindUpdate::ScrollFrame) => {
-                                let rect = model.frame_rects.get(&h).copied();
-                                if let Some(crate::widget::KindState::Scroll(s)) =
-                                    model.arena.frame_mut(h).map(|f| &mut f.kind_state)
-                                {
-                                    scrollframe::see_size(s, rect, crate::layout::SIZE_EPS);
-                                    if !s.range_dirty {
-                                        continue;
-                                    }
-                                }
-                            }
-                            Some(KindUpdate::Model) => {
-                                let dt_ms = crate::widget::pane_clock_step_ms(elapsed);
-                                if let Some(crate::widget::KindState::Model(m)) =
-                                    model.arena.frame_mut(h).map(|f| &mut f.kind_state)
-                                {
-                                    // Unarmed or already-finished cooldown/model panes only advance
-                                    // `clock_ms`: skip `advance_pane` (which allocates 3 Strings
-                                    // in `model_key()` and re-locks `model_mut()`).
-                                    if dt_ms == 0 || m.armed.as_ref().is_none_or(|a| a.finished) {
-                                        m.clock_ms += dt_ms;
-                                        continue;
-                                    }
-                                }
-                            }
+                            Some(KindUpdate::Tooltip) => tooltip::idle(&model, h),
+                            Some(KindUpdate::EditBox) => editbox::idle(&model, h),
+                            Some(KindUpdate::ScrollFrame) => scrollframe::idle(&mut model, h),
+                            Some(KindUpdate::Model) => tick::pane_idle(&mut model, h, elapsed),
                             Some(KindUpdate::MessageFrame | KindUpdate::ScrollingMessageFrame) => {
                                 messageframe::update(&mut model, h, elapsed);
-                                let pending_scroll = matches!(
-                                    model.arena.frame(h).map(|f| &f.kind_state),
-                                    Some(crate::widget::KindState::ScrollingMessage(smf))
-                                        if smf.scroll_changes != 0
-                                );
-                                if !pending_scroll {
-                                    continue;
-                                }
-                                fire_scroll_only = true;
+                                fire_scroll_only = messageframe::scroll_owed(&model, h);
+                                !fire_scroll_only
                             }
-                            _ => {}
+                            None => false,
+                        };
+                        if idle {
+                            continue;
                         }
                     }
                     (

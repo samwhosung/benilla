@@ -6,6 +6,16 @@ use mlua::{Lua, Value};
 use super::{event, fire_script, frame_id_of, relayout, with_eb, Model, CARET_WIDTH};
 use crate::widget::{EditBoxState, FrameHandle};
 
+/// Whether [`update`] has nothing to do: no edit owes a flush and the box, unfocused, does not
+/// blink.
+pub(in crate::script) fn idle(model: &Model, h: FrameHandle) -> bool {
+    model.focused_editbox != Some(h)
+        && matches!(
+            model.arena.frame(h).map(|f| &f.kind_state),
+            Some(crate::widget::KindState::EditBox(eb)) if eb.dirty == 0 && !eb.relayout_owed
+        )
+}
+
 /// The box's update after its Lua `OnUpdate` (`0x77a79a`): the flush (`0x77a7a1`), then the caret
 /// blink (`0x77a7a6`). The walk runs it for every shown box, with an `OnUpdate` or without.
 pub(in crate::script) fn update(lua: &Lua, h: FrameHandle, dt: f32) {

@@ -435,6 +435,22 @@ impl super::UiScript {
     }
 }
 
+/// Advance a pane's clock when [`UiScript::advance_pane`] could finish nothing (no step, or no arm
+/// left to finish) and say so, sparing the advance its model lookup.
+pub(super) fn pane_idle(model: &mut Model, h: FrameHandle, elapsed: f32) -> bool {
+    let dt_ms = crate::widget::pane_clock_step_ms(elapsed);
+    let Some(crate::widget::KindState::Model(m)) =
+        model.arena.frame_mut(h).map(|f| &mut f.kind_state)
+    else {
+        return false;
+    };
+    if dt_ms == 0 || m.armed.as_ref().is_none_or(|a| a.finished) {
+        m.clock_ms += dt_ms;
+        return true;
+    }
+    false
+}
+
 impl UiScript {
     /// A model pane's update after its `OnUpdate` (`0x76d7f0`): its scene clock advances by
     /// `trunc(elapsed · 1000)` ms, no `+0.5` (`0x76d843`–`0x76d863`, `0x7074b0`), and the advance
