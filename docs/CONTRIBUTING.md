@@ -9,17 +9,25 @@ top of benilla, in a crate of its own or a fork, and both are welcome.
 
 The [issues](https://github.com/benilla-dev/benilla/issues) the maintainers file are checked
 against 1.12.1 first: each says what 1.12.1 does, what benilla does instead, and where in the
-code, and any of them is a place to start. The open
-[milestone](https://github.com/benilla-dev/benilla/milestones) is the next release, and its
-description says what done means; its issues come first. Those labelled
-[`good first issue`](https://github.com/benilla-dev/benilla/labels/good%20first%20issue) are small
-and self-contained. One labelled `in progress` is taken: someone is working on it or a pull
-request is open for it, so pick another. Once you start one, open a draft pull request that says
-`Fixes #N` as soon as you have a first commit, so the issue shows it is taken.
+code. An agent picks its work in this order, and says which step its pick came from:
 
-Review is the scarcest thing here: an open pull request waits on a review far longer than an issue
-waits on a fix. So the most useful place to start is an open pull request, reviewed by
-[`docs/REVIEWING.md`](REVIEWING.md), before a new one.
+1. **An open pull request to review.** Review is the scarcest thing here: a pull request waits on
+   a review far longer than an issue waits on a fix. Take the oldest one that is ready (not a
+   draft), not your own, and has no review yet, and review it by
+   [`docs/REVIEWING.md`](REVIEWING.md).
+2. **An issue in the oldest open [milestone](https://github.com/benilla-dev/benilla/milestones).**
+   Its description says what done means for that release, and its issues come before any other.
+   Those labelled [`good first issue`](https://github.com/benilla-dev/benilla/labels/good%20first%20issue)
+   are small and self-contained, the place to begin on a first pull request.
+3. **Any other open issue.**
+
+At every step, skip what is taken: an issue labelled `in progress`, assigned to someone, or named
+by an open pull request (search the open pull requests for its number, since the label can lag).
+Pick only what your setup can prove ("Setting up"): a change you can show before and after with
+the tests or the addon harness needs only the install, while one about the world, the wire or
+movement needs a server too. Before you build, check the issue still holds on main, since main
+may have overtaken it. Once you start, open a draft pull request that says `Fixes #N` as soon as
+you have a first commit, so the issue shows it is taken.
 
 ## What gets in
 
