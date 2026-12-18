@@ -145,8 +145,8 @@ pub(crate) enum SelectorInput {
 /// The selector's colour class. The player path: X∧Y red, X∧¬Y soft blue, ¬X∧Y yellow
 /// (`0x605bb6`–`0x605c2c`), else green when PvP-flagged and blue when not, paler for a party
 /// member. Any other unit: gray when dead, else the rank palette. The reference takes the player
-/// path on `UNIT_FIELD_FLAGS` bit 3 (`0x605baa`), which a player's pet carries too; callers pass
-/// the object type.
+/// path on `UNIT_FIELD_FLAGS` bit 3 (`0x605baa`), which a player's pet carries too
+/// ([`selection_variant`] reads it).
 pub(crate) fn ring_variant(input: SelectorInput) -> RingVariant {
     match input {
         SelectorInput::Player(p) => match (p.attacks_us, p.attackable, p.pvp, p.in_party) {
@@ -170,7 +170,10 @@ pub(crate) fn ring_variant(input: SelectorInput) -> RingVariant {
 
 /// `GetSelectionCircleColor 0x605960` below the combat flash, over the unit and the active player:
 /// the ground ring and the overhead name both paint with it. A unit whose descriptor has not
-/// streamed reads as neither attacking nor attackable, neutral and alive.
+/// streamed reads as neither attacking nor attackable, neutral and alive. The player path is the
+/// unit's `UNIT_FLAG_PLAYER_CONTROLLED` (`0x605b9e`-`0x605bb0`), which players, their pets and
+/// summons and charmed units carry; `is_player`, the object type, stands in until the descriptor
+/// streams.
 pub(crate) fn selection_variant(
     rel: &Relations,
     unit: Option<&RelUnit>,
@@ -179,6 +182,7 @@ pub(crate) fn selection_variant(
     dead: bool,
     in_party: bool,
 ) -> RingVariant {
+    let is_player = is_player || unit.is_some_and(RelUnit::player_controlled);
     let pair = unit.zip(me);
     let attack = |attacker_is_unit: bool| {
         pair.is_some_and(|(unit, me)| {
@@ -534,6 +538,26 @@ mod tests {
             variant(with_flags(player(ME, HUMAN), PVP)),
             RingVariant::Friendly
         );
+    }
+
+    /// The player path is the unit's player-controlled flag (`0x605baa`), not its object type: our
+    /// pet or summon takes the PvP split like us, blue unflagged and green flagged, where a
+    /// creature nobody controls keeps its rank colour.
+    #[test]
+    fn a_pet_takes_the_player_path_off_its_flag() {
+        let variant = |me: RelUnit, pet: bool| {
+            let mut scene = Scene::new(me, None);
+            let unit = scene.hold(if pet {
+                pet_of(NPC, &me)
+            } else {
+                creature(NPC, HUMAN)
+            });
+            selection_variant(&scene.rel(), Some(&unit), Some(&me), false, false, false)
+        };
+        let me = player(ME, HUMAN);
+        assert_eq!(variant(me, true), RingVariant::Player);
+        assert_eq!(variant(with_flags(me, PVP), true), RingVariant::Friendly);
+        assert_eq!(variant(me, false), RingVariant::Neutral);
     }
 
     /// On the shipped templates, a new human toward an Orc (2) and a Gnome (115): the Horde
