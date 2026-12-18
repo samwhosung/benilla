@@ -127,7 +127,7 @@ impl UiScript {
                     // A layer switched off by `Frame:DisableDrawLayer` hides its regions; skipped
                     // here so each region keeps its own shown state for when the layer returns.
                     if let (Some(r), Some(f)) = (region, owner_frame) {
-                        if f.disabled_layers & (1 << r.draw_layer.index()) != 0 {
+                        if !f.layer_enabled(r.draw_layer) {
                             continue;
                         }
                     }
@@ -193,7 +193,7 @@ impl UiScript {
                             });
                         }
                     }
-                    // A Button's state textures draw by their shown bit like any region. Its
+                    // A Button's textures draw by their shown bit and layer like any region. Its
                     // label paints from its own fields, which the state's embedded font pushed
                     // (`script::button`), so the draw and the measure read one font; only the
                     // pushed text offset is the button's.
@@ -201,12 +201,6 @@ impl UiScript {
                     if let Some(crate::widget::KindState::Button(bs)) =
                         owner_frame.map(|f| &f.kind_state)
                     {
-                        let hovered = owner.is_some() && model.mouseover == owner;
-                        // The press is not read here: the state texture latches on the transition
-                        // (`ButtonState::set_state`). Only the Highlight, unlatched, reads hover.
-                        if !bs.highlight_draws(rh, hovered) {
-                            continue;
-                        }
                         if bs.text == Some(rh) {
                             label_offset = bs.label_offset(model.layout_units());
                         }

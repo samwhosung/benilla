@@ -565,7 +565,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // layer starts at ARTWORK (`0x775640`) and a string naming a layer replaces it (`0x775662`
     // writes only on a hit), so a missing, unknown or non-string argument means ARTWORK. A
     // number passes `lua_isstring` but its text names no layer.
-    for (name, disable) in [("EnableDrawLayer", false), ("DisableDrawLayer", true)] {
+    for (name, on) in [("EnableDrawLayer", true), ("DisableDrawLayer", false)] {
         m.set(
             name,
             lua.create_function(move |lua, (this, layer): (Table, Value)| {
@@ -576,12 +576,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 let h = frame_handle_of(lua, &this)?;
                 let mut model = lua.app_data_mut::<Model>().expect("model");
                 if let Some(frame) = model.arena.frame_mut(h) {
-                    let bit = 1u8 << l.index();
-                    if disable {
-                        frame.disabled_layers |= bit;
-                    } else {
-                        frame.disabled_layers &= !bit;
-                    }
+                    frame.set_layer_enabled(l, on);
                 }
                 Ok(())
             })?,
