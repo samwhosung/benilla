@@ -496,8 +496,8 @@ impl UnitPicker<'_, '_> {
         }
 
         // Pass 2, when nothing hit exactly: the halo, won by the priority ladder, not distance.
-        let halo = best.is_none();
-        if halo {
+        let mut halo = None;
+        if best.is_none() {
             let mut best2: Option<(f32, u32, Entity)> = None;
             let posed = candidates
                 .iter()
@@ -525,6 +525,7 @@ impl UnitPicker<'_, '_> {
                 let wins = best2.is_none_or(|(bt, bp, _)| prio > bp || (prio == bp && t < bt));
                 if wins {
                     best2 = Some((t, prio, entity));
+                    halo = Some(u32::from(priority));
                 }
             }
             best = best2.map(|(t, _, e)| (t, e));
@@ -757,7 +758,7 @@ impl ObjectPicker<'_, '_> {
             target: None,
             guid: None,
             distance: f32::MAX,
-            halo: false,
+            halo: None,
         };
         let Self {
             child_of,
@@ -840,8 +841,8 @@ impl ObjectPicker<'_, '_> {
         // wispy herb clickable around its leaves. Every unit outranks every GameObject on that
         // ladder, so a unit hover keeps it shut. The reference's sticky pick is cross-type and can
         // hold a GameObject over a unit's halo; here the unit wins that pick.
-        let halo = best.is_none();
-        if halo {
+        let mut halo = None;
+        if best.is_none() {
             if unit_hovered.target.is_some() {
                 *sticky = None;
                 return nothing;
@@ -850,40 +851,42 @@ impl ObjectPicker<'_, '_> {
             for (part, hit) in benilla_world::interact::cast_pick_ray_inflated(ray, pickable, parts)
             {
                 let net = resolve_net(part);
+                // `0x480c90`: highlightable 1, else 0. A store not yet streamed reads
+                // highlightable, the eligibility gate's own default.
+                let rank = stores.get(net).map_or(1, |s| {
+                    let reaction = crate::target::cursor_mode::go_reaction(
+                        go_gate.factions.as_deref(),
+                        s.0.gameobject_faction(),
+                        self_store,
+                    );
+                    let go_guid = guids.get(net).ok().map(|g| g.0);
+                    let overrides = crate::target::cursor_mode::GoOverrides {
+                        channel_owned: crate::target::cursor_mode::fishing_channel_owned(
+                            self_store, go_guid,
+                        ),
+                        meeting_stone_queued: crate::target::cursor_mode::meeting_stone_queued(
+                            go_gate
+                                .templates
+                                .of(&s.0)
+                                .and_then(|t| t.meeting_stone)
+                                .map(|m| m.area),
+                            go_gate.queued_area(),
+                        ),
+                    };
+                    u32::from(crate::target::cursor_mode::go_highlightable(
+                        s, reaction, overrides,
+                    ))
+                });
                 let prio = if *sticky == Some(net) {
                     u32::MAX // the sticky cache outranks everything
                 } else {
-                    // `0x480c90`: highlightable 1, else 0. A store not yet streamed reads
-                    // highlightable, the eligibility gate's own default.
-                    stores.get(net).map_or(1, |s| {
-                        let reaction = crate::target::cursor_mode::go_reaction(
-                            go_gate.factions.as_deref(),
-                            s.0.gameobject_faction(),
-                            self_store,
-                        );
-                        let go_guid = guids.get(net).ok().map(|g| g.0);
-                        let overrides = crate::target::cursor_mode::GoOverrides {
-                            channel_owned: crate::target::cursor_mode::fishing_channel_owned(
-                                self_store, go_guid,
-                            ),
-                            meeting_stone_queued: crate::target::cursor_mode::meeting_stone_queued(
-                                go_gate
-                                    .templates
-                                    .of(&s.0)
-                                    .and_then(|t| t.meeting_stone)
-                                    .map(|m| m.area),
-                                go_gate.queued_area(),
-                            ),
-                        };
-                        u32::from(crate::target::cursor_mode::go_highlightable(
-                            s, reaction, overrides,
-                        ))
-                    })
+                    rank
                 };
                 let wins =
                     best2.is_none_or(|(bt, bp, _)| prio > bp || (prio == bp && hit.distance < bt));
                 if wins {
                     best2 = Some((hit.distance, prio, part));
+                    halo = Some(rank);
                 }
             }
             best = best2.map(|(t, _, e)| (t, e));

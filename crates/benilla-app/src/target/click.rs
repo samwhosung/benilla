@@ -3210,7 +3210,7 @@ mod tests {
                 target: Some(stone),
                 guid: Some(STONE),
                 distance: 5.0,
-                halo: false,
+                halo: None,
             },
             cursor: WorldCursor {
                 kind: cursor_mode::CursorKind::Interact,
@@ -3249,7 +3249,7 @@ mod tests {
                 target: Some(stone),
                 guid: Some(STONE),
                 distance: 5.0,
-                halo: false,
+                halo: None,
             },
             cursor: WorldCursor {
                 kind: cursor_mode::CursorKind::Interact,
@@ -3463,7 +3463,7 @@ mod tests {
                 target: Some(object),
                 guid: Some(CHEST),
                 distance,
-                halo: false,
+                halo: None,
             },
             cursor: WorldCursor {
                 kind: cursor_mode::CursorKind::Interact,
@@ -3589,7 +3589,7 @@ mod tests {
                 target: Some(object),
                 guid: Some(CHEST),
                 distance: 2.0,
-                halo: false,
+                halo: None,
             };
             let cursor = world
                 .run_system_once(move |inputs: cursor_mode::CursorInputs| {
@@ -3809,7 +3809,7 @@ mod tests {
                 target: Some(object),
                 guid: Some(CHEST),
                 distance: 2.0,
-                halo: false,
+                halo: None,
             };
             let cursor = world
                 .run_system_once(move |inputs: cursor_mode::CursorInputs| {
@@ -3968,7 +3968,7 @@ mod tests {
             target: Some(object),
             guid: Some(CHEST),
             distance: x,
-            halo: false,
+            halo: None,
         };
         let cursor = world
             .run_system_once(move |inputs: cursor_mode::CursorInputs| {
@@ -4300,7 +4300,7 @@ mod tests {
                 target: Some(chest),
                 guid: Some(CHEST),
                 distance: 20.0,
-                halo: false,
+                halo: None,
             },
             cursor: WorldCursor {
                 kind: cursor_mode::CursorKind::Interact,
@@ -4360,7 +4360,7 @@ mod tests {
                 target: Some(stone),
                 guid: Some(STONE),
                 distance: 50.0,
-                halo: false,
+                halo: None,
             },
             cursor: WorldCursor {
                 kind: cursor_mode::CursorKind::Interact,

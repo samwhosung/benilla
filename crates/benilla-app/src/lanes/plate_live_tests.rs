@@ -321,7 +321,7 @@ fn a_lock_keys_record_rebuilds_the_plate_at_its_packet() {
             target: Some(door),
             guid: Some(DOOR),
             distance: 2.0,
-            halo: false,
+            halo: None,
         },
     );
     let key = SessionEvent::ItemTemplate {
@@ -374,7 +374,7 @@ fn a_record_less_locked_object_shows_its_locked_line() {
             target: Some(door),
             guid: Some(BARE_DOOR),
             distance: 2.0,
-            halo: false,
+            halo: None,
         },
     );
     let look = r#"
