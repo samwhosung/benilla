@@ -1603,7 +1603,7 @@ pub(super) mod tests {
         let slot = manager.backend_mut().0.clone();
         let _h = manager.play(data).expect("play");
 
-        // Let the decode thread fill its ring, then render two and a half loops in one go.
+        // Render two and a half loops, the decode thread filling its ring as it goes.
         let render = |n: usize| -> Vec<f32> {
             let mut guard = slot.lock().unwrap();
             let r = guard.as_mut().expect("renderer started");
@@ -1612,10 +1612,12 @@ pub(super) mod tests {
             r.process(&mut out, 2);
             out.iter().step_by(2).copied().collect()
         };
-        // kira renders in 128-frame chunks and, while its decode ring is short, zero-fills a whole
-        // chunk without advancing the stream (`StreamingSound::process`), so an all-silent chunk
-        // is the decode thread behind, never a gap in the loop: skip it and render on. A loop that
-        // stops at its end never sounds again and fails at the deadline, a bound on a hang.
+        // kira tests its decode ring for two frames only at a chunk's start: short there, it
+        // zero-fills the chunk and keeps the stream where it was; drained partway, it pads the
+        // rest with zeros and skips the frame that comes next (`StreamingSound::process`). So
+        // render one frame a call: a silent one is the decode thread behind, never a gap in the
+        // loop, and is skipped. A loop that stops at its end never sounds again and fails at the
+        // deadline.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let mut heard = Vec::new();
         while heard.len() < FRAMES * 5 / 2 {
@@ -1623,7 +1625,7 @@ pub(super) mod tests {
                 std::time::Instant::now() < deadline,
                 "the loop stopped sounding"
             );
-            let chunk = render(128);
+            let chunk = render(1);
             if chunk.iter().all(|v| v.abs() < 1e-4) {
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 continue;
