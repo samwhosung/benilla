@@ -27,8 +27,6 @@ arboard = "3"
 benilla-ui = { path = "../benilla-ui" }
 bevy.workspace = true
 wgpu.workspace = true
-# The release allocator (`lib.rs`); `default-features = false` leaves out its secure mode.
-mimalloc = { version = "0.1", default-features = false }
 bevy_egui = { version = "0.39", optional = true }
 bytemuck = { version = "1", features = ["derive"] }
 # `f16` decode for the `WOW_BOOTH_DUMP` dump of the `Rgba16Float` booth targets.

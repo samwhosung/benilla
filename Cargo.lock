@@ -484,6 +484,7 @@ version = "0.3.1"
 dependencies = [
  "benilla-app",
  "benilla-buildstamp",
+ "mimalloc",
 ]
 
 [[package]]
@@ -524,7 +525,6 @@ dependencies = [
  "kira",
  "libc",
  "md-5",
- "mimalloc",
  "mint",
  "naga",
  "num-bigint",
