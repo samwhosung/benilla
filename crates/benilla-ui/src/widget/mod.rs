@@ -10,11 +10,6 @@ use crate::order::{DrawLayer, Strata};
 /// about 2.384e-7), the same one the layout's `OnSizeChanged` gate uses.
 pub const SCALE_EPS: f64 = crate::layout::SIZE_EPS;
 
-/// HIGHLIGHT's bit in [`Frame::disabled_layers`]: off from the constructor (`0x76933e`), on while
-/// the frame holds the hover (the base enter `0x76b6a0` and leave `0x76b6f0`) or its highlight is
-/// locked (`0x76c2e0`).
-pub const HIGHLIGHT_LAYER_BIT: u8 = 1 << DrawLayer::Highlight.index();
-
 // ── Handles ──────────────────────────────────────────────────────────────────────────────────
 
 /// A generational handle to a [`Frame`]: it stops resolving once the frame is destroyed.
@@ -167,7 +162,7 @@ pub struct Frame {
     /// Layers switched off by `DisableDrawLayer` (`0x775680`) and back on by `EnableDrawLayer`
     /// (`0x7755b0`), bit `n` for [`DrawLayer::index`] `n`: a frame-level mask, so each region
     /// keeps its own shown state underneath. A frame is built with HIGHLIGHT off and the rest on
-    /// (`0x769322`-`0x76933e`): the hover turns it on ([`HIGHLIGHT_LAYER_BIT`]).
+    /// (`0x769322`-`0x76933e`): the hover or a lock turns it on.
     pub disabled_layers: u8,
     /// The global name, which a later duplicate carries without owning ([`WidgetArena::lookup`]).
     pub name: Option<String>,
@@ -288,6 +283,21 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Switch a draw layer on (`0x76a710`) or off (`0x76a730`).
+    pub fn set_layer_enabled(&mut self, layer: DrawLayer, on: bool) {
+        let bit = 1 << layer.index();
+        if on {
+            self.disabled_layers &= !bit;
+        } else {
+            self.disabled_layers |= bit;
+        }
+    }
+
+    /// Whether a draw layer is on (`[frame+0x198 + 4·layer]`), so its regions draw.
+    pub fn layer_enabled(&self, layer: DrawLayer) -> bool {
+        self.disabled_layers & (1 << layer.index()) == 0
+    }
+
     /// Its place on the list of every live frame (`root+0xcc4`), creation order.
     pub(crate) fn created(&self) -> u64 {
         self.created
@@ -604,7 +614,7 @@ impl WidgetArena {
         let alpha = 255u8;
 
         let frame = Frame {
-            disabled_layers: HIGHLIGHT_LAYER_BIT,
+            disabled_layers: 1 << DrawLayer::Highlight.index(),
             kind,
             name: name.clone(),
             parent,

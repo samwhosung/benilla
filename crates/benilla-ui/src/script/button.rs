@@ -182,13 +182,16 @@ pub(super) fn refresh_label(model: &mut Model, h: FrameHandle) {
 /// disabled font in state 0 (`0x77985c`), else the highlight font while the HIGHLIGHT layer is on
 /// (`+0x1a8`, `0x77983c`), else the normal one. The link applies every group the font holds
 /// through the label's mask, so a state font that holds no colour leaves the colour the last one
-/// gave, and a label's own setter outlasts every state. Here the layer is on while the cursor is
-/// over the button or `LockHighlight` holds, as the highlight texture draws. Relinking the font it
-/// already follows does nothing (`0x770c6a`).
+/// gave, and a label's own setter outlasts every state. Relinking the font it already follows does
+/// nothing (`0x770c6a`).
 fn relink_label(model: &mut Model, h: FrameHandle) {
-    let (rh, state, locked) = match model.arena.frame(h).map(|f| &f.kind_state) {
-        Some(KindState::Button(bs)) => match bs.text {
-            Some(rh) => (rh, bs.button_state(), bs.locked_highlight),
+    let Some(frame) = model.arena.frame(h) else {
+        return;
+    };
+    let lit = frame.layer_enabled(DrawLayer::Highlight);
+    let (rh, state) = match &frame.kind_state {
+        KindState::Button(bs) => match bs.text {
+            Some(rh) => (rh, bs.button_state()),
             None => return,
         },
         _ => return,
@@ -198,7 +201,7 @@ fn relink_label(model: &mut Model, h: FrameHandle) {
     };
     let to = if state == ButtonVisualState::Disabled {
         f.disabled
-    } else if locked || model.mouseover == Some(h) {
+    } else if lit {
         f.highlight
     } else {
         f.normal
@@ -379,7 +382,7 @@ fn apply_enabled(lua: &Lua, h: FrameHandle, on: bool) -> mlua::Result<()> {
         _ => return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
     };
     if !on {
-        frame.disabled_layers |= crate::widget::HIGHLIGHT_LAYER_BIT;
+        frame.set_layer_enabled(DrawLayer::Highlight, false);
     }
     super::region::apply_shown_writes(&mut model, writes);
     relink_after_change(&mut model, h);
@@ -954,11 +957,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 })?;
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
                 let hovered = model.mouseover == Some(h);
-                if let (true, Some(frame)) = (changed, model.arena.frame_mut(h)) {
-                    if on {
-                        frame.disabled_layers &= !crate::widget::HIGHLIGHT_LAYER_BIT;
-                    } else if !hovered {
-                        frame.disabled_layers |= crate::widget::HIGHLIGHT_LAYER_BIT;
+                if changed && (on || !hovered) {
+                    if let Some(frame) = model.arena.frame_mut(h) {
+                        frame.set_layer_enabled(DrawLayer::Highlight, on);
                     }
                 }
                 refresh_label(&mut model, h);

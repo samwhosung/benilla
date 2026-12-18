@@ -262,9 +262,8 @@ impl UiScript {
                 // drag-registered one. A disabled Button runs neither script, on either side, and
                 // is still the hover: the reference moves `[root+0x7c]` before either notify.
                 let old_id = old_id.filter(|_| button::hover_notify_runs(&model, old_handle));
-                let enter_id = new_id.filter(|_| button::hover_notify_runs(&model, new_handle));
                 let leave = old_handle.map(|h| (h, old_id));
-                (leave, drag_start, enter_id, slider_change, color_change)
+                (leave, drag_start, new_id, slider_change, color_change)
             }
         };
         // A thumb drag fires `OnValueChanged`, outside the borrow.
@@ -300,6 +299,9 @@ impl UiScript {
         if let Some((h, script)) = leave {
             super::mouseover::leave(&self.lua, h, script);
         }
+        // A Button's enter reads its state as it runs (`0x779490`), after what the leave did to it.
+        let enter_id =
+            enter_id.filter(|_| button::hover_notify_runs(&self.model_ref(), new_handle));
         if let (Some(nid), Some(h)) = (enter_id, new_handle) {
             super::mouseover::enter(&self.lua, h, nid);
         }

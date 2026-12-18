@@ -1282,15 +1282,6 @@ impl Plate {
             }
             // The glow really shows, as addons read mouseover from it; it only paints nothing.
             model.set_region_hidden(glow, !state.hovered);
-            // Its layer, HIGHLIGHT, follows the hover as the base enter and leave turn it
-            // (`0x76b6a0`, `0x76b6f0`), so an addon's glow art paints only on the hovered plate.
-            if let Some(f) = model.arena.frame_mut(frame) {
-                if state.hovered {
-                    f.disabled_layers &= !crate::widget::HIGHLIGHT_LAYER_BIT;
-                } else {
-                    f.disabled_layers |= crate::widget::HIGHLIGHT_LAYER_BIT;
-                }
-            }
         }
         model.nameplates.plates[i].shown = Some(Shown {
             seat: Some(state.top_centre),

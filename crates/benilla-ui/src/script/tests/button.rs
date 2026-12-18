@@ -298,6 +298,75 @@ fn the_highlight_layer_draws_only_while_hovered_or_locked() {
     assert!(s.errors().is_empty(), "{:?}", s.errors());
 }
 
+/// The layer is the highlight texture's and the label font's only hover gate (`0x76b3a6`,
+/// `0x77983c`): `EnableDrawLayer` lights the texture off the hover, and a lock that a disable
+/// darkened leaves the label on its normal font.
+#[test]
+fn the_highlight_texture_and_label_font_follow_the_layer() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    s.run(
+        r#"
+        local b = CreateFrame("Button", "GateBtn")
+        b:SetPoint("BOTTOMLEFT", 0, 0); b:SetWidth(100); b:SetHeight(100)
+        b:SetHighlightTexture("Interface\\H.blp")
+        b:SetTextColor(1, 0, 0); b:SetHighlightTextColor(0, 1, 0)
+        b:SetText("x")
+        function Green() local _, g = GateBtn:GetFontString():GetTextColor() return g > 0.5 end
+    "#,
+    )
+    .unwrap();
+    s.resolve();
+    let lit = |s: &UiScript| {
+        s.extract().iter().any(|q| {
+            matches!(&q.content, QuadContent::Texture { path: Some(p), .. } if p.contains("H.blp"))
+        })
+    };
+    let green = |s: &UiScript| s.eval::<bool>("return Green()").unwrap();
+
+    assert!(!lit(&s) && !green(&s), "at rest");
+    s.run(r#"GateBtn:EnableDrawLayer("HIGHLIGHT")"#).unwrap();
+    assert!(lit(&s), "the layer alone lights the texture");
+    s.run(r#"GateBtn:DisableDrawLayer("HIGHLIGHT") GateBtn:LockHighlight()"#)
+        .unwrap();
+    assert!(lit(&s) && green(&s), "locked");
+    s.run("GateBtn:Disable() GateBtn:Enable()").unwrap();
+    assert!(!lit(&s) && !green(&s), "the disable darkened the lock");
+    assert!(s.errors().is_empty(), "{:?}", s.errors());
+}
+
+/// A Button's enter reads its state as it runs (`0x779490`), after the old frame's leave: one the
+/// leave's `OnLeave` disabled gets no `OnEnter` and stays dark.
+#[test]
+fn a_button_disabled_by_the_old_frames_leave_gets_no_enter() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    s.run(
+        r#"
+        local a = CreateFrame("Button", "LeaveBtn")
+        a:SetPoint("BOTTOMLEFT", 0, 0); a:SetWidth(100); a:SetHeight(100)
+        local b = CreateFrame("Button", "EnterBtn")
+        b:SetPoint("BOTTOMLEFT", 200, 0); b:SetWidth(100); b:SetHeight(100)
+        b:SetHighlightTexture("Interface\\H.blp")
+        entered = 0
+        b:SetScript("OnEnter", function() entered = entered + 1 end)
+        a:SetScript("OnLeave", function() EnterBtn:Disable() end)
+    "#,
+    )
+    .unwrap();
+    s.resolve();
+    s.mouse_move(50.0, 50.0);
+    s.mouse_move(250.0, 50.0);
+    assert_eq!(s.eval::<i64>("return entered").unwrap(), 0);
+    assert!(
+        !s.extract().iter().any(|q| {
+            matches!(&q.content, QuadContent::Texture { path: Some(p), .. } if p.contains("H.blp"))
+        }),
+        "dark"
+    );
+    assert!(s.errors().is_empty(), "{:?}", s.errors());
+}
+
 /// `CButton::OnMouseDown` shows the pushed texture when the button is registered for that mouse
 /// button, up or down (`0x77924b`: `[this+0x330] & (m | m << 8)`), whether or not a click fires.
 #[test]

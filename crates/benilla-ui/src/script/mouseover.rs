@@ -11,7 +11,8 @@
 
 use mlua::Lua;
 
-use crate::widget::{FrameHandle, FrameKind, KindState, HIGHLIGHT_LAYER_BIT};
+use crate::order::DrawLayer;
+use crate::widget::{FrameHandle, FrameKind, KindState};
 
 use super::live::LiveQuery;
 use super::{event, Model, UiScript};
@@ -115,11 +116,7 @@ fn set_hover_highlight(model: &mut Model, h: FrameHandle, on: bool) {
     if matches!(&frame.kind_state, KindState::Button(bs) if bs.locked_highlight) {
         return;
     }
-    if on {
-        frame.disabled_layers &= !HIGHLIGHT_LAYER_BIT;
-    } else {
-        frame.disabled_layers |= HIGHLIGHT_LAYER_BIT;
-    }
+    frame.set_layer_enabled(DrawLayer::Highlight, on);
 }
 
 /// The publisher behind the change check: an unchanged mouseover does nothing (`0x4820b5`). A
