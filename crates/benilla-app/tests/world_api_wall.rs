@@ -90,6 +90,7 @@ const PUBLISHED: &[(&str, &str)] = &[
     ("build_id::banner", "record"),
     ("collision::ColliderEpoch", "record"),
     ("collision::MoverTraceExclusions", "record"),
+    ("collision::ObjectHull", "record"),
     ("collision::WorldCollision", "record"),
     ("collision::reference::Facets", "record"),
     ("decal::WorldDecal", "record"),

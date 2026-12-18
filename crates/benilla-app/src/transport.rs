@@ -19,7 +19,7 @@ use std::time::Instant;
 
 // avian's own AABB and collider-tree refresh, run a second time each frame in the chain below.
 use avian3d::collider_tree::update_moved_collider_aabbs as republish_moved_collider_aabbs;
-use avian3d::prelude::{Collider, Position, RigidBody, RigidBodyColliders, Rotation};
+use avian3d::prelude::{Collider, Position, RigidBody, Rotation};
 use benilla_formats::{
     elevator_period_ms, elevator_sample, load_elevator_paths, load_taxi_path_nodes,
     ElevatorKeyframe, ElevatorPaths, ShipAnim, TaxiPathNodes, TransportSample, TransportTimetable,
@@ -220,6 +220,14 @@ struct Lift {
 }
 
 impl Transport {
+    /// Whether the transport's tick sweeps each mover it carries along its move (the carrier
+    /// push `0x6343b0`). A type 11's does: `0x5f5f10` holds the push's one call site
+    /// (`0x5f615e`). A type 15's (`0x5f50a0`) hands its passengers the new frame (`0x5f53f3` on)
+    /// and sweeps nothing, so a ship carries its riders through whatever its berth overlaps.
+    pub(crate) fn sweeps_riders(&self) -> bool {
+        matches!(self.drive, Drive::Lift(_))
+    }
+
     /// Which drive is underneath, for the instruments only (`WOW_LIFT_CENSUS`).
     pub(crate) fn drive_label(&self) -> &'static str {
         match &self.drive {
@@ -652,11 +660,12 @@ pub(crate) fn on_deck(
 /// rider whose transport is not streamed keeps its last world pose; the server despawns the pair
 /// together.
 ///
-/// A remote player aboard takes the carrier push (`0x6343b0`), as the local player does in
-/// [`crate::player::ride`]: its body swept from where the deck's last pose carried it to where
-/// this one does, against the world without the deck; a rider that meets something stops there,
-/// starts a fall (`0x7c61c0`) and leaves the transport (`0x617100(0, 0)`), so its dead-reckoning
-/// resolves it in the world until a packet seats it again.
+/// A remote player aboard a lift takes its carrier push (`0x6343b0`,
+/// [`Transport::sweeps_riders`]), as the local player does in [`crate::player::ride`]: its body
+/// swept from where the deck's last pose carried it to where this one does, against the world
+/// without its game objects; a rider that meets something stops there, starts a fall (`0x7c61c0`)
+/// and leaves the transport (`0x617100(0, 0)`), so its dead-reckoning resolves it in the world
+/// until a packet seats it again.
 ///
 /// Deviation: a mover with no relayed moves (a creature aboard) and a rider walking a deck path
 /// are carried without the push, because benilla dead-reckons neither on a body of its own: the
@@ -666,10 +675,7 @@ fn compose_riders(
     mut commands: Commands,
     guid_index: Res<crate::net::GuidIndex>,
     world: benilla_world::collision::WorldCollision,
-    boats: Query<
-        (&Transform, Option<&RigidBodyColliders>),
-        (With<Transport>, Without<TransportRider>),
-    >,
+    boats: Query<(&Transform, &Transport), Without<TransportRider>>,
     sizes: Query<(
         Option<&crate::entities::CollisionBody>,
         Option<&crate::entities::CollisionHeight>,
@@ -694,7 +700,7 @@ fn compose_riders(
         let Some(&boat_entity) = guid_index.0.get(&rider.transport_guid) else {
             continue;
         };
-        let Ok((boat, deck)) = boats.get(boat_entity) else {
+        let Ok((boat, transport)) = boats.get(boat_entity) else {
             continue;
         };
         let (mut at, yaw) = on_deck(boat, rider.local_pos, rider.local_orientation);
@@ -707,7 +713,7 @@ fn compose_riders(
         let on_path = path.is_some_and(|s| s.deck.is_some());
         if let Some((_, last)) = carried
             .get(&e)
-            .filter(|(d, _)| *d == boat_entity && !on_path)
+            .filter(|(d, _)| *d == boat_entity && !on_path && transport.sweeps_riders())
         {
             let from = on_deck(last, rider.local_pos, rider.local_orientation).0;
             let want = (at - from).length();
@@ -715,17 +721,12 @@ fn compose_riders(
             let mut body = benilla_collision::assemble::Body::default();
             body.st.radius = size.copied().unwrap_or_default().radius;
             body.height = height.map_or(crate::player::CAPSULE_HEIGHT, |h| h.0);
-            let mut own: Vec<Entity> = deck.map(|c| c.iter().collect()).unwrap_or_default();
-            own.push(boat_entity);
             if let Some(t) = crate::player::mover::carrier_sweep(
                 &body,
                 &world,
                 bevy_to_wow(from),
                 bevy_to_wow(at),
-                &own,
-            )
-            .filter(|&t| crate::player::mover::carrier_stops(t, want))
-            {
+            ) {
                 at = from + (at - from).normalize_or_zero() * t;
                 pushed_off = true;
                 benilla_assets::trace::line(
@@ -901,12 +902,13 @@ mod tests {
     use super::*;
     use benilla_formats::ElevatorKeyframe;
 
-    /// The carrier push (`0x6343b0`) on a remote player aboard: a deck that carries the rider
-    /// into a wall stops it at the wall, which starts its fall and takes it off the transport;
-    /// the deck itself is not in the push's world, and a carry in the clear moves it with the deck.
-    #[test]
-    fn a_deck_that_carries_a_remote_rider_into_a_wall_pushes_it_off() {
-        use crate::creature_anim::move_flags::FALLING;
+    /// A remote rider seated 1 yd along +x on `transport`'s deck at the origin, radius 0.3, with
+    /// a wall at x = 2 facing it: the rider's position and whether it is still aboard after the
+    /// deck is carried to each x of `carries` in turn (the first seats the deck's pose).
+    fn remote_rider_carried_toward_a_wall(
+        transport: Transport,
+        carries: &[f32],
+    ) -> (Vec<(Vec3, bool)>, crate::net::RemoteMotion) {
         use crate::net::RemoteMotion;
         use avian3d::prelude::PhysicsPlugins;
         use benilla_assets::coords::{bevy_to_wow, wow_to_bevy};
@@ -921,7 +923,6 @@ mod tests {
             PhysicsPlugins::new(bevy::app::PostUpdate),
         ));
         app.init_asset::<Mesh>();
-        // A wall at x = 2 facing −x, toward a rider carried along +x.
         let (x, w) = (2.0, 3.0);
         let verts = vec![
             Vec3::new(x, 0.0, -w),
@@ -936,11 +937,7 @@ mod tests {
         ));
         let deck = app
             .world_mut()
-            .spawn((
-                Transform::default(),
-                crate::net::Guid(DECK),
-                Transport::parked_for_test(),
-            ))
+            .spawn((Transform::default(), crate::net::Guid(DECK), transport))
             .id();
         app.insert_resource(crate::net::GuidIndex([(DECK, deck)].into_iter().collect()));
         let seat = Vec3::new(1.0, 0.1, 0.0);
@@ -962,27 +959,41 @@ mod tests {
             .id();
         app.update();
         let compose = app.world_mut().register_system(compose_riders);
-        let carry_to = |app: &mut App, deck_x: f32| {
-            app.world_mut()
-                .entity_mut(deck)
-                .get_mut::<Transform>()
-                .unwrap()
-                .translation
-                .x = deck_x;
-            app.world_mut().run_system(compose).expect("runs");
-            app.world_mut().flush();
-            let pos = wow_to_bevy(app.world().get::<RemoteMotion>(rider).unwrap().wow_pos);
-            (pos, app.world().get::<TransportRider>(rider).is_some())
-        };
+        let seen = carries
+            .iter()
+            .map(|&deck_x| {
+                app.world_mut()
+                    .entity_mut(deck)
+                    .get_mut::<Transform>()
+                    .unwrap()
+                    .translation
+                    .x = deck_x;
+                app.world_mut().run_system(compose).expect("runs");
+                app.world_mut().flush();
+                let pos = wow_to_bevy(app.world().get::<RemoteMotion>(rider).unwrap().wow_pos);
+                (pos, app.world().get::<TransportRider>(rider).is_some())
+            })
+            .collect();
+        let rm = app.world().get::<RemoteMotion>(rider).unwrap().clone();
+        (seen, rm)
+    }
+
+    /// The carrier push (`0x6343b0`) on a remote player aboard a lift: a deck that carries the
+    /// rider into a wall stops it at the wall, which starts its fall and takes it off the
+    /// transport, and a carry in the clear moves it with the deck.
+    #[test]
+    fn a_lift_that_carries_a_remote_rider_into_a_wall_pushes_it_off() {
+        use crate::creature_anim::move_flags::FALLING;
         // The first carry seats the deck's pose; there is nothing to sweep from yet.
-        carry_to(&mut app, 0.0);
-        let (pos, aboard) = carry_to(&mut app, 0.5);
+        let (seen, rm) =
+            remote_rider_carried_toward_a_wall(Transport::parked_for_test(), &[0.0, 0.5, 2.0]);
+        let (pos, aboard) = seen[1];
         assert!(
             aboard && (pos.x - 1.5).abs() < 1.0e-4,
             "a carry in the clear moves the rider with the deck: x {}",
             pos.x
         );
-        let (pos, aboard) = carry_to(&mut app, 2.0);
+        let (pos, aboard) = seen[2];
         assert!(
             !aboard,
             "carried into the wall, the rider leaves the transport"
@@ -992,10 +1003,24 @@ mod tests {
             "and stops at the wall, its box against it: x {}",
             pos.x
         );
-        let rm = app.world().get::<RemoteMotion>(rider).unwrap();
         assert!(
             rm.flags & FALLING != 0 && rm.vertical_velocity == 0.0,
             "and starts a fall from rest"
+        );
+    }
+
+    /// A ship's tick (`0x5f50a0`) sweeps no rider, so one aboard is carried through a wall.
+    #[test]
+    fn a_ship_carries_a_remote_rider_through_a_wall() {
+        let (seen, _) = remote_rider_carried_toward_a_wall(
+            Transport::sailing_for_test((0, 0)),
+            &[0.0, 0.5, 2.0],
+        );
+        let (pos, aboard) = seen[2];
+        assert!(
+            aboard && (pos.x - 3.0).abs() < 1.0e-4,
+            "a ship does not sweep its riders: x {}",
+            pos.x
         );
     }
 

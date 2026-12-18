@@ -489,8 +489,6 @@ struct ReferenceWorld<'a, 'w, 's> {
     /// queries liquid rather than sweeping it, and that height is what every other water rule here
     /// reads.
     water: Option<f32>,
-    /// Colliders the query leaves out: a carrier push's own transport.
-    excluded: Vec<Entity>,
 }
 
 impl benilla_collision::assemble::World for ReferenceWorld<'_, '_, '_> {
@@ -501,14 +499,9 @@ impl benilla_collision::assemble::World for ReferenceWorld<'_, '_, '_> {
         max: [f32; 3],
         out: &mut Vec<benilla_collision::resolve_clip::HitRecord>,
     ) -> bool {
-        let ok = self.world.query_facets_excluding(
-            gate,
-            min,
-            max,
-            self.mask,
-            &self.excluded,
-            &mut self.facets,
-        );
+        let ok = self
+            .world
+            .query_facets_gated(gate, min, max, self.mask, &mut self.facets);
         if let Some(z) = self.water.filter(|z| (min[2]..=max[2]).contains(z)) {
             // The surface as two upward facets over the query box, wound as a floor.
             let (x0, y0, x1, y1) = (min[0] - 1.0, min[1] - 1.0, max[0] + 1.0, max[1] + 1.0);
@@ -617,7 +610,6 @@ pub(super) fn resolve_swim(
         mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS,
         facets: Default::default(),
         water: None,
-        excluded: Vec::new(),
     };
     let mut buf = Vec::new();
     benilla_collision::assemble::resolve(body, disp, ms, &mut buf, &mut q, reference_fall_drop);
@@ -717,73 +709,59 @@ pub(crate) fn resolve_body(
             },
         facets: Default::default(),
         water,
-        excluded: Vec::new(),
     };
     resolve_passes(body, &mut q, disp, ms, walk)
 }
 
-/// The transport's carrier push (`0x6343b0`): the rider's reference body swept from `from` to
-/// `to` (Bevy), where the deck carries it, against the world without the transport's own colliders
-/// `deck` (the push queries with the class word 0x111, no game object). The travel allowed, `None`
-/// when the world under the box is not loaded (the push then moves nothing, as the reference
-/// returns after a failed query).
+/// A lift's carrier push (`0x6343b0`): the rider's reference body swept from `from` to `to`
+/// (Bevy), where the deck carries it ([`carrier_sweep`]). The travel a facet stops it after, `None`
+/// when it rides on.
 pub(super) fn carrier_push(
     player: &mut Player,
     world: &benilla_world::collision::WorldCollision<'_, '_>,
     from: Vec3,
     to: Vec3,
-    deck: &[Entity],
 ) -> Option<f32> {
     use benilla_assets::coords::bevy_to_wow;
     let player_pos = player.pos;
     player.pos = from;
     shape_reference_body(player);
     player.pos = player_pos;
-    carrier_sweep(
-        &player.ref_body,
-        world,
-        bevy_to_wow(from),
-        bevy_to_wow(to),
-        deck,
-    )
+    carrier_sweep(&player.ref_body, world, bevy_to_wow(from), bevy_to_wow(to))
 }
 
 /// The carrier push's sweep (`0x6343b0`) for any carried body: `body`'s volume from `from` to
-/// `to` (WoW axes) against the world without the transport's colliders `deck`. The travel allowed,
-/// `None` when the world under the box is not loaded.
+/// `to` (WoW axes) against the world the push's own class word lists
+/// ([`CARRIER_PUSH_CLASS`](benilla_world::collision::WorldCollision::CARRIER_PUSH_CLASS)), which
+/// holds no game object, so neither the transport that carries the body nor a door or another
+/// transport in its way. The travel when a facet stops the body (`0x6345cb`: the sweep's hit is
+/// not the list's count), a contact at the sweep's start included; `None` when it rides on, in the
+/// clear or over a world not loaded under the box (`0x634524`: the push returns after a failed
+/// query).
 pub(crate) fn carrier_sweep(
     body: &benilla_collision::assemble::Body,
     world: &benilla_world::collision::WorldCollision<'_, '_>,
     from: [f32; 3],
     to: [f32; 3],
-    deck: &[Entity],
 ) -> Option<f32> {
     let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
     let dist = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
     if dist < 1.0e-6 {
-        return Some(dist);
+        return None;
     }
     let mut swept = *body;
     swept.st.pos = from;
     let mut q = ReferenceWorld {
         world,
-        mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS,
+        mask: benilla_world::collision::WorldCollision::CARRIER_PUSH_CLASS,
         facets: Default::default(),
         water: None,
-        excluded: deck.to_vec(),
     };
     let u = [delta[0] / dist, delta[1] / dist, delta[2] / dist];
-    benilla_collision::assemble::sweep_body(&swept, u, dist, &mut q).map(|(t, _)| t)
-}
-
-/// Whether a carrier push that allowed `t` of the deck's `want` yd stops the rider.
-///
-/// Deviation: a contact at the start of the sweep (travel under 1/720 yd) does not push, where the
-/// reference stops the rider there, because benilla's world can overlap a deck at its berth (a
-/// pier's collision through a docked boat's rail), which would push the rider off on every frame
-/// of the docking.
-pub(crate) fn carrier_stops(t: f32, want: f32) -> bool {
-    t > 1.0 / 720.0 && t + 1.0e-4 < want
+    match benilla_collision::assemble::sweep_body(&swept, u, dist, &mut q)? {
+        (t, Some(_)) => Some(t),
+        (_, None) => None,
+    }
 }
 
 /// One sweep `0x632ba0` of the reference body straight down from the feet for `dist`: the travel
@@ -800,7 +778,6 @@ pub(super) fn probe_down(
         mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS,
         facets: Default::default(),
         water: None,
-        excluded: Vec::new(),
     };
     benilla_collision::assemble::sweep_body(&player.ref_body, [0.0, 0.0, -1.0], dist, &mut q)
 }
@@ -878,7 +855,6 @@ pub(super) fn resolve_reference(
             },
         facets: Default::default(),
         water: water_floor,
-        excluded: Vec::new(),
     };
     let walk = bevy_to_wow(Vec3::new(walk.x, 0.0, walk.z));
     let r = resolve_passes(body, &mut q, disp, ms, || [walk[0], walk[1]]);
@@ -1153,7 +1129,6 @@ mod tests {
                     mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS,
                     facets: Default::default(),
                     water: None,
-                    excluded: Vec::new(),
                 };
                 let first = benilla_collision::assemble::resolve(
                     &mut one,

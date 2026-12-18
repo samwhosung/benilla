@@ -81,6 +81,10 @@ impl WorldCollision<'_, '_> {
     /// [`Self::query_facets`] gathering over `min..max` but answering the readiness of the
     /// reference's own box `gate`, which `min..max` holds: the reference mover widens its gather to
     /// cover the sweeps that would re-gather, and the gate must stay the reference's.
+    ///
+    /// A game object's mesh ([`super::ObjectHull`]) is listed only under a word with a bit of
+    /// [`Self::OBJECT_CLASSES`]: the mover's own has one, the carrier push's
+    /// ([`Self::CARRIER_PUSH_CLASS`]) none.
     pub fn query_facets_gated(
         &self,
         gate: ([f32; 3], [f32; 3]),
@@ -89,44 +93,26 @@ impl WorldCollision<'_, '_> {
         mask: u32,
         out: &mut Facets,
     ) -> bool {
-        self.query_facets_excluding(gate, min, max, mask, &[], out)
-    }
-
-    /// [`Self::query_facets_gated`] leaving out the colliders `excluded`: a transport's carrier
-    /// push (`0x6343b0`) queries with the class word 0x111, which holds no game object, so the
-    /// transport's own deck is not in its list.
-    pub fn query_facets_excluding(
-        &self,
-        gate: ([f32; 3], [f32; 3]),
-        min: [f32; 3],
-        max: [f32; 3],
-        mask: u32,
-        excluded: &[Entity],
-        out: &mut Facets,
-    ) -> bool {
         out.clear();
         if !self.gather_ready(gate.0, gate.1, mask) {
             return false;
         }
+        let objects = mask & Self::OBJECT_CLASSES != 0;
         let (a, b) = (wow_to_bevy(min), wow_to_bevy(max));
         let pad = Vec3::splat(OUTCODE_EPS);
         let bevy_box = ColliderAabb {
             min: a.min(b) - pad,
             max: a.max(b) + pad,
         };
-        // `with_excluded_entities` replaces the set: the mover's own exclusions join the caller's.
-        let filter = Self::body_filter().with_excluded_entities(
-            self.exclusions
-                .0
-                .iter()
-                .copied()
-                .chain(excluded.iter().copied()),
-        );
+        let filter = Self::body_filter().with_excluded_entities(self.exclusions.0.iter().copied());
         for entity in self.ms.spatial_query.aabb_intersections_with_aabb(bevy_box) {
             let Ok((collider, pos, rot, layers)) = self.ms.colliders.get(entity) else {
                 continue;
             };
             if !filter.test(entity, layers.copied().unwrap_or_default()) {
+                continue;
+            }
+            if !objects && self.objects.contains(entity) {
                 continue;
             }
             let Some(trimesh) = collider.shape_scaled().as_trimesh() else {
@@ -176,6 +162,13 @@ mod tests {
     }
 
     fn world_with(tris_wow: &[[[f32; 3]; 3]]) -> App {
+        world_with_object(tris_wow, &[])
+    }
+
+    /// [`world_with`] and a second trimesh `object`, a game object's ([`ObjectHull`]).
+    ///
+    /// [`ObjectHull`]: super::super::ObjectHull
+    fn world_with_object(tris_wow: &[[[f32; 3]; 3]], object: &[[[f32; 3]; 3]]) -> App {
         let mut app = App::new();
         app.init_resource::<super::super::MoverTraceExclusions>();
         app.add_plugins((
@@ -198,6 +191,18 @@ mod tests {
             Collider::trimesh(verts, idx),
             Transform::default(),
         ));
+        if !object.is_empty() {
+            let verts: Vec<Vec3> = object.concat().into_iter().map(wow_to_bevy).collect();
+            let idx = (0..object.len() as u32)
+                .map(|i| [3 * i, 3 * i + 1, 3 * i + 2])
+                .collect();
+            app.world_mut().spawn((
+                RigidBody::Static,
+                Collider::trimesh(verts, idx),
+                Transform::default(),
+                super::super::ObjectHull,
+            ));
+        }
         app.update();
         app
     }
@@ -237,6 +242,39 @@ mod tests {
                 "vertices keep their WoW z"
             );
         }
+    }
+
+    /// The entity leg runs under a bit of 0xf00000 alone (`0x6abe7b`): the mover's word lists a
+    /// game object's mesh and the carrier push's, which has none of those bits, does not.
+    #[test]
+    fn a_word_without_the_object_classes_lists_no_game_object() {
+        let mut app = world_with_object(&floor(2.0), &floor(3.0));
+        let mut heights = |mask: u32| {
+            app.world_mut()
+                .run_system_once(move |world: WorldCollision| {
+                    let mut out = Facets::default();
+                    assert!(world.query_facets([-1.0, -1.0, 1.5], [1.0, 1.0, 4.0], mask, &mut out));
+                    let mut z: Vec<f32> = out.records.iter().map(|r| r.basis[0][2]).collect();
+                    z.sort_by(f32::total_cmp);
+                    z
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            heights(WorldCollision::UNIT_MOVER_CLASS),
+            [2.0, 2.0, 3.0, 3.0],
+            "the mover's word lists the map's floor and the game object's"
+        );
+        assert_eq!(
+            heights(WorldCollision::CARRIER_PUSH_CLASS),
+            [2.0, 2.0],
+            "the push's word lists the map's alone"
+        );
+        assert_eq!(
+            WorldCollision::CARRIER_PUSH_CLASS,
+            WorldCollision::UNIT_MOVER_CLASS & !WorldCollision::OBJECT_CLASSES,
+            "the push's word is the mover's without its object bit"
+        );
     }
 
     #[test]

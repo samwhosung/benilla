@@ -299,14 +299,10 @@ pub(super) type TransportQuery<'w, 's> = Query<
         &'static crate::net::Guid,
         Option<&'static avian3d::prelude::ColliderAabb>,
         Option<&'static crate::transport::TransportVolume>,
-        // The deck's colliders, which the carrier push leaves out of its query (`0x6343b0`).
-        Option<&'static avian3d::prelude::RigidBodyColliders>,
+        // Whether its tick sweeps its riders (`0x6343b0`).
+        &'static crate::transport::Transport,
     ),
-    (
-        With<crate::transport::Transport>,
-        Without<Embodied>,
-        Without<FlyCam>,
-    ),
+    (Without<Embodied>, Without<FlyCam>),
 >;
 
 /// The stream focus's publish and the post-snap hold's release, which write the player's settle
