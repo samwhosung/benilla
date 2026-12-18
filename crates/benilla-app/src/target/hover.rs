@@ -2,7 +2,7 @@
 //! GameObject into [`super::HoveredObject`], as the reference's pick (`0x481190` → `0x7089c0`)
 //! finds them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use benilla_assets::ModelAnimations;
 use benilla_protocol::EntityKind;
@@ -18,7 +18,8 @@ use crate::ui_script::PointerOverUi;
 use benilla_world::billboard::BillboardCard;
 use benilla_world::collision::PickOccluder;
 use benilla_world::interact::{
-    ray_mesh_bounds, ray_posed_mesh, CreaturePickPart, DoodadOccluders, GoPickPart, PickParts,
+    cast_pick_ray, cast_pick_ray_inflated, ray_mesh_bounds, ray_posed_mesh, CreaturePickPart,
+    DoodadOccluders, GoPickPart, PickMesh, PickParts,
 };
 use benilla_world::view::WorldCamera;
 
@@ -282,6 +283,14 @@ pub(super) struct UnitPicker<'w, 's> {
         ),
         With<CreaturePickPart>,
     >,
+    // A unit's billboard batches: world roots, each following a joint or anchor under its unit.
+    #[allow(clippy::type_complexity)]
+    cards:
+        Query<'w, 's, (Entity, &'static BillboardCard), (With<CreaturePickPart>, With<PickMesh>)>,
+    // The cards' narrow phase, the one the GameObject pick casts.
+    card_geo: PickParts<'w, 's>,
+    // The climb from a card's followed entity to its unit.
+    child_of: Query<'w, 's, &'static ChildOf>,
     // The pick's guid and kind; the kind decides which slot of `Hovered` a hit lands in.
     units: Query<'w, 's, (&'static Guid, &'static NetEntity)>,
 }
@@ -325,6 +334,9 @@ impl UnitPicker<'_, '_> {
             child_sets,
             parts,
             meshes,
+            cards,
+            card_geo,
+            child_of,
             units,
         } = self;
 
@@ -332,6 +344,9 @@ impl UnitPicker<'_, '_> {
         let mut candidates: Vec<Candidate> = Vec::new();
         // Units with skinned parts: out of the box fallback even when the broad phase rejects them.
         let mut faithful: HashSet<Entity> = HashSet::new();
+        // Every unit past the filters and the broad phase, with its pass-2 priority: the units a
+        // billboard card's hit may name.
+        let mut admitted: HashMap<Entity, u8> = HashMap::new();
         for (entity, is_self, gt, net, anims, drv, store, children, mount_child, drawn, held) in
             roots.iter()
         {
@@ -346,10 +361,22 @@ impl UnitPicker<'_, '_> {
                 continue;
             }
             let Some(children) = children else { continue };
+            // The pass-2 ladder (`0x480c90`): alive 3, dead 2, a corpse 2 when
+            // `CORPSE_DYNFLAG_LOOTABLE`, else 0 (`0x480cec`). A corpse has no UNIT block, so its
+            // health reads 0 and `unit_is_dead()` would answer dead for it.
+            let priority = if net.kind == EntityKind::Corpse {
+                u8::from(store.is_some_and(|s| s.0.corpse_lootable())) * 2
+            } else if store.is_some_and(|s| s.0.unit_is_dead()) {
+                2
+            } else {
+                3
+            };
             let worn = held.map_or(&[][..], |h| h.spawned_slots().as_slice());
             // Membership in `faithful` is decided before the broad phase rejects; the parts are
             // collected below, for the survivors only.
             if !children.iter().any(|c| parts.contains(c)) && worn.iter().all(Option::is_none) {
+                // Its cards still take the narrow test: no skeleton's sphere bounds them.
+                admitted.insert(entity, priority);
                 continue; // static/cube unit → the AABB fallback below
             }
             faithful.insert(entity);
@@ -370,6 +397,7 @@ impl UnitPicker<'_, '_> {
                     continue;
                 }
             }
+            admitted.insert(entity, priority);
             // The skinning matrices of one skeleton's parts, as of last frame's propagated pose.
             let palette_of =
                 |sk: &[(&Mesh3d, &benilla_world::rig_palette::RigPart)]| -> Option<Vec<Mat4>> {
@@ -378,16 +406,6 @@ impl UnitPicker<'_, '_> {
                         pose.palettes.world_palette(rig.slot, rig.bones() as usize)
                     })
                 };
-            // The pass-2 ladder (`0x480c90`): alive 3, dead 2, a corpse 2 when
-            // `CORPSE_DYNFLAG_LOOTABLE`, else 0 (`0x480cec`). A corpse has no UNIT block, so its
-            // health reads 0 and `unit_is_dead()` would answer dead for it.
-            let priority = if net.kind == EntityKind::Corpse {
-                u8::from(store.is_some_and(|s| s.0.corpse_lootable())) * 2
-            } else if store.is_some_and(|s| s.0.unit_is_dead()) {
-                2
-            } else {
-                3
-            };
             // One candidate per model instance, all resolving to this unit. A partless body is no
             // reason to stop: a trigger creature's whole visible self can be what it wears.
             for root in pick_model_roots(entity, worn, mount_child.map(|mc| mc.0)) {
@@ -407,6 +425,27 @@ impl UnitPicker<'_, '_> {
             }
         }
 
+        // The admitted units' billboard batches, by card. The narrow phase walks every batch of the
+        // model, billboards included (`0x7089c0`), but not one drawn at alpha 0 (`0x7090c2`): a
+        // card then hides (`0x707b3a`), and the cast tests only what was drawn. A dead ghost's hood shadow (`Creature\Ghost2\Ghost2.m2` batch
+        // 2, black32) fades in as its death sequence fades the body out: its corpse's one batch.
+        let card_unit = |card: &BillboardCard| -> Option<(Entity, u8)> {
+            let mut cur = card.follows()?;
+            for _ in 0..NET_WALK_HOPS {
+                if units.contains(cur) {
+                    return admitted.get(&cur).map(|&p| (cur, p));
+                }
+                cur = child_of.get(cur).ok()?.parent();
+            }
+            None
+        };
+        let card_units: HashMap<Entity, (Entity, u8)> = cards
+            .iter()
+            .filter_map(|(e, card)| card_unit(card).map(|owner| (e, owner)))
+            .collect();
+        let card_set: bevy::platform::collections::HashSet<Entity> =
+            card_units.keys().copied().collect();
+
         // Pass 1: the exact posed mesh, nearest wins, unbounded as in the reference; occlusion is
         // one compare on the result, below.
         let mut best: Option<(f32, Entity)> = None;
@@ -418,6 +457,11 @@ impl UnitPicker<'_, '_> {
                 if best.is_none_or(|(bt, _)| t < bt) {
                     best = Some((t, *entity));
                 }
+            }
+        }
+        if let Some((card, hit)) = cast_pick_ray(ray, &card_set, card_geo, false).first() {
+            if best.is_none_or(|(bt, _)| hit.distance < bt) {
+                best = Some((hit.distance, card_units[card].0));
             }
         }
 
@@ -454,20 +498,32 @@ impl UnitPicker<'_, '_> {
         // Pass 2, when nothing hit exactly: the halo, won by the priority ladder, not distance.
         if best.is_none() {
             let mut best2: Option<(f32, u32, Entity)> = None;
-            for (entity, priority, mesh_ids, palette) in &candidates {
-                let hit = mesh_ids
-                    .iter()
-                    .filter_map(|id| ray_posed_mesh(mesh_assets, *id, palette, origin, dir, true))
-                    .min_by(f32::total_cmp);
-                let Some(t) = hit else { continue };
-                let prio = if *sticky == Some(*entity) {
+            let posed = candidates
+                .iter()
+                .filter_map(|(entity, priority, mesh_ids, palette)| {
+                    mesh_ids
+                        .iter()
+                        .filter_map(|id| {
+                            ray_posed_mesh(mesh_assets, *id, palette, origin, dir, true)
+                        })
+                        .min_by(f32::total_cmp)
+                        .map(|t| (*entity, *priority, t))
+                });
+            let carded = cast_pick_ray_inflated(ray, &card_set, card_geo)
+                .into_iter()
+                .map(|(card, hit)| {
+                    let (unit, priority) = card_units[&card];
+                    (unit, priority, hit.distance)
+                });
+            for (entity, priority, t) in posed.chain(carded) {
+                let prio = if *sticky == Some(entity) {
                     u32::MAX // the sticky cache outranks everything
                 } else {
-                    *priority as u32
+                    priority as u32
                 };
                 let wins = best2.is_none_or(|(bt, bp, _)| prio > bp || (prio == bp && t < bt));
                 if wins {
-                    best2 = Some((t, prio, *entity));
+                    best2 = Some((t, prio, entity));
                 }
             }
             best = best2.map(|(t, _, e)| (t, e));
@@ -1580,6 +1636,59 @@ mod tests {
             fx::caster(1.5),
         ));
         world
+    }
+
+    /// A dead Writhing Highborne (`Creature\Ghost2\Ghost2.m2`): its death sequence fades both body
+    /// batches to alpha 0, so they park, and fades in batch 2, a billboard card on bone 0 that is a
+    /// world root following a joint under the unit. The narrow phase walks every drawn batch,
+    /// billboards included (`0x7089c0`), so the card picks its unit, and not once it hides.
+    #[test]
+    fn a_dead_units_billboard_card_takes_the_pick() {
+        use bevy::camera::visibility::SetViewVisibility;
+
+        let mut world = unit_pick_world();
+        let body = world
+            .spawn((
+                Guid(0xf130_0008_8100_9251),
+                NetEntity {
+                    kind: EntityKind::Unit,
+                    display_id: None,
+                    scale: 1.0,
+                },
+                GlobalTransform::default(),
+                InheritedVisibility::VISIBLE,
+                unit_store(2, 0, 0),
+            ))
+            .id();
+        // The rig: model root, then the bone-0 joint the card follows. No part is drawn.
+        let root = world.spawn(ChildOf(body)).id();
+        let joint = world.spawn(ChildOf(root)).id();
+        // A small card facing the camera at the origin: the plane WoW x = 0.
+        let shadow = std::sync::Arc::new(benilla_formats::RenderSubmesh {
+            positions: vec![[0.0, -0.2, -0.2], [0.0, 0.2, -0.2], [0.0, 0.0, 0.2]],
+            indices: vec![0, 1, 2],
+            ..Default::default()
+        });
+        let card = world
+            .spawn((
+                card(0, joint),
+                PickMesh(shadow),
+                CreaturePickPart,
+                GlobalTransform::default(),
+                ViewVisibility::HIDDEN,
+            ))
+            .id();
+        // Drawn this frame.
+        world.get_mut::<ViewVisibility>(card).unwrap().set_visible();
+        let hovered = pick_under(&mut world, None);
+        assert_eq!(hovered.target, Some(body), "the card picks its dead unit");
+
+        world.entity_mut(card).insert(ViewVisibility::HIDDEN);
+        assert_eq!(
+            pick_under(&mut world, None).target,
+            None,
+            "a card at alpha 0 hides and leaves the pick"
+        );
     }
 
     /// `0x480610` while a word stands: a unit the word cannot take is no candidate, so the one
