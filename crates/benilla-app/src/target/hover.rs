@@ -295,6 +295,17 @@ pub(super) struct UnitPicker<'w, 's> {
     units: Query<'w, 's, (&'static Guid, &'static NetEntity)>,
 }
 
+/// A unit's rank on the pick's halo ladder (`0x480c90`): alive 3; a dead unit 2 when lootable
+/// (`0x6003a0`, dynamic flag 0x1) and a corpse 2 when `CORPSE_DYNFLAG_LOOTABLE` (`0x480cec`), else
+/// 0, below a GameObject's 1.
+fn halo_rank(dead: bool, lootable: bool) -> u8 {
+    match (dead, lootable) {
+        (false, _) => 3,
+        (true, true) => 2,
+        (true, false) => 0,
+    }
+}
+
 /// A pick candidate: the unit, its pass-2 priority, its parts' mesh ids and its posed palette.
 type Candidate = (Entity, u8, Vec<AssetId<Mesh>>, Vec<Mat4>);
 
@@ -316,7 +327,7 @@ impl UnitPicker<'_, '_> {
     /// against the playing sequence's bounds sphere. Pass 1: the ray against the posed render mesh,
     /// nearest wins. Pass 2, the mouse pick's retry when pass 1 hit nothing anywhere: every vertex
     /// pushed 1 model unit along its skinned normal, a halo of about a yard, won by the last pick,
-    /// else the higher priority (alive 3, dead 2), else the nearer. Every model chained to a unit
+    /// else the higher rank ([`halo_rank`]), else the nearer. Every model chained to a unit
     /// is its geometry ([`pick_model_roots`]); a unit with no skinned parts takes a box test at
     /// pass-1 level. A world hit nearer than `limit` drops the pick. `sticky` is the last pick, which
     /// outranks everything in pass 2 (the reference's anti-flicker cache).
@@ -361,15 +372,12 @@ impl UnitPicker<'_, '_> {
                 continue;
             }
             let Some(children) = children else { continue };
-            // The pass-2 ladder (`0x480c90`): alive 3, dead 2, a corpse 2 when
-            // `CORPSE_DYNFLAG_LOOTABLE`, else 0 (`0x480cec`). A corpse has no UNIT block, so its
-            // health reads 0 and `unit_is_dead()` would answer dead for it.
-            let priority = if net.kind == EntityKind::Corpse {
-                u8::from(store.is_some_and(|s| s.0.corpse_lootable())) * 2
-            } else if store.is_some_and(|s| s.0.unit_is_dead()) {
-                2
-            } else {
-                3
+            // A corpse has no UNIT block, so its health reads 0 and `unit_is_dead()` would answer
+            // dead for it.
+            let priority = match (net.kind == EntityKind::Corpse, store) {
+                (true, s) => halo_rank(true, s.is_some_and(|s| s.0.corpse_lootable())),
+                (false, Some(s)) if s.0.unit_is_dead() => halo_rank(true, s.0.unit_lootable()),
+                (false, _) => halo_rank(false, false),
             };
             let worn = held.map_or(&[][..], |h| h.spawned_slots().as_slice());
             // Membership in `faithful` is decided before the broad phase rejects; the parts are
@@ -501,31 +509,31 @@ impl UnitPicker<'_, '_> {
             let mut best2: Option<(f32, u32, Entity)> = None;
             let posed = candidates
                 .iter()
-                .filter_map(|(entity, priority, mesh_ids, palette)| {
+                .filter_map(|(entity, rank, mesh_ids, palette)| {
                     mesh_ids
                         .iter()
                         .filter_map(|id| {
                             ray_posed_mesh(mesh_assets, *id, palette, origin, dir, true)
                         })
                         .min_by(f32::total_cmp)
-                        .map(|t| (*entity, *priority, t))
+                        .map(|t| (*entity, *rank, t))
                 });
             let carded = cast_pick_ray_inflated(ray, &card_set, card_geo)
                 .into_iter()
                 .map(|(card, hit)| {
-                    let (unit, priority) = card_units[&card];
-                    (unit, priority, hit.distance)
+                    let (unit, rank) = card_units[&card];
+                    (unit, rank, hit.distance)
                 });
-            for (entity, priority, t) in posed.chain(carded) {
+            for (entity, rank, t) in posed.chain(carded) {
                 let prio = if *sticky == Some(entity) {
                     u32::MAX // the sticky cache outranks everything
                 } else {
-                    priority as u32
+                    u32::from(rank)
                 };
                 let wins = best2.is_none_or(|(bt, bp, _)| prio > bp || (prio == bp && t < bt));
                 if wins {
                     best2 = Some((t, prio, entity));
-                    halo = Some(u32::from(priority));
+                    halo = Some(u32::from(rank));
                 }
             }
             best = best2.map(|(t, _, e)| (t, e));
@@ -838,12 +846,14 @@ impl ObjectPicker<'_, '_> {
 
         // Pass 2, only when nothing hit anywhere, units included (one resolve in the reference):
         // the geometry pushed 1 model unit along its normals, a halo of about a yard that makes a
-        // wispy herb clickable around its leaves. Every unit outranks every GameObject on that
-        // ladder, so a unit hover keeps it shut. The reference's sticky pick is cross-type and can
-        // hold a GameObject over a unit's halo; here the unit wins that pick.
+        // wispy herb clickable around its leaves. A GameObject ranks at most 1 on that ladder, so
+        // an exact unit hit or a halo ranked above it keeps it shut ([`go_is_nearest`] settles a
+        // dead unit's 0). The reference's sticky pick is cross-type and can hold a GameObject over
+        // a unit's halo; here each pick keeps its own, and the ladder ranks decide between them.
         let mut halo = None;
         if best.is_none() {
-            if unit_hovered.target.is_some() {
+            let unit_holds = unit_hovered.any().is_some() || unit_hovered.refused;
+            if unit_holds && unit_hovered.halo.is_none_or(|rank| rank > 1) {
                 *sticky = None;
                 return nothing;
             }
@@ -1105,6 +1115,15 @@ mod tests {
     use super::*;
     use crate::spell::targeting::corpse_fixture as fx;
     use bevy::ecs::system::RunSystemOnce;
+
+    /// A dead unit that is not lootable (looted, or someone else's tag) ranks 0 on the halo
+    /// ladder, below a GameObject's 1, so a herb beside it takes the pick (`0x480c90`).
+    #[test]
+    fn a_dead_unit_ranks_on_the_halo_ladder_only_while_lootable() {
+        assert_eq!(halo_rank(false, false), 3);
+        assert_eq!(halo_rank(true, true), 2);
+        assert_eq!(halo_rank(true, false), 0);
+    }
 
     /// The plate hover the pick reads is this frame's walk's: a plate's leave publishes the loss
     /// inside the walk (`0x7cb8b0`), so a pick a frame behind would publish the plate again.
