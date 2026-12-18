@@ -508,6 +508,7 @@ fn gate_doodad_anim(
         Option<&mut AnimationPlayer>,
         Option<&mut GlobalSeqDrive>,
         Option<(&CarriedSphere, Ref<GlobalTransform>)>,
+        Has<AnimParked>,
     )>,
     vis: Query<&Visibility>,
     cam: Query<
@@ -558,7 +559,7 @@ fn gate_doodad_anim(
             false,
         )
     };
-    for (entity, mut host, lazy, pose, has_rig, player, drive, carried) in &mut hosts {
+    for (entity, mut host, lazy, pose, has_rig, player, drive, carried, parked) in &mut hosts {
         // A carried host's sphere follows its mover; one that moved has no verdict to reuse.
         let moved = carried.is_some_and(|(local, world)| {
             let center = world.transform_point(local.0);
@@ -612,6 +613,20 @@ fn gate_doodad_anim(
                     &mut twin_parts,
                 );
             }
+        }
+        // A host never drawn has no edge to park on: `active` starts false, so the transition
+        // below never fires and its rig would be posed every frame. It parks on its first
+        // undrawn frame instead, and a later draw resumes it through the ordinary edge.
+        if !drawn && !host.active && !parked {
+            host.parked_at = now;
+            commands.entity(entity).insert(AnimParked);
+            if let Some(mut p) = player {
+                p.stop_all();
+            }
+            if let Some(mut d) = drive {
+                d.set_paused(true);
+            }
+            continue;
         }
         if drawn == host.active {
             continue;
@@ -1314,6 +1329,66 @@ mod tests {
             "seek lands inside the loop: {}",
             active.seek_time()
         );
+    }
+
+    /// A host that is hidden from its first frame has no drawn-to-hidden edge, yet parks at once;
+    /// its first draw resumes it through the ordinary edge.
+    #[test]
+    fn a_host_never_drawn_parks_and_resumes_on_its_first_draw() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        app.init_resource::<crate::view::ViewDistance>();
+        app.init_resource::<crate::wmo_portal::ExteriorWindows>();
+        app.init_resource::<crate::wmo_portal::CameraInteriorClaim>();
+        app.init_resource::<crate::rig_palette::RigPalettes>();
+        app.init_asset::<SkinnedMeshInverseBindposes>();
+        app.add_systems(Update, gate_doodad_anim);
+
+        let mesh = app.world_mut().spawn(Visibility::Hidden).id();
+        let node = AnimationNodeIndex::new(1);
+        let mut player = AnimationPlayer::default();
+        player.play(node).repeat();
+        let host = app
+            .world_mut()
+            .spawn((
+                DoodadAnimHost {
+                    meshes: vec![mesh],
+                    fade: crate::particles::EmitterFade::sphere(1.0, Vec3::ZERO),
+                    clip: Some((node, 2.0)),
+                    armed_at: 0.0,
+                    window_hi: f32::INFINITY,
+                    anim_id: Some(0),
+                    active: false,
+                    parked_at: 0.0,
+                },
+                player,
+            ))
+            .id();
+        let playing = |app: &App| {
+            app.world()
+                .entity(host)
+                .get::<AnimationPlayer>()
+                .unwrap()
+                .playing_animations()
+                .count()
+        };
+
+        app.update();
+        assert!(app.world().entity(host).contains::<AnimParked>(), "parked");
+        assert_eq!(playing(&app), 0, "and stopped");
+        app.update();
+        assert!(app.world().entity(host).contains::<AnimParked>(), "still");
+
+        *app.world_mut()
+            .entity_mut(mesh)
+            .get_mut::<Visibility>()
+            .unwrap() = Visibility::Inherited;
+        app.update();
+        assert!(
+            !app.world().entity(host).contains::<AnimParked>(),
+            "resumed"
+        );
+        assert_eq!(playing(&app), 1, "re-armed");
     }
 
     /// The control is a map doodad at the same spot with no building, which the sealed room stops.
