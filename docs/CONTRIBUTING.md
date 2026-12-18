@@ -17,6 +17,10 @@ and self-contained. One labelled `in progress` is taken: someone is working on i
 request is open for it, so pick another. Once you start one, open a draft pull request that says
 `Fixes #N` as soon as you have a first commit, so the issue shows it is taken.
 
+Review is the scarcest thing here: an open pull request waits on a review far longer than an issue
+waits on a fix. So the most useful place to start is an open pull request, reviewed by
+[`docs/REVIEWING.md`](REVIEWING.md), before a new one.
+
 ## What gets in
 
 - A fix for a bug, with how to see it before and after.
