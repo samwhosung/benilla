@@ -23,6 +23,8 @@ benilla-movie = { path = "../benilla-movie" }
 # `date` and `time`'s local zone: `localtime_r`, `mktime` and `tzname` on unix, the CRT's
 # `localtime_s` and zone globals on Windows (`civil`).
 libc = "0.2"
+# The update walk's handle-keyed sets, which SipHash only slows.
+rustc-hash = "2"
 
 [dev-dependencies]
 # The synthetic movie the movie frame's tests open.

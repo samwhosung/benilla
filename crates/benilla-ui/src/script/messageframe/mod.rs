@@ -120,6 +120,14 @@ pub(super) fn on_visibility(lua: &mlua::Lua, h: FrameHandle, visible: bool) {
     fire_scroll_changes(lua, h);
 }
 
+/// Whether [`fire_scroll_changes`] has a change to fire for `h`.
+pub(super) fn scroll_owed(model: &Model, h: FrameHandle) -> bool {
+    matches!(
+        model.arena.frame(h).map(|f| &f.kind_state),
+        Some(KindState::ScrollingMessage(smf)) if smf.scroll_changes != 0
+    )
+}
+
 /// Fire `OnMessageScrollChanged` on the scrolling frame `h` once per relayout that moved its
 /// anchor since the last call (`0x788a9a`-`0x788aad`), with no arguments; a handler error is
 /// recorded.
