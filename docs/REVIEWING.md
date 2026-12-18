@@ -5,7 +5,7 @@ a review is open to every GitHub account, and members of the benilla-dev organiz
 to the pull requests they review. The bar is the one in `docs/METHOD.md` and `docs/CONTRIBUTING.md`,
 with no discount for anyone: benilla more like 1.12.1 or a bug fixed, the reference fact checked,
 one small piece, the gates green on the tree that lands. A review gets a pull request to that bar; a
-maintainer's approval is what lets it merge.
+maintainer then reviews it again and merges it.
 
 ## 1. Read it before anything runs
 
@@ -92,8 +92,8 @@ Under the verdict, one line each:
     Look:       what to check in the game, and where, or: nothing
 
 A review without its `Model:` line does not count. Approve only what you would have written
-yourself, and never on green CI alone. Close, merge or
-decline nothing that is not your own: those are a maintainer's.
+yourself, and never on green CI alone. Merging, closing and declining
+are a maintainer's alone, for your own pull requests too.
 
 ## Your own pull requests
 
@@ -104,4 +104,4 @@ decline nothing that is not your own: those are a maintainer's.
 - The title becomes the squash commit on main: one clause naming the change, at most 72
   characters, no client address. The body gives the evidence once, in at most 150 words: what was
   wrong, the reference fact, what changed, the test.
-- Another member reviews it by this page. A maintainer approves it, and then it is squash-merged.
+- Another member reviews it by this page. A maintainer reviews it and squash-merges it.

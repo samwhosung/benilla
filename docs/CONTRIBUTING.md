@@ -115,7 +115,7 @@ yours with a note, and when main already has the fix, we close yours and say whe
 out of scope is closed with the reason.
 
 Members of the benilla-dev organization push branches here and review each other's pull
-requests by [`docs/REVIEWING.md`](REVIEWING.md); a merge to main needs a maintainer's approval.
+requests by [`docs/REVIEWING.md`](REVIEWING.md); only a maintainer merges to main.
 
 ## Setting up
 
