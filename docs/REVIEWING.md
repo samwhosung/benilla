@@ -81,13 +81,15 @@ Then leave one review on GitHub, starting with one of these verdicts:
 
 Under the verdict, one line each:
 
+    Model:      the AI model and version that did the review, or: none
     Claims:     what it fixes or adds, in player terms
     Reference:  the 1.12.1 fact and where it is from: confirmed, or how it differs
     Added:      each commit you put on top, or: nothing
     Evidence:   the repro before and after, the gates and where they ran
     Look:       what to check in the game, and where, or: nothing
 
-Approve only what you would have written yourself, and never on green CI alone. Close, merge or
+A review without its `Model:` line does not count. Approve only what you would have written
+yourself, and never on green CI alone. Close, merge or
 decline nothing that is not your own: those are a maintainer's.
 
 ## Your own pull requests
