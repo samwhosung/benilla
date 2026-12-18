@@ -357,11 +357,18 @@ impl Stream {
 
         let errors = Arc::clone(notices);
         // Only `DeviceNotAvailable` and `StreamInvalidated` are fatal, as kira draws it; an ALSA
-        // xrun (`BufferUnderrun`) or `BackendSpecific` must not tear the stream down.
+        // xrun (`BufferUnderrun`) or `BackendSpecific` must not tear the stream down, except ALSA's
+        // `POLLERR`: cpal's worker reports it and polls again, which returns it again, so the
+        // stream plays silence for good unless it is rebuilt like a lost device.
         let reported = std::sync::atomic::AtomicBool::new(false);
         let on_error = move |e: cpal::StreamError| {
             match e {
                 cpal::StreamError::DeviceNotAvailable | cpal::StreamError::StreamInvalidated => {
+                    errors.device_died.store(true, Ordering::Release);
+                }
+                cpal::StreamError::BackendSpecific { ref err }
+                    if err.description.contains("POLLERR") =>
+                {
                     errors.device_died.store(true, Ordering::Release);
                 }
                 // Logged once per stream: this is the audio thread, and a starved device is

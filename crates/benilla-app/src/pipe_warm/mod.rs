@@ -350,12 +350,17 @@ fn run_warm_pass(
     shared_light: Option<Res<benilla_world::lighting::SharedLightBuffer>>,
 ) {
     if !cover.covering() {
-        // No cover: a leftover menagerie despawns, and `done` keeps the gate open.
+        // No cover: a leftover menagerie despawns, and `done` keeps the gate open. Its materials
+        // go with it: held here, they would keep every warmed variant's material and textures in
+        // `Assets` for the life of the process.
         warm.done = true;
         warm.spawned_at = None;
         warm.effect_tex = None;
         warm.showing.clear();
         despawn_rigs(&mut commands, &rigs);
+        if !cache.is_empty() {
+            cache.clear();
+        }
         return;
     }
     // No menagerie in a capture.

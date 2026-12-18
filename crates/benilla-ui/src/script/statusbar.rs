@@ -7,7 +7,7 @@
 use mlua::{Lua, Table, Value};
 
 use super::binding_abi;
-use super::object::{draw_layer_from_str, frame_handle_of};
+use super::object::{draw_layer_from_str, frame_handle_of, getter, Class};
 use super::region::{install_into_slot, load_path_leg, region_wrapper, slot_arg, SlotArg};
 use super::{event, Model};
 use crate::order::DrawLayer;
@@ -32,6 +32,15 @@ fn with_bar<T>(
     match &mut frame.kind_state {
         KindState::StatusBar(sb) => Ok(f(sb)),
         _ => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+    }
+}
+
+/// The bar state of frame `h`, read-only, for a [`getter`].
+fn bar_of(model: &Model, h: crate::widget::FrameHandle) -> mlua::Result<&StatusBarState> {
+    match model.arena.frame(h).map(|f| &f.kind_state) {
+        Some(KindState::StatusBar(sb)) => Ok(sb),
+        Some(_) => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+        None => Err(mlua::Error::runtime("stale frame handle")),
     }
 }
 
@@ -165,7 +174,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetMinMaxValues",
-        lua.create_function(|lua, this: Table| with_bar(lua, &this, |sb| sb.min_max()))?,
+        getter(lua, Class::FrameKind(REG_STATUSBAR_METHODS), |model, h| {
+            Ok(bar_of(model, h)?.min_max())
+        })?,
     )?;
     m.set(
         "SetValue",
@@ -179,7 +190,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetValue",
-        lua.create_function(|lua, this: Table| with_bar(lua, &this, |sb| sb.value()))?,
+        getter(lua, Class::FrameKind(REG_STATUSBAR_METHODS), |model, h| {
+            Ok(bar_of(model, h)?.value())
+        })?,
     )?;
     m.set(
         "SetOrientation",

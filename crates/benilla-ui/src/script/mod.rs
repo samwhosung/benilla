@@ -530,9 +530,9 @@ pub use use_gates::{ControlBypassQuery, FarSightOnQuery};
 pub use weapon_enchant::{WeaponEnchant, WeaponEnchantQuery};
 pub use who_sort::{WhoSortChain, WhoSortKey};
 pub use worldmap::{
-    CorpseMapPointQuery, MapSetterQuery, MapSetterReads, UnitMapPosition, UnitMapPositionQuery,
-    WorldMapContinentView, WorldMapLandmarkSource, WorldMapLandmarkView, WorldMapLevel,
-    WorldMapOverlayView, WorldMapSheetRow, WorldMapState, WorldMapZoneView,
+    CorpseMapPointQuery, MapSetterQuery, MapSetterReads, PlayerMapSelection, UnitMapPosition,
+    UnitMapPositionQuery, WorldMapContinentView, WorldMapLandmarkSource, WorldMapLandmarkView,
+    WorldMapLevel, WorldMapOverlayView, WorldMapSheetRow, WorldMapState, WorldMapZoneView,
 };
 pub use worldstate::{WorldStateUiQuery, WorldStateUiView};
 pub use worn_display::{WornDisplay, WornDisplaySet};

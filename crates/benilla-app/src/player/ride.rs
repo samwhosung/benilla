@@ -56,9 +56,9 @@ pub(super) fn carry(
             dyaw = (dyaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
             player.carry_to(world_pos);
-            player.face_yaw += dyaw;
+            player.face_yaw = wrap_pi(player.face_yaw + dyaw);
             player.model_yaw = wrap_pi(player.model_yaw + dyaw);
-            cam.yaw += dyaw;
+            cam.yaw = wrap_pi(cam.yaw + dyaw);
             if pushed_off {
                 super::mover::start_reference_fall(player, 0.0, 0, player.pos.y);
                 player.vel_y = 0.0;

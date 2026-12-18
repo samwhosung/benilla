@@ -9,7 +9,7 @@
 use mlua::{Lua, Table, Value};
 
 use super::binding_abi;
-use super::object::frame_handle_of;
+use super::object::{frame_handle_of, getter, Class};
 use super::pointer::point_in_rect;
 use super::region::{install_into_slot, load_path_leg, region_wrapper, slot_arg, SlotArg};
 use super::{event, Model};
@@ -37,6 +37,15 @@ pub(super) fn with_slider<T>(
     match &mut frame.kind_state {
         KindState::Slider(s) => Ok(f(s)),
         _ => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+    }
+}
+
+/// The slider state of frame `h`, read-only, for a [`getter`].
+fn slider_of(model: &Model, h: crate::widget::FrameHandle) -> mlua::Result<&SliderState> {
+    match model.arena.frame(h).map(|f| &f.kind_state) {
+        Some(KindState::Slider(s)) => Ok(s),
+        Some(_) => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+        None => Err(mlua::Error::runtime("stale frame handle")),
     }
 }
 
@@ -127,7 +136,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetMinMaxValues",
-        lua.create_function(|lua, this: Table| with_slider(lua, &this, |s| s.min_max_values()))?,
+        getter(lua, Class::FrameKind(REG_SLIDER_METHODS), |model, h| {
+            Ok(slider_of(model, h)?.min_max_values())
+        })?,
     )?;
     m.set(
         "SetValue",
@@ -141,7 +152,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetValue",
-        lua.create_function(|lua, this: Table| with_slider(lua, &this, |s| s.value))?,
+        getter(lua, Class::FrameKind(REG_SLIDER_METHODS), |model, h| {
+            Ok(slider_of(model, h)?.value)
+        })?,
     )?;
     m.set(
         "SetValueStep",

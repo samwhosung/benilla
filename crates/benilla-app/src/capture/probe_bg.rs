@@ -1,7 +1,8 @@
 //! The inside-a-battleground live probe (`WOW_PROBE_BG=wsg|ab|av`): level, greet a battlemaster,
 //! queue, take the port through the stock `AcceptBattlefieldPort`, print a census every
 //! [`CENSUS_EVERY`] from inside, then take the flag and die for the graveyard leg. Inert without
-//! the env.
+//! the env. The battlemaster and the flag are the body's side's: Stormwind's and the Warsong Flag
+//! for an Alliance body, Orgrimmar's and the Silverwing Flag for a Horde one.
 //!
 //! One body can never fill a battleground (`battleground_template.min_players_per_team`), so the
 //! probe sends `.debug bg`, which toggles `BattleGroundMgr::m_testing` and lets a match form with
@@ -39,21 +40,40 @@ use crate::ui_battlefield::Battlefield;
 use crate::ui_dialog_verbs::BattlefieldQueue;
 use crate::world_state::WorldStates;
 
-/// One battleground's fixtures. The three battlemasters stand within ~35 yd of each other in
-/// Stormwind, so the probe finds its NPC by creature entry, not by nearness.
+/// One side's way into a battleground: its battlemaster and the flag that side carries.
+struct Leg {
+    /// The battlemaster's `creature_template.entry`.
+    npc_entry: u32,
+    npc_name: &'static str,
+    /// The battlemaster's map (0 Stormwind, 1 Orgrimmar) and spawn, the `.go xyz` target.
+    continent: u32,
+    at: [f32; 3],
+    /// The flag leg's gameobject entry and its position on the battleground map; `None` where the
+    /// objective is not one clickable flag.
+    flag: Option<(u32, [f32; 3])>,
+}
+
+/// One battleground's fixtures. Each side's three battlemasters stand within ~35 yd of each other
+/// (Stormwind, Orgrimmar), so the probe finds its NPC by creature entry, not by nearness.
 struct Arena {
     /// `WOW_PROBE_BG`'s value.
     key: &'static str,
     /// The Map.dbc row the join carries and the worldport lands on.
     map: u32,
-    /// The battlemaster's `creature_template.entry`.
-    npc_entry: u32,
-    npc_name: &'static str,
-    /// The battlemaster's spawn on map 0, the `.go xyz` target.
-    at: [f32; 3],
-    /// The flag leg's gameobject entry and its position on the battleground map; `None` where the
-    /// objective is not one clickable flag.
-    flag: Option<(u32, [f32; 3])>,
+    alliance: Leg,
+    horde: Leg,
+}
+
+impl Arena {
+    /// The body's side: a battlemaster of the other faction is hostile, and the join through it is
+    /// refused as an "invalid creature" (`GetNPCIfCanInteractWith`, `BattleGroundHandler.cpp:124`).
+    fn leg(&self, horde: bool) -> &Leg {
+        if horde {
+            &self.horde
+        } else {
+            &self.alliance
+        }
+    }
 }
 
 /// The three 1.12 battlegrounds; [`QUEUE_LEVEL`] clears every bracket floor on every patch.
@@ -61,30 +81,61 @@ const ARENAS: [Arena; 3] = [
     Arena {
         key: "wsg",
         map: 489,
-        npc_entry: 14981,
-        npc_name: "Elfarran",
-        at: [-8454.62, 318.85, 120.97],
-        // The Warsong Flag at the Horde base, the one an Alliance body carries; the Silverwing
-        // Flag (179830) is the capture point.
-        flag: Some((179831, [916.02, 1434.40, 345.41])),
+        alliance: Leg {
+            npc_entry: 14981,
+            npc_name: "Elfarran",
+            continent: 0,
+            at: [-8454.62, 318.85, 120.97],
+            // The Warsong Flag at the Horde base, the one an Alliance body carries; the
+            // Silverwing Flag (179830) is the capture point.
+            flag: Some((179831, [916.02, 1434.40, 345.41])),
+        },
+        horde: Leg {
+            npc_entry: 3890,
+            npc_name: "Brakgul Deathbringer",
+            continent: 1,
+            at: [1990.41, -4794.15, 55.90],
+            // The Silverwing Flag at the Alliance base, the one a Horde body carries.
+            flag: Some((179830, [1540.42, 1481.32, 351.83])),
+        },
     },
     Arena {
         key: "ab",
         map: 529,
-        npc_entry: 15008,
-        npc_name: "Lady Hoteshem",
-        at: [-8420.48, 328.71, 120.89],
         // Arathi Basin's objectives are five banners, not a carried flag.
-        flag: None,
+        alliance: Leg {
+            npc_entry: 15008,
+            npc_name: "Lady Hoteshem",
+            continent: 0,
+            at: [-8420.48, 328.71, 120.89],
+            flag: None,
+        },
+        horde: Leg {
+            npc_entry: 15006,
+            npc_name: "Deze Snowbane",
+            continent: 1,
+            at: [2002.26, -4796.74, 56.85],
+            flag: None,
+        },
     },
     Arena {
         key: "av",
         map: 30,
-        npc_entry: 7410,
-        npc_name: "Thelman Slatefist",
-        at: [-8424.55, 342.81, 120.89],
         // Alterac Valley's are towers, graveyards and captains.
-        flag: None,
+        alliance: Leg {
+            npc_entry: 7410,
+            npc_name: "Thelman Slatefist",
+            continent: 0,
+            at: [-8424.55, 342.81, 120.89],
+            flag: None,
+        },
+        horde: Leg {
+            npc_entry: 14942,
+            npc_name: "Kartra Bloodsnarl",
+            continent: 1,
+            at: [1980.90, -4787.78, 55.88],
+            flag: None,
+        },
     },
 ];
 
@@ -220,6 +271,11 @@ struct BgProbe {
     waiting_since: Option<f64>,
     /// Events drained before the first census, reported with it rather than dropped.
     pending_events: String,
+    /// The body's side, read off its faction template once GM mode is off: picks the battlemaster
+    /// and the flag ([`Arena::leg`]).
+    horde: bool,
+    /// `StopCinematic()` went out for a first login's intro.
+    cinematic_skipped: bool,
 }
 
 /// `Wait` → `Hopped` → `Toggled` → `Scanning` → `Greeted` → `Joined` (↔ `Rejoining`) → `Ported` →
@@ -361,7 +417,12 @@ fn bg_probe(
     area: Option<Res<CurrentArea>>,
     load: Option<Res<WorldLoadProgress>>,
     states: Res<WorldStates>,
-    dropped: Res<DroppedOpcodes>,
+    (dropped, factions, cinematic, screen): (
+        Res<DroppedOpcodes>,
+        Option<Res<crate::target::Factions>>,
+        Res<crate::cinematic::Cinematic>,
+        Res<crate::loading_screen::LoadingScreen>,
+    ),
     go_templates: Res<crate::go_templates::GameObjectTemplates>,
     mut idle: ResMut<crate::ui_chat::idle::LastInput>,
     mut hosted_vm: crate::script_calls::HostedVm,
@@ -371,6 +432,7 @@ fn bg_probe(
             return;
         };
         let arena = arena();
+        let leg = arena.leg(probe.horde);
         let now = time.elapsed_secs_f64();
 
         // The probe stands in for a player at the keyboard: auto-AFK comes at 300 s of no input
@@ -397,6 +459,33 @@ fn bg_probe(
 
         match probe.phase {
             Phase::Wait => {
+                // Nothing before the world entry's cover clears: `SMSG_TRIGGER_CINEMATIC` arrives
+                // with the login and is latched a frame or more later, so the first in-world frame
+                // cannot tell a first login from any other.
+                if screen.covering() {
+                    return;
+                }
+                // A character's first login plays its race's intro. Until it is completed, vmangos
+                // keeps object visibility on its own copy of the flying camera
+                // (`Player.cpp:1448`), so nothing around the body (the battlemaster included)
+                // spawns: skip it as a player's Escape does (`CinematicFrame.xml`), then go on.
+                if cinematic.is_pending() || cinematic.is_playing() {
+                    if cinematic.is_playing() && !probe.cinematic_skipped {
+                        if let Some(script) = script.as_deref_mut() {
+                            probe.cinematic_skipped = script.eval::<()>("StopCinematic()").is_ok();
+                            info!(
+                                "PROBE bg: CINEMATIC — the first login's intro is playing; \
+                                 StopCinematic() {}",
+                                if probe.cinematic_skipped {
+                                    "sent"
+                                } else {
+                                    "raised"
+                                }
+                            );
+                        }
+                    }
+                    return;
+                }
                 // No start in GM mode: `CanUseBattleGroundObject` refuses a GM every objective with
                 // no reply (`Player.cpp:20576`) while the queue and census still work. Under
                 // `WOW_GM=off`, `probe_shield` drops GM mode a moment into the world, so this
@@ -418,6 +507,25 @@ fn bg_probe(
                     finish(&mut probe, &net);
                     return;
                 }
+                // The side, from the faction template GM mode no longer masks: `UnitFactionGroup`'s
+                // read, so Turtle's added races resolve as their side does.
+                match crate::ui_unit::faction_group(store, factions.as_deref()).as_deref() {
+                    Some("Horde") => probe.horde = true,
+                    Some("Alliance") => probe.horde = false,
+                    other => {
+                        let since = *probe.waiting_since.get_or_insert(now);
+                        if now - since < GM_DROP_WAIT {
+                            return;
+                        }
+                        error!(
+                            "PROBE bg: FAILURE — the body's faction group reads {other:?}, not \
+                             Alliance or Horde, after {GM_DROP_WAIT:.0}s; no battlemaster to pick"
+                        );
+                        finish(&mut probe, &net);
+                        return;
+                    }
+                }
+                let leg = arena.leg(probe.horde);
                 // Revive first: `CanInteractWithNPC` refuses a dead player, logged as an "invalid
                 // creature".
                 gm(&net, ".revive");
@@ -433,12 +541,16 @@ fn bg_probe(
                 // (`Player.cpp:2178/18816`), and the join handler then refuses the queue
                 // (`BG_GROUPJOIN_DESERTERS`, `BattleGroundHandler.cpp:176`).
                 gm(&net, ".unaura 26013");
-                let [x, y, z] = arena.at;
+                let [x, y, z] = leg.at;
                 info!(
-                    "PROBE bg: SETUP arena={} map={} level>={QUEUE_LEVEL} master={}({})",
-                    arena.key, arena.map, arena.npc_name, arena.npc_entry,
+                    "PROBE bg: SETUP arena={} map={} level>={QUEUE_LEVEL} side={} master={}({})",
+                    arena.key,
+                    arena.map,
+                    if probe.horde { "Horde" } else { "Alliance" },
+                    leg.npc_name,
+                    leg.npc_entry,
                 );
-                gm(&net, format!(".go xyz {x} {y} {z} 0"));
+                gm(&net, format!(".go xyz {x} {y} {z} {}", leg.continent));
                 probe.phase = Phase::Hopped { sent_at: now };
             }
             Phase::Hopped { sent_at } => {
@@ -516,13 +628,13 @@ fn bg_probe(
                 let master = units.iter().find(|(_, kind, store, tf)| {
                     kind.kind == benilla_protocol::EntityKind::Unit
                         && store.0.unit_npc_flags() & npc_flags::BATTLEMASTER != 0
-                        && store.0.object_entry() == Some(arena.npc_entry)
+                        && store.0.object_entry() == Some(leg.npc_entry)
                         && tf.translation.distance(here) < NEAR_YD
                 });
                 if let Some((guid, ..)) = master {
                     info!(
                         "PROBE bg: GREETING {} ({:#x}) on the wire",
-                        arena.npc_name, guid.0
+                        leg.npc_name, guid.0
                     );
                     let _ = net.0.send(ClientCommand::BattlemasterHello { npc: guid.0 });
                     probe.phase = Phase::Greeted {
@@ -533,7 +645,7 @@ fn bg_probe(
                     error!(
                         "PROBE bg: FAILURE — {} (entry {}) never streamed within {NEAR_YD:.0} yd \
                          in 15 s",
-                        arena.npc_name, arena.npc_entry
+                        leg.npc_name, leg.npc_entry
                     );
                     finish(&mut probe, &net);
                 }
@@ -705,7 +817,7 @@ fn bg_probe(
                 if samples >= census_samples() {
                     // The flag leg, then the graveyard: `.die` clears the probe's god shield, and a
                     // battleground death is the only way to reach the area spirit healer.
-                    match arena.flag {
+                    match leg.flag {
                         Some((entry, [x, y, z])) => {
                             info!(
                                 "PROBE bg: FLAG — hopping to {entry} at ({x}, {y}, {z}) to take \
@@ -752,7 +864,7 @@ fn bg_probe(
                 if now - at < 4.0 {
                     return; // the hop crosses the map; the far base streams in
                 }
-                let Some((entry, _)) = arena.flag else {
+                let Some((entry, _)) = leg.flag else {
                     finish(&mut probe, &net);
                     return;
                 };
@@ -907,7 +1019,7 @@ fn bg_probe(
                         Ok(()) => info!("PROBE bg: GHOST AcceptAreaSpiritHeal() sent"),
                         Err(e) => error!("PROBE bg: GHOST AcceptAreaSpiritHeal() raised: {e}"),
                     }
-                    report(arena, &net, &queue, script);
+                    report(arena, leg, &net, &queue, script);
                     finish(&mut probe, &net);
                 } else {
                     probe.phase = Phase::Ghost {
@@ -1160,7 +1272,13 @@ fn census(
 
 /// The run's last act: read the battle map, toggle the scoreboard and the battlefield minimap
 /// (opened by a keybind, never by an event), then leave the battleground.
-fn report(arena: &Arena, net: &NetCommands, queue: &BattlefieldQueue, script: &mut UiScript) {
+fn report(
+    arena: &Arena,
+    leg: &Leg,
+    net: &NetCommands,
+    queue: &BattlefieldQueue,
+    script: &mut UiScript,
+) {
     // Whether the battle map has anything to draw: `BattlefieldMinimap_Update` returns early when
     // `GetMapInfo()` is nil (`Blizzard_BattlefieldMinimap.lua:84`), which `IsShown()` cannot see.
     let mapinfo = script
@@ -1222,8 +1340,9 @@ fn report(arena: &Arena, net: &NetCommands, queue: &BattlefieldQueue, script: &m
     );
     let _ = script.eval::<()>("LeaveBattlefield()");
     // Not `.recall`: every `.go` saves the recall point (`TeleportCommands.cpp:755`), so after
-    // the flag leg it lies inside the battleground. A hop to map 0 is a real map change.
-    let [x, y, z] = arena.at;
-    gm(net, format!(".go xyz {x} {y} {z} 0"));
+    // the flag leg it lies inside the battleground. A hop to the battlemaster's continent is a
+    // real map change.
+    let [x, y, z] = leg.at;
+    gm(net, format!(".go xyz {x} {y} {z} {}", leg.continent));
     info!("PROBE bg: DONE");
 }

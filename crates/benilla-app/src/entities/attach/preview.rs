@@ -623,8 +623,10 @@ fn assemble(spec: &PreviewSpec, ctx: &mut PreviewCtx<'_, '_>) -> Option<Assemble
         .collect();
 
     // The body's billboard batches (the undead and night-elf eye glow), which the booth faces to
-    // its own camera; geoset-gated like the body (the undead glow is geoset 302). Unlit, so they
-    // keep their built material; offset zero, since the rigged body's joint bakes the pivot.
+    // its own camera; geoset-gated like the body (the undead glow is geoset 302). A card on a
+    // character slot takes that slot's sheet as a mesh part does (its built material is the slot's
+    // placeholder); a file-textured card keeps its own. Offset zero, since the rigged body's joint
+    // bakes the pivot.
     let mut preview_billboards: Vec<PreviewBillboard> = parts
         .iter()
         .filter(|p| shows(p))
@@ -632,14 +634,11 @@ fn assemble(spec: &PreviewSpec, ctx: &mut PreviewCtx<'_, '_>) -> Option<Assemble
             let info = p.billboard.as_ref()?;
             Some(PreviewBillboard {
                 mesh: p.mesh.clone(),
-                material: p.material.clone(),
+                material: steady_material(p, &char_mats).unwrap_or_else(|| p.material.clone()),
                 bone: info.bone,
                 offset: Vec3::ZERO,
                 kind: info.kind,
-                twins: BoothTwins {
-                    blend: p.fade_blend.clone(),
-                    zfill: p.zfill.clone(),
-                },
+                twins: part_twins(p, &char_mats),
             })
         })
         .collect();

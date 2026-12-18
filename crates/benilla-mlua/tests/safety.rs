@@ -406,3 +406,31 @@ fn an_error_carries_its_value_back_to_its_state() {
         "another state's value stays its own"
     );
 }
+
+/// A callback's borrow of host data keeps the data alive: a call under it that re-enters Lua and
+/// removes the data takes it out of the state, and it is freed when the borrow ends, not before.
+#[test]
+fn host_data_removed_under_a_borrow_outlives_the_borrow() {
+    let lua = Lua::new();
+    let gone = watched(&lua);
+    let remove = lua
+        .create_function(|lua, ()| {
+            lua.remove_app_data::<Sentinel>();
+            Ok(())
+        })
+        .unwrap();
+    lua.globals().set("remove", remove).unwrap();
+    let seen = gone.clone();
+    let read = lua
+        .create_function(move |lua, ()| {
+            let held = lua.app_data_ref::<Sentinel>().expect("set");
+            lua.load("remove()").exec()?;
+            // Removed from the state, but not freed while `held` borrows it.
+            assert!(lua.app_data_ref::<Sentinel>().is_none());
+            assert!(!seen.get() && !held.0.get());
+            Ok(())
+        })
+        .unwrap();
+    read.call::<()>(()).unwrap();
+    assert!(gone.get(), "freed once the borrow ended");
+}

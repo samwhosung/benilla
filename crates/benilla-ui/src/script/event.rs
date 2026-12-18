@@ -30,9 +30,63 @@ pub(super) fn fire_event_handler(lua: &Lua, id: u32, args: &[ScriptValue]) -> ml
     fire(lua, id, "OnEvent", extra)
 }
 
-/// Fire a frame's `OnUpdate` with `arg1 = elapsed`.
+/// Fire a frame's `OnUpdate` with `arg1 = elapsed`: [`fire`]'s walk and calling convention, run
+/// every frame for every shown frame with the script, so over handles made once
+/// ([`UpdateHandles`]) and with no list built for its one argument. A held host or an armed
+/// profiler takes [`fire`] itself.
 pub(super) fn fire_update_handler(lua: &Lua, id: u32, elapsed: f32) -> mlua::Result<()> {
-    fire(lua, id, "OnUpdate", vec![Value::Number(f64::from(elapsed))])
+    let arg1 = Value::Number(f64::from(elapsed));
+    if super::host::holding(lua) || super::handler_prof::armed() {
+        return fire(lua, id, "OnUpdate", vec![arg1]);
+    }
+    let (func, wrapper, handler) = {
+        let hs = update_handles(lua)?;
+        let func: Function = match hs.scripts.raw_get::<Value>(id)? {
+            Value::Table(per) => match per.raw_get::<Value>(&hs.on_update)? {
+                Value::Function(f) => f,
+                _ => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        let wrapper = match hs.wrappers.raw_get::<Value>(id)? {
+            Value::Table(t) => Some(t),
+            _ => None,
+        };
+        (func, wrapper, hs.handler.clone())
+    };
+    // A frame scripted before its first wrapper gets one here, as `fire` makes it.
+    let wrapper = match wrapper {
+        Some(t) => t,
+        None => frame_wrapper(lua, id)?,
+    };
+    let globals = [("this", Value::Table(wrapper)), ("arg1", arg1)];
+    super::origin::within(super::origin::Origin::Script, || {
+        super::stdlib::with_capture(|| lua.call_with_globals(&func, &globals, handler.as_ref()))
+    })
+}
+
+/// What every `OnUpdate` fire reads, as handles made on a state's first fire: the scripts and
+/// wrappers registry tables and the error function, each set once when the state is built and
+/// never replaced, and the script's name. Kept in the state's own host data, so a forked state
+/// makes its own.
+struct UpdateHandles {
+    scripts: Table,
+    wrappers: Table,
+    on_update: mlua::String,
+    handler: Option<Function>,
+}
+
+fn update_handles(lua: &Lua) -> mlua::Result<mlua::AppDataRef<'_, UpdateHandles>> {
+    if let Some(hs) = lua.app_data_ref::<UpdateHandles>() {
+        return Ok(hs);
+    }
+    lua.set_app_data(UpdateHandles {
+        scripts: lua.named_registry_value(REG_SCRIPTS)?,
+        wrappers: lua.named_registry_value(super::REG_WRAPPERS)?,
+        on_update: lua.create_string("OnUpdate")?,
+        handler: super::stdlib::error_function(lua),
+    });
+    Ok(lua.app_data_ref::<UpdateHandles>().expect("just set"))
 }
 
 /// Fire a handler that carries no `event` name (`OnEnter`, `OnClick`, `OnValueChanged`, ...), with

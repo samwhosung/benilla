@@ -663,11 +663,41 @@ struct BatchPools {
     /// minimap tiles) costs no `Assets<Mesh>` write, whose `AssetChanged` probe sweeps every
     /// `Mesh3d` in the scene.
     offsets: Vec<Vec2>,
-    materials: std::collections::HashMap<MatKey, Handle<UiQuadMaterial>>,
+    /// Each material by identity key, with the rebuild that last used it: a steady interface
+    /// reuses every run's material, and the cache sheds only keys that stopped appearing.
+    materials: std::collections::HashMap<MatKey, (Handle<UiQuadMaterial>, u32)>,
+    /// Rebuilds so far, the clock [`Self::materials`] ages by.
+    rebuilds: u32,
     /// Per slot: the material the batch entity carries.
     bound: Vec<Option<AssetId<UiQuadMaterial>>>,
     /// Per slot: the batch entity's [`MeshTag`], the run's one colour ([`tint_tag`]).
     tags: Vec<Option<u32>>,
+}
+
+/// Rebuilds a material may go unused before the cache drops it.
+const MAT_TTL_REBUILDS: u32 = 240;
+
+/// The cached materials past which the older half goes: the key set is unbounded, as a resize
+/// moves every mask rect.
+const MAT_CACHE_MAX: usize = 4096;
+
+impl BatchPools {
+    /// Start a rebuild: drop the materials gone stale and answer the rebuild's number, the stamp
+    /// for each one it uses. A live batch keeps its material through its own handle.
+    fn age_materials(&mut self) -> u32 {
+        let now = self.rebuilds;
+        self.rebuilds = now.wrapping_add(1);
+        let age = |at: u32| now.wrapping_sub(at);
+        self.materials
+            .retain(|_, (_, at)| age(*at) <= MAT_TTL_REBUILDS);
+        if self.materials.len() > MAT_CACHE_MAX {
+            let mut ages: Vec<u32> = self.materials.values().map(|(_, at)| age(*at)).collect();
+            let mid = ages.len() / 2;
+            let cut = *ages.select_nth_unstable(mid).1;
+            self.materials.retain(|_, (_, at)| age(*at) <= cut);
+        }
+        now
+    }
 }
 
 /// One pooled slot's full identity: the mesh bytes and what the entity was last written with
@@ -830,7 +860,7 @@ fn rebuild_ui_mesh(
             .filter(|(key, _)| {
                 replaced.contains(&key.0) || key.7.is_some_and(|m| replaced.contains(&m))
             })
-            .map(|(_, handle)| handle.id())
+            .map(|(_, (handle, _))| handle.id())
             .collect();
         for id in over {
             stores.1.get_mut(id);
@@ -1001,11 +1031,7 @@ fn rebuild_ui_mesh(
     // ±450, inside the camera's ±1000 near/far whatever the run count.
     let us_split = lap();
     let run_count = runs.len().max(1) as f32;
-    // The key set is unbounded (a resize moves every mask rect), so it resets; live batches keep
-    // their materials through their own handles, which re-enter on the next miss.
-    if pools.materials.len() > 256 {
-        pools.materials.clear();
-    }
+    let rebuild_no = pools.age_materials();
     let mut used = 0usize;
     let mut n_rewrites = 0usize;
     for (i, run) in runs.into_iter().enumerate() {
@@ -1074,10 +1100,8 @@ fn rebuild_ui_mesh(
             pools.bound.push(None);
             pools.tags.push(None);
         }
-        let material_handle = pools
-            .materials
-            .entry(key)
-            .or_insert_with(|| {
+        let (material_handle, last_used) = pools.materials.entry(key).or_insert_with(|| {
+            (
                 materials.add(UiQuadMaterial {
                     blend: run.blend as u32,
                     texture: Some(run.texture.clone()),
@@ -1090,9 +1114,12 @@ fn rebuild_ui_mesh(
                     mask: mask.clone(),
                     mask_rgb: u32::from(mask_rgb),
                     uv_clamp,
-                })
-            })
-            .clone();
+                }),
+                rebuild_no,
+            )
+        });
+        *last_used = rebuild_no;
+        let material_handle = material_handle.clone();
         // The pan gate: a run matching its slot's base up to one XY delta moves on the entity's
         // `Transform`, with no mesh write; the unchanged case, `Some(ZERO)`, writes it only to
         // undo an earlier pan. A changed material or tag is one component write.
@@ -1289,6 +1316,58 @@ mod tests {
             .query_filtered::<(), With<UiQuadBatch>>()
             .iter(app.world())
             .count()
+    }
+
+    /// Rebuild over one run per key in `keys`, each its own material, and answer the live ones.
+    fn rebuild_with(
+        app: &mut App,
+        keys: std::ops::Range<usize>,
+    ) -> std::collections::HashSet<AssetId<UiQuadMaterial>> {
+        let mut q = app.world_mut().resource_mut::<UiQuads>();
+        q.quads = keys
+            .map(|k| UiQuad {
+                rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+                uv_clamp: Some([0.0, 0.0, 1.0, 1.0 + k as f32]),
+                ..default()
+            })
+            .collect();
+        q.dirty = true;
+        app.update();
+        app.world()
+            .resource::<Assets<UiQuadMaterial>>()
+            .ids()
+            .collect()
+    }
+
+    /// The render app prepares each new material anew, so an interface that holds still mints none
+    /// however many runs it has.
+    #[test]
+    fn a_steady_interface_keeps_every_material() {
+        let mut app = rebuild_app();
+        let first = rebuild_with(&mut app, 0..300);
+        assert_eq!(first.len(), 300, "a material a run");
+        for _ in 0..3 {
+            assert_eq!(rebuild_with(&mut app, 0..300), first);
+        }
+    }
+
+    /// Keys that stop appearing leave the cache, by age and, when they come fast, by count.
+    #[test]
+    fn a_churning_key_set_stays_bounded() {
+        // A dropped material's asset outlives its handle by a frame, hence the slack.
+        let mut app = rebuild_app();
+        let ttl = MAT_TTL_REBUILDS as usize;
+        let mut live = 0;
+        for k in 0..ttl + 60 {
+            live = rebuild_with(&mut app, k..k + 1).len();
+        }
+        assert!((ttl..=ttl + 3).contains(&live), "by age: {live}");
+
+        let mut app = rebuild_app();
+        for k in 0..8 {
+            live = rebuild_with(&mut app, k * 1000..(k + 1) * 1000).len();
+            assert!(live <= MAT_CACHE_MAX + 2000, "by count: {live}");
+        }
     }
 
     /// The cache's strong handle would otherwise pin the image and its GPU texture for good.

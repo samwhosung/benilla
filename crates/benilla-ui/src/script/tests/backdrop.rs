@@ -117,6 +117,15 @@ fn get_backdrop_reconstructs_from_the_struct() {
         assert(mine.stale == "kept", "keys it does not write are left alone")
         assert(near(mine.edgeSize, 32) and ins.bottom == 0, "the recycled table is filled")
 
+        -- Lengths read through `lua_isnumber`/`lua_tonumber` (`0x77790c`..): a numeric string
+        -- counts, a non-numeric one is absent (aDF passes `edgeSize = "8"`).
+        f:SetBackdrop({ edgeFile = "edge", tileSize = "16", edgeSize = " 8 ",
+                        insets = { left = "1", right = 2, top = "x", bottom = "4" } })
+        local s = f:GetBackdrop()
+        assert(near(s.tileSize, 16) and near(s.edgeSize, 8), "numeric strings are lengths")
+        assert(near(s.insets.left, 1) and near(s.insets.bottom, 4), "numeric string insets")
+        assert(s.insets.top == 0, "a non-numeric string inset is absent")
+
         -- SetBackdrop(nil) is indistinguishable from never having set one: back to zero values.
         f:SetBackdrop(nil)
         assert(count(f:GetBackdrop()) == 0, "SetBackdrop(nil) returns to the zero-value shape")

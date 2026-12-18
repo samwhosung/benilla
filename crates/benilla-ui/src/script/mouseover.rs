@@ -11,7 +11,8 @@
 
 use mlua::Lua;
 
-use crate::widget::{FrameHandle, FrameKind};
+use crate::order::DrawLayer;
+use crate::widget::{FrameHandle, FrameKind, KindState};
 
 use super::live::LiveQuery;
 use super::{event, Model, UiScript};
@@ -75,6 +76,8 @@ pub(super) fn leave(lua: &Lua, h: FrameHandle, script: Option<u32>) {
         LeaveClass::World | LeaveClass::Other => {}
     }
     if let Some(id) = script {
+        // The base leave turns HIGHLIGHT off before its `OnLeave` (`0x76b712`-`0x76b720`).
+        set_hover_highlight(&mut model(lua), h, false);
         if let Err(e) = event::fire_widget_handler(lua, id, "OnLeave", Vec::new()) {
             model(lua).record_lua_error(&e);
         }
@@ -94,11 +97,26 @@ pub(super) fn leave(lua: &Lua, h: FrameHandle, script: Option<u32>) {
 /// refreshes its label after the base enter and its `OnEnter` (`0x76b6a0`, then `0x7794ab`).
 pub(super) fn enter(lua: &Lua, h: FrameHandle, script: u32) {
     if !super::hyperlink::hover(lua, h, true) {
+        // The base enter turns HIGHLIGHT on before its `OnEnter` (`0x76b6bf`-`0x76b6cd`).
+        set_hover_highlight(&mut model(lua), h, true);
         if let Err(e) = event::fire_widget_handler(lua, script, "OnEnter", Vec::new()) {
             model(lua).record_lua_error(&e);
         }
     }
     super::button::refresh_label(&mut model(lua), h);
+}
+
+/// The base enter's and leave's HIGHLIGHT write (`0x76a710(4)`, `0x76a730(4)`), skipped while the
+/// frame's highlight is locked (`[frame+0xf8]`, `0x76b6bf`, `0x76b712`), which only a Button's
+/// `LockHighlight` sets.
+fn set_hover_highlight(model: &mut Model, h: FrameHandle, on: bool) {
+    let Some(frame) = model.arena.frame_mut(h) else {
+        return;
+    };
+    if matches!(&frame.kind_state, KindState::Button(bs) if bs.locked_highlight) {
+        return;
+    }
+    frame.set_layer_enabled(DrawLayer::Highlight, on);
 }
 
 /// The publisher behind the change check: an unchanged mouseover does nothing (`0x4820b5`). A

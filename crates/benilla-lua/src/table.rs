@@ -60,6 +60,9 @@ impl Growth {
 /// the largest log node count (`setnodevector`, `0x6fa5e2`).
 const MAXBITS: u32 = 24;
 
+/// Sentinel for [`Table::index_table`] meaning no cached table-valued `__index` metamethod.
+const NO_INDEX_TABLE: u32 = u32::MAX;
+
 /// Aligned to a cache line, which makes it two lines long: the heap reaches a table by index,
 /// and a power-of-two size turns that index into a shift instead of a multiply.
 #[derive(Clone, Debug)]
@@ -76,6 +79,10 @@ pub struct Table {
     pub meta: Option<TableRef>,
     /// 5.0's `flags`: a set bit caches "this metamethod is absent" (`luaT_gettm`).
     pub flags: u8,
+    /// Cached table-valued `__index` entry when this table is used as a metatable, or
+    /// [`NO_INDEX_TABLE`] when absent, non-table, or not yet populated. Cleared on any hash write
+    /// or weak-value removal so it can never dangle or go stale.
+    index_table: std::cell::Cell<u32>,
     /// The size `table.setn` remembered, 5.0's `n`-less `getn` (the client's `getsizes` store,
     /// `0x6f4fc0`), negative as given.
     pub setn: Option<i32>,
@@ -94,6 +101,9 @@ pub struct Table {
     /// reallocates (`0x6fa584`), so where it lives follows the sizes it has had.
     pub(crate) array_block: Block,
 }
+
+/// Two cache lines, as the layout note on [`Table`] needs.
+const _: () = assert!(std::mem::size_of::<Table>() == 128);
 
 /// The result of a key lookup: where its slot is, if it has one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +219,7 @@ impl Table {
             firstfree: 0,
             meta: None,
             flags: 0,
+            index_table: std::cell::Cell::new(NO_INDEX_TABLE),
             setn: None,
             weak: 0,
             owner: 0,
@@ -232,6 +243,7 @@ impl Table {
             firstfree: 0,
             meta: None,
             flags: 0,
+            index_table: std::cell::Cell::new(NO_INDEX_TABLE),
             setn: None,
             weak: 0,
             owner: 0,
@@ -267,6 +279,8 @@ impl Table {
             n.dead = false;
         }
         self.hint_key.set(Value::Nil);
+        self.flags = 0;
+        self.index_table.set(NO_INDEX_TABLE);
     }
 
     /// The hash part is the dummy node: 5.0 shares one, which never keeps a key.
@@ -279,7 +293,11 @@ impl Table {
     }
 
     /// `hashmod`: modulo an odd number, for numbers and pointers.
+    #[inline(always)]
     fn hashmod(&self, h: u32) -> usize {
+        if self.lsizenode <= 1 {
+            return 0;
+        }
         (h % (((self.sizenode() - 1) as u32) | 1)) as usize
     }
 
@@ -373,8 +391,25 @@ impl Table {
     pub fn slot_mut(&mut self, s: Slot) -> &mut Value {
         match s {
             Slot::Array(i) => &mut self.array[i],
-            Slot::Node(i) => &mut self.node[i].val,
+            Slot::Node(i) => {
+                self.flags = 0;
+                self.index_table.set(NO_INDEX_TABLE);
+                &mut self.node[i].val
+            }
         }
+    }
+
+    /// Cached table-valued `__index` metamethod when this table is used as a metatable.
+    #[inline(always)]
+    pub(crate) fn cached_index_table(&self) -> Option<TableRef> {
+        let raw = self.index_table.get();
+        (raw != NO_INDEX_TABLE).then_some(TableRef(raw))
+    }
+
+    /// Populate the cached table-valued `__index` entry for this metatable.
+    #[inline(always)]
+    pub(crate) fn set_cached_index_table(&self, tr: TableRef) {
+        self.index_table.set(tr.0);
     }
 
     /// A raw read.
@@ -415,6 +450,19 @@ impl Table {
             }
             V::Str(s) => {
                 let mut i = s.hash as usize & (self.node.len() - 1);
+                loop {
+                    let n = &self.node[i];
+                    if n.key == *key {
+                        return n.val;
+                    }
+                    if n.next < 0 {
+                        return Value::Nil;
+                    }
+                    i = n.next as usize;
+                }
+            }
+            V::Table(r) => {
+                let mut i = self.hashmod(r.0);
                 loop {
                     let n = &self.node[i];
                     if n.key == *key {
@@ -482,11 +530,56 @@ impl Table {
         Ok(())
     }
 
+    /// `luaH_set` for a key known to be a string: walks the hash chain directly without array-index
+    /// or nil/NaN checks.
+    #[inline(always)]
+    pub fn set_str(&mut self, key: Value, val: Value) -> Result<(), KeyError> {
+        debug_assert!(matches!(key.unpack(), V::Str(_)));
+        self.flags = 0;
+        self.index_table.set(NO_INDEX_TABLE);
+        let mut i = key.str_hash_bits() as usize & (self.node.len() - 1);
+        loop {
+            let n = &mut self.node[i];
+            if n.key == key {
+                if !n.dead {
+                    n.val = val;
+                    return Ok(());
+                }
+                break;
+            }
+            if n.next < 0 {
+                break;
+            }
+            i = n.next as usize;
+        }
+        let s = self.newkey(key)?;
+        *self.slot_mut(s) = val;
+        Ok(())
+    }
+
+    /// Find an existing live hash slot for a key known to be a string.
+    #[inline(always)]
+    pub fn find_str(&self, key: Value) -> Option<usize> {
+        debug_assert!(matches!(key.unpack(), V::Str(_)));
+        let mut i = key.str_hash_bits() as usize & (self.node.len() - 1);
+        loop {
+            let n = &self.node[i];
+            if n.key == key {
+                return (!n.dead).then_some(i);
+            }
+            if n.next < 0 {
+                return None;
+            }
+            i = n.next as usize;
+        }
+    }
+
     /// `luaH_set`: the slot for `key`, made if absent. 5.0 makes a key even to store `nil`. A
     /// key found keeps its bits (`t[0]` finds a `-0` key and leaves it `-0`); a dead one is not
     /// found.
     pub fn slot_for(&mut self, key: Value) -> Result<Slot, KeyError> {
         self.flags = 0;
+        self.index_table.set(NO_INDEX_TABLE);
         match self.find(key) {
             Some(Slot::Node(i)) if self.node[i].dead => {}
             Some(s) => return Ok(s),
@@ -678,7 +771,7 @@ impl Table {
     /// table (`invalid key for 'next'`).
     pub fn next(&self, key: Value) -> Result<Option<(Value, Value)>, InvalidKey> {
         // `luaH_index`, or where the last step stopped.
-        let mut i: i64 = match key {
+        let i: i64 = match key {
             Value::Nil => -1,
             k if k == self.hint_key.get() => self.hint_pos.get() as i64,
             _ => match arrayindex(key) {
@@ -690,26 +783,29 @@ impl Table {
                 },
             },
         };
-        i += 1;
-        while (i as usize) < self.array.len() {
-            let v = self.array[i as usize];
-            if !v.is_nil() {
-                let k = Value::Num((i + 1) as f64);
-                self.hint_key.set(k);
-                self.hint_pos.set(i as u32);
-                return Ok(Some((k, v)));
+        let start = (i + 1) as usize;
+        let arr_len = self.array.len();
+        if start < arr_len {
+            for (off, &v) in self.array[start..].iter().enumerate() {
+                if !v.is_nil() {
+                    let idx = start + off;
+                    let k = Value::Num((idx + 1) as f64);
+                    self.hint_key.set(k);
+                    self.hint_pos.set(idx as u32);
+                    return Ok(Some((k, v)));
+                }
             }
-            i += 1;
         }
-        let mut n = i as usize - self.array.len();
-        while n < self.node.len() {
-            let node = &self.node[n];
-            if !node.val.is_nil() {
-                self.hint_key.set(node.key);
-                self.hint_pos.set((n + self.array.len()) as u32);
-                return Ok(Some((node.key, node.val)));
+        let n_start = start.saturating_sub(arr_len);
+        if n_start < self.node.len() {
+            for (off, node) in self.node[n_start..].iter().enumerate() {
+                if !node.val.is_nil() {
+                    let n = n_start + off;
+                    self.hint_key.set(node.key);
+                    self.hint_pos.set((n + arr_len) as u32);
+                    return Ok(Some((node.key, node.val)));
+                }
             }
-            n += 1;
         }
         Ok(None)
     }

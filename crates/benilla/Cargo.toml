@@ -21,6 +21,8 @@ bevy_dynamic_linking = ["benilla-app/bevy_dynamic_linking"]
 [dependencies]
 # `default-features = false`, or `--no-default-features` here still builds benilla-app with `dev`.
 benilla-app = { path = "../benilla-app", default-features = false }
+# The release allocator (`main.rs`); `default-features = false` leaves out its secure mode.
+mimalloc = { version = "0.1", default-features = false }
 
 [build-dependencies]
 benilla-buildstamp = { path = "../benilla-buildstamp" }

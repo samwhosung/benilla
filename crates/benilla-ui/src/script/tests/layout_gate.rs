@@ -488,3 +488,45 @@ fn a_retargeted_anchor_follows_its_new_target() {
         "the plate must not follow its OLD target any more (310), got {plate_now}"
     );
 }
+
+/// An offset or a size that is not a number (`0/0`, which an addon reaches by dividing a bar's
+/// value by a zero maximum) settles like any other: the fixpoint ends when a round stores nothing
+/// new, and the next frame's resolve is skipped. Compared edge by edge, a NaN rect never equalled
+/// the one stored, so every resolve ran to the round cap (the interface's node count) and the
+/// client stood still.
+#[test]
+fn a_rect_that_is_not_a_number_settles() {
+    let mut s = script();
+    s.run(
+        r#"
+        for i = 1, 300 do
+          local f = CreateFrame("Frame", "Filler" .. i, nil)
+          f:SetWidth(10); f:SetHeight(10); f:SetPoint("TOPLEFT", nil, "TOPLEFT", i, 0)
+          local t = f:CreateTexture(nil, "ARTWORK"); t:SetAllPoints(f)
+        end
+        "#,
+    )
+    .expect("fillers");
+    setup(&s);
+    s.tick(0.05);
+    let rounds = |s: &UiScript| s.layout_rounds();
+    let before = rounds(&s);
+    s.run(
+        r#"
+        local nan = 0/0
+        parent:SetPoint("TOPLEFT", nil, "TOPLEFT", nan, -10)
+        child:SetWidth(nan)
+        local t = child:CreateTexture(nil, "ARTWORK")
+        t:SetPoint("CENTER", child, "CENTER", nan, nan); t:SetWidth(4); t:SetHeight(4)
+        "#,
+    )
+    .expect("nan writes");
+    s.tick(0.05);
+    let spent = rounds(&s) - before;
+    assert!(spent <= 8, "{spent} rounds for one resolve");
+    // The next frame's resolve is skipped (the tests' verify re-runs it and holds it to the
+    // stored rects, which counts rounds but no solve).
+    let solved = solves(&s);
+    s.tick(0.05);
+    assert_eq!(solves(&s), solved, "the settled rects stand");
+}

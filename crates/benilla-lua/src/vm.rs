@@ -747,26 +747,45 @@ impl Vm {
         let base = self.top;
         let n = globals.len();
         let g = Value::Table(self.globals);
+        let no_meta = self.heap.table(self.globals).meta.is_none();
         for &(k, _) in globals {
             self.push(Value::Str(k));
         }
-        let read = self.protected(|vm| {
+        let set = if no_meta {
+            // Fast path: `_G` has no metatable, so reading and setting string keys on it cannot
+            // raise or invoke metamethods — skip both `self.protected` (`catch_unwind`) wrappers.
             for &(k, _) in globals {
-                let old = vm.index(g, Value::Str(k), None)?;
-                vm.push(old);
+                let old = self.heap.table(self.globals).get_str(Value::Str(k));
+                self.push(old);
             }
-            Ok(())
-        });
-        if let Err(e) = read {
-            self.top = base;
-            return Err(e);
-        }
-        let set = self.protected(|vm| {
+            let mut set = Ok(());
             for &(k, v) in globals {
-                vm.setindex(g, Value::Str(k), v, None)?;
+                if let Err(e) = self.heap.table_mut(self.globals).set_str(Value::Str(k), v) {
+                    // Raised as `setindex` raises it, inside a protected call of its own.
+                    set = self.protected(|vm| Err(vm.rt_error(e.message())));
+                    break;
+                }
             }
-            Ok(())
-        });
+            set
+        } else {
+            let read = self.protected(|vm| {
+                for &(k, _) in globals {
+                    let old = vm.index(g, Value::Str(k), None)?;
+                    vm.push(old);
+                }
+                Ok(())
+            });
+            if let Err(e) = read {
+                self.top = base;
+                return Err(e);
+            }
+            self.protected(|vm| {
+                for &(k, v) in globals {
+                    vm.setindex(g, Value::Str(k), v, None)?;
+                }
+                Ok(())
+            })
+        };
         let called = set.and_then(|()| {
             let func_idx = self.top;
             self.push(f);
@@ -776,15 +795,29 @@ impl Vm {
             }
         });
         let mut restored = Ok(());
-        for (i, &(k, _)) in globals.iter().enumerate() {
-            let old = self.stack[base + n + i];
-            if self.abort.is_some() {
-                // An abort raises again in any Lua `__newindex`: put the value back raw.
-                let _ = self.heap.table_mut(self.globals).set(Value::Str(k), old);
-                continue;
+        let raw_restore = self.abort.is_some() || self.heap.table(self.globals).meta.is_none();
+        if raw_restore {
+            for (i, &(k, _)) in globals.iter().enumerate() {
+                let old = self.stack[base + n + i];
+                let _ = self
+                    .heap
+                    .table_mut(self.globals)
+                    .set_str(Value::Str(k), old);
             }
-            let r = self.protected(|vm| vm.setindex(g, Value::Str(k), old, None));
-            restored = restored.and(r);
+        } else {
+            for (i, &(k, _)) in globals.iter().enumerate() {
+                let old = self.stack[base + n + i];
+                if self.abort.is_some() {
+                    // An abort raises again in any Lua `__newindex`: put the value back raw.
+                    let _ = self
+                        .heap
+                        .table_mut(self.globals)
+                        .set_str(Value::Str(k), old);
+                    continue;
+                }
+                let r = self.protected(|vm| vm.setindex(g, Value::Str(k), old, None));
+                restored = restored.and(r);
+            }
         }
         self.top = base;
         called.and(restored)
@@ -1144,17 +1177,24 @@ impl Vm {
             let Some(m) = self.heap.table(tr).meta else {
                 return Some(Value::Nil);
             };
-            match (self.heap.table(m).get_ref(&Value::Str(self.names.index))).unpack() {
-                V::Nil => return Some(Value::Nil),
-                V::Table(next) => {
-                    let v = self.heap.table(next).get_ref(key);
-                    if !v.is_nil() {
-                        return Some(v);
+            let mt = self.heap.table(m);
+            let next = if let Some(next) = mt.cached_index_table() {
+                next
+            } else {
+                match mt.get_str(Value::Str(self.names.index)).unpack() {
+                    V::Nil => return Some(Value::Nil),
+                    V::Table(next) => {
+                        mt.set_cached_index_table(next);
+                        next
                     }
-                    tr = next;
+                    _ => return None,
                 }
-                _ => return None,
+            };
+            let v = self.heap.table(next).get_ref(key);
+            if !v.is_nil() {
+                return Some(v);
             }
+            tr = next;
         }
         None
     }
@@ -1548,12 +1588,17 @@ impl Vm {
         if !self.frames.is_empty() {
             return self.call_at_inner(func_idx, nargs, nres);
         }
+        self.unwind_guard(|vm| vm.call_at_top(func_idx, nargs, nres))
+    }
+
+    /// Outermost host entry into Lua, run inside a single [`Self::unwind_guard`].
+    fn call_at_top(&mut self, func_idx: usize, nargs: usize, nres: i32) -> Result<(), LuaError> {
         self.clear_below = 0;
         if self.abort.take().is_some() {
             // One a panic carried past the host's last call.
             self.hooked = self.hook.is_some() || self.profile.is_some();
         }
-        let mut r = self.unwind_guard(|vm| vm.call_at_inner(func_idx, nargs, nres));
+        let mut r = self.call_at_inner(func_idx, nargs, nres);
         if let Some(p) = self.profile.as_mut() {
             p.close();
         }
@@ -1676,8 +1721,15 @@ impl Vm {
         let handlers = self.handlers.len();
         self.handlers.push(handler);
         // A panic that passes leaves this call's handler, frames and depth as they were, so a
-        // native that catches it finds the state as at this call.
-        let r = self.unwind_guard(|vm| vm.call_at(func_idx, nargs, nres));
+        // native that catches it finds the state as at this call. Skip a second nested
+        // `unwind_guard` when entering from the host (`frames.is_empty()`).
+        let r = self.unwind_guard(|vm| {
+            if vm.frames.is_empty() {
+                vm.call_at_top(func_idx, nargs, nres)
+            } else {
+                vm.call_at_inner(func_idx, nargs, nres)
+            }
+        });
         self.handlers.truncate(handlers);
         if let Err(e) = r {
             self.close_upvals(func_idx);
@@ -2467,6 +2519,8 @@ impl Vm {
         let mut ip: *const Op = std::ptr::null();
         let mut k: *const Value;
         let mut regs: *mut Value;
+        let mut cur_env: TableRef;
+        let mut cur_env_gen: u32;
         // While a hook is set, where the current straight run of instructions began, in
         // `seg_code`'s code: the run is charged at a back edge, a forward jump, a call and a
         // return (here, as the caller's frame is entered again), so each charge is the
@@ -2488,6 +2542,8 @@ impl Vm {
                 let base = frame.base();
                 ip = frame.ip;
                 k = frame.consts;
+                cur_env = frame.env;
+                cur_env_gen = frame.env_gen;
                 self.heap.cur_source = frame.source;
                 if SLOW {
                     if self.hooked {
@@ -2598,16 +2654,19 @@ impl Vm {
             }
             macro_rules! env {
                 () => {{
-                    let fenv_gen = self.fenv_gen;
-                    let f = fr_mut!();
-                    if f.env_gen != fenv_gen {
-                        f.env_gen = self.fenv_gen;
-                        f.env = match self.heap.func(f.func) {
-                            FuncObj::Lua(LuaFunc { env, .. }) => *env,
-                            _ => unreachable!(),
-                        };
+                    if cur_env_gen != self.fenv_gen {
+                        let f = fr_mut!();
+                        if f.env_gen != self.fenv_gen {
+                            f.env_gen = self.fenv_gen;
+                            f.env = match self.heap.func(f.func) {
+                                FuncObj::Lua(LuaFunc { env, .. }) => *env,
+                                _ => unreachable!(),
+                            };
+                        }
+                        cur_env = f.env;
+                        cur_env_gen = f.env_gen;
                     }
-                    f.env
+                    cur_env
                 }};
             }
             macro_rules! save {
@@ -2791,9 +2850,22 @@ impl Vm {
                     match self.heap.table(tr).meta {
                         None => Some(Value::Nil),
                         Some(m) => {
-                            let idx = self.heap.table(m).get_str(Value::Str(self.names.index));
-                            match idx.as_table() {
-                                Some(t2) => {
+                            let mt = self.heap.table(m);
+                            let idx_tab = if let Some(t2) = mt.cached_index_table() {
+                                Some(Some(t2))
+                            } else {
+                                let idx = mt.get_str(Value::Str(self.names.index));
+                                match idx.as_table() {
+                                    Some(t2) => {
+                                        mt.set_cached_index_table(t2);
+                                        Some(Some(t2))
+                                    }
+                                    None if idx.is_nil() => Some(None),
+                                    None => None,
+                                }
+                            };
+                            match idx_tab {
+                                Some(Some(t2)) => {
                                     let v = self.heap.table(t2).get_str(key);
                                     if !v.is_nil() {
                                         Some(v)
@@ -2801,7 +2873,7 @@ impl Vm {
                                         self.index_meta_fast(tr, &key)
                                     }
                                 }
-                                None if idx.is_nil() => Some(Value::Nil),
+                                Some(None) => Some(Value::Nil),
                                 None => None,
                             }
                         }
@@ -2863,7 +2935,7 @@ impl Vm {
                         let env = env!();
                         let key = kv!(kx);
                         let tab = self.heap.table(env);
-                        let v = tab.get(key);
+                        let v = tab.get_str(key);
                         if !v.is_nil() || tab.meta.is_none() {
                             r!(a) = v;
                         } else {
@@ -2876,7 +2948,7 @@ impl Vm {
                         let v = r!(a);
                         let key = kv!(kx);
                         let tab = self.heap.table_mut(env);
-                        if tab.meta.is_none() && tab.set(key, v).is_ok() {
+                        if tab.meta.is_none() && tab.set_str(key, v).is_ok() {
                             continue;
                         }
                         slow!(self.setindex(Value::Table(env), key, v, None))?;
@@ -2941,13 +3013,13 @@ impl Vm {
                         if let Some(tr) = r!(a).as_table() {
                             let tab = self.heap.table_mut(tr);
                             if tab.meta.is_none() {
-                                if tab.set(key, v).is_ok() {
+                                if tab.set_str(key, v).is_ok() {
                                     continue;
                                 }
-                            } else if let Some(s) = tab.find(key) {
+                            } else if let Some(idx) = tab.find_str(key) {
                                 // As `SetTable`: an existing value is overwritten raw.
-                                if !tab.slot(s).is_nil() {
-                                    *tab.slot_mut(s) = v;
+                                if !tab.node[idx].val.is_nil() {
+                                    *tab.slot_mut(crate::table::Slot::Node(idx)) = v;
                                     continue;
                                 }
                             }
@@ -3168,6 +3240,8 @@ impl Vm {
                                     // frame just written.
                                     ip = frame.ip;
                                     k = consts;
+                                    cur_env = frame.env;
+                                    cur_env_gen = frame.env_gen;
                                     self.heap.cur_source = frame.source;
                                     if SLOW {
                                         if self.hooked {
@@ -3232,10 +3306,17 @@ impl Vm {
                         }
                         // A Lua callee replaces this frame; a native runs and its results
                         // return through the `Return` that follows.
-                        let is_lua = matches!((r!(a)).unpack(),
-                            V::Func(f) if matches!(self.heap.func(f), FuncObj::Lua(_))
-                        );
-                        if !is_lua {
+                        let lua_check = match (r!(a)).unpack() {
+                            V::Func(f) => match self.heap.func(f) {
+                                FuncObj::Lua(LuaFunc { proto, .. }) => Some((
+                                    precall_top50(func_idx + 1, nargs, proto),
+                                    proto.c_maxstack as usize,
+                                )),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        let Some((check_top, check_cmax)) = lua_check else {
                             match self.precall(func_idx, nargs, -1)? {
                                 Called::Lua if !SLOW && self.clear_below != 0 => return Ok(false),
                                 Called::Lua => continue 'frame,
@@ -3244,15 +3325,17 @@ impl Vm {
                                     continue;
                                 }
                             }
-                        }
+                        };
                         // `luaD_precall`'s `inc_ci` counts the callee while this frame is still
                         // there, as C replaces it only after.
                         if self.frames.len() >= self.ci_limit {
                             // Saved above; on success the stack is as it was.
                             self.grow_ci()?;
                         }
-                        let b0 = base!();
-                        self.close_upvals(b0);
+                        if !self.open.is_empty() {
+                            let b0 = base!();
+                            self.close_upvals(b0);
+                        }
                         let dest = fr!().func_idx();
                         if SLOW && dest < self.clear_below {
                             // `OP_TAILCALL`'s order, where code may read what it leaves: the
@@ -3280,15 +3363,7 @@ impl Vm {
                         // The client's `OP_TAILCALL` makes the call where the function sits
                         // (`0x6f922c`) and moves the frame down after (`0x6f9761`..`0x6f97ef`), so
                         // its stack check is made there.
-                        if let V::Func(f) = r!(a).unpack() {
-                            if let FuncObj::Lua(LuaFunc { proto, .. }) = self.heap.func(f) {
-                                let (top, n) = (
-                                    precall_top50(func_idx + 1, nargs, proto),
-                                    proto.c_maxstack as usize,
-                                );
-                                self.checkstack(top, n);
-                            }
-                        }
+                        self.checkstack(check_top, check_cmax);
                         let me = self.frames.pop().unwrap();
                         self.stack.copy_within(func_idx..func_idx + nargs + 1, dest);
                         self.top = dest + nargs + 1;
@@ -3390,6 +3465,39 @@ impl Vm {
                                     // down to `cb`, nil past those given; those then copy into
                                     // the variables. A body can read past its variables
                                     // (`Proto::clears`).
+                                    // `for k, v in pairs(t)`, the steps below unrolled: a
+                                    // step leaves `k, v, k, v` from `cb`, the end three nils.
+                                    // The collector marks the whole frame, so each is written.
+                                    if nv == 2 {
+                                        let max = maxstack!();
+                                        match step {
+                                            Some((k, v)) => {
+                                                r!(ctl) = k;
+                                                r!(ctl + 1) = v;
+                                                for (i, x) in [k, v, k, v].into_iter().enumerate() {
+                                                    if cb + i < max {
+                                                        r!(cb + i) = x;
+                                                    }
+                                                }
+                                                // SAFETY: a `TForLoop` is always followed by its `Jmp`.
+                                                let Op::Jmp(back) = (unsafe { *ip }) else {
+                                                    unreachable!()
+                                                };
+                                                jump!(1 + back);
+                                            }
+                                            None => {
+                                                for i in 0..3 {
+                                                    if cb + i < max {
+                                                        r!(cb + i) = Value::Nil;
+                                                    }
+                                                }
+                                                r!(ctl) = Value::Nil;
+                                                r!(ctl + 1) = Value::Nil;
+                                                skip!(1);
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     let (k, v, n) = match step {
                                         Some((k, v)) => (k, v, 2),
                                         None => (Value::Nil, Value::Nil, 1),

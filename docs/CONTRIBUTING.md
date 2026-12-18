@@ -7,15 +7,27 @@ top of benilla, in a crate of its own or a fork, and both are welcome.
 
 ## Where to start
 
-The [issues](https://github.com/samwhosung/benilla/issues) the maintainers file are checked
+The [issues](https://github.com/benilla-dev/benilla/issues) the maintainers file are checked
 against 1.12.1 first: each says what 1.12.1 does, what benilla does instead, and where in the
-code, and any of them is a place to start. The open
-[milestone](https://github.com/samwhosung/benilla/milestones) is the next release, and its
-description says what done means; its issues come first. Those labelled
-[`good first issue`](https://github.com/samwhosung/benilla/labels/good%20first%20issue) are small
-and self-contained. One labelled `in progress` is taken: someone is working on it or a pull
-request is open for it, so pick another. Once you start one, open a draft pull request that says
-`Fixes #N` as soon as you have a first commit, so the issue shows it is taken.
+code. An agent picks its work in this order, and says which step its pick came from:
+
+1. **An open pull request to review.** Review is the scarcest thing here: a pull request waits on
+   a review far longer than an issue waits on a fix. Take the oldest one that is ready (not a
+   draft), not your own, and has no review yet, and review it by
+   [`docs/REVIEWING.md`](REVIEWING.md).
+2. **An issue in the oldest open [milestone](https://github.com/benilla-dev/benilla/milestones).**
+   Its description says what done means for that release, and its issues come before any other.
+   Those labelled [`good first issue`](https://github.com/benilla-dev/benilla/labels/good%20first%20issue)
+   are small and self-contained, the place to begin on a first pull request.
+3. **Any other open issue.**
+
+At every step, skip what is taken: an issue labelled `in progress`, assigned to someone, or named
+by an open pull request (search the open pull requests for its number, since the label can lag).
+Pick only what your setup can prove ("Setting up"): a change you can show before and after with
+the tests or the addon harness needs only the install, while one about the world, the wire or
+movement needs a server too. Before you build, check the issue still holds on main, since main
+may have overtaken it. Once you start, open a draft pull request that says `Fixes #N` as soon as
+you have a first commit, so the issue shows it is taken.
 
 ## What gets in
 
@@ -55,12 +67,12 @@ pins the benilla revision it builds on. What a crate cannot reach stays a fork's
 
 ## The reference
 
-[benilla-re](https://github.com/samwhosung/benilla-re) is the reverse engineering of the 1.12.1
+[benilla-re](https://github.com/benilla-dev/benilla-re) is the reverse engineering of the 1.12.1
 client that benilla is built against, read at its bytes, and the place to find what 1.12.1 does
 before you change benilla. Every client address a comment here cites is backed there, by a row
 or a finding.
 
-- **Look it up.** The site, `https://samwhosung.github.io/benilla-re/`, has a page per function,
+- **Look it up.** The site, `https://benilla-dev.github.io/benilla-re/`, has a page per function,
   global and struct, per system, and per Lua function, event, CVar and opcode;
   `?0x5e6853` goes to whatever holds an address. For an agent, a clone beside this repo is
   quicker: grep `symbols/functions.tsv` (a row per function: name, meaning, confidence, the
@@ -84,7 +96,7 @@ or a finding.
    checks. A pull request from a fork runs the ones that need neither the install nor a display
    in CI, on Linux; the rest run on the maintainer's machine before it lands.
 2. The reference fact is stated: what 1.12.1 does, and where that is known from (an entry in
-   [benilla-re](https://github.com/samwhosung/benilla-re) by client address, the client's
+   [benilla-re](https://github.com/benilla-dev/benilla-re) by client address, the client's
    behaviour you observed, a DBC field, a FrameXML line, a packet capture). The names and shapes
    under `reference/` are the surface benilla tracks. A fact benilla-re does not have yet is
    added there first ("The reference").
@@ -96,11 +108,14 @@ or a finding.
 
 A maintainer reads it, checks it against the reference, runs it and finishes it here: a rebase
 onto main, a fix, a test or a comment, added as commits on top of yours on your branch, so leave
-"Allow edits by maintainers" ticked, and fork samwhosung/benilla itself: GitHub refuses those
+"Allow edits by maintainers" ticked, and fork benilla-dev/benilla itself: GitHub refuses those
 edits on a fork of a fork. It lands as one squash-merged commit with you as its author.
 When what would land is mostly ours, we land our own version with you as a co-author and close
 yours with a note, and when main already has the fix, we close yours and say where. One that is
 out of scope is closed with the reason.
+
+Members of the benilla-dev organization push branches here and review each other's pull
+requests by [`docs/REVIEWING.md`](REVIEWING.md); only a maintainer merges to main.
 
 ## Setting up
 

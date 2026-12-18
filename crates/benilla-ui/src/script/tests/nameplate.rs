@@ -493,6 +493,7 @@ fn an_addon_that_retextures_the_glow_gets_its_art_painted() {
     let mut p = plate("Wolf", 30.0, 40.0);
     p.hovered = true;
     drive(&mut s, &[p]);
+    s.mouse_move(500.0, 384.0);
     s.tick(0.0);
     s.run(
         r#"local _, glow = WorldFrame:GetChildren():GetRegions()
@@ -1374,4 +1375,41 @@ fn a_flashed_plate_reads_red_for_five_seconds_then_its_resting_colour() {
     assert_eq!(name_colour(&mut s), WHITE);
     s.tick(1.0);
     assert_eq!(name_colour(&mut s), WHITE);
+}
+
+/// A plate's HIGHLIGHT layer is its Button's (`0x7cb8a5` → `0x779490`, `0x7cb8ff` → `0x7794e0`):
+/// on under the hover, held by `LockHighlight` past the leave, and off on a disabled plate.
+#[test]
+fn a_plates_highlight_layer_is_its_buttons() {
+    use crate::script::QuadContent;
+    let mut s = vm();
+    let wolf = plate("Wolf", 30.0, 40.0);
+    drive(&mut s, std::slice::from_ref(&wolf));
+    s.tick(0.0);
+    s.run(
+        r#"P = WorldFrame:GetChildren()
+           local t = P:CreateTexture(nil, "HIGHLIGHT")
+           t:SetAllPoints(P) t:SetTexture("Interface\\Own.blp")"#,
+    )
+    .unwrap();
+    // One app frame: the walk, then the drive with the hover it left.
+    let lit_at = |s: &mut UiScript, (x, y): (f32, f32)| {
+        s.mouse_move(x, y);
+        let mut p = wolf.clone();
+        p.hovered = s.hovered_nameplate() == Some(p.key);
+        drive(s, &[p]);
+        s.extract().iter().any(|q| {
+            matches!(&q.content, QuadContent::Texture { path: Some(p), .. } if p.contains("Own"))
+        })
+    };
+    let (on, off) = ((500.0, 384.0), (50.0, 50.0));
+
+    assert!(!lit_at(&mut s, off), "not hovered");
+    assert!(lit_at(&mut s, on), "hovered");
+    assert!(!lit_at(&mut s, off), "left");
+    s.run("P:LockHighlight()").unwrap();
+    assert!(lit_at(&mut s, on), "locked, hovered");
+    assert!(lit_at(&mut s, off), "locked, left");
+    s.run("P:UnlockHighlight() P:Disable()").unwrap();
+    assert!(!lit_at(&mut s, on), "disabled, hovered");
 }

@@ -700,16 +700,22 @@ fn first_rect_diff(
     regions: &HashMap<RegionHandle, Rect>,
 ) -> Option<u32> {
     let mut ids: Vec<u32> = Vec::new();
+    // Rect by rect with the fixpoint's own test ([`rect_moved`]): a rect with an edge that is
+    // not a number is the same rect in both.
+    let mut differs = false;
     for (h, r) in &model.frame_rects {
-        if frames.get(h) != Some(r) {
+        if rect_moved(frames.get(h), r) {
+            differs = true;
             ids.extend(model.frame_to_id.get(h));
         }
     }
     for h in frames.keys().filter(|h| !model.frame_rects.contains_key(h)) {
+        differs = true;
         ids.extend(model.frame_to_id.get(h));
     }
     for (h, r) in &model.region_rects {
-        if regions.get(h) != Some(r) {
+        if rect_moved(regions.get(h), r) {
+            differs = true;
             ids.extend(model.region_to_id.get(h));
         }
     }
@@ -717,9 +723,9 @@ fn first_rect_diff(
         .keys()
         .filter(|h| !model.region_rects.contains_key(h))
     {
+        differs = true;
         ids.extend(model.region_to_id.get(h));
     }
-    let differs = frames != &model.frame_rects || regions != &model.region_rects;
     ids.into_iter().min().or(differs.then_some(u32::MAX))
 }
 
@@ -873,6 +879,25 @@ fn queue_size_changes(
         };
         out.push((id, now.right - now.left, now.top - now.bottom));
     }
+}
+
+/// Whether storing `new` over `held` changes the rect the round reads. An edge that is not a
+/// number (an offset or a size a script computed from `0/0`) never equals itself, so two such
+/// edges count as one: the rect would otherwise read as moved in every round, and the fixpoint
+/// would run to its cap, the whole interface's node count, on every resolve.
+fn rect_moved(held: Option<&Rect>, new: &Rect) -> bool {
+    let same = |a: f32, b: f32| a == b || (a.is_nan() && b.is_nan());
+    !held.is_some_and(|held| {
+        same(held.bottom, new.bottom)
+            && same(held.left, new.left)
+            && same(held.top, new.top)
+            && same(held.right, new.right)
+    })
+}
+
+/// Whether two rect maps hold the same rects, by the fixpoint's own test ([`rect_moved`]).
+fn same_rects<K: Eq + std::hash::Hash>(a: &HashMap<K, Rect>, b: &HashMap<K, Rect>) -> bool {
+    a.len() == b.len() && a.iter().all(|(k, r)| !rect_moved(b.get(k), r))
 }
 
 impl UiScript {
@@ -1470,7 +1495,7 @@ impl UiScript {
                 let (h, id) = scope.plan[i as usize];
                 match solver.rect(id) {
                     Some(r) => {
-                        if resolved.get(&h) != Some(&r) {
+                        if rect_moved(resolved.get(&h), &r) {
                             resolved.insert(h, r);
                             changed = true;
                             // The rect store's callback runs `0x764a20` (`0x76b648`).
@@ -1521,7 +1546,7 @@ impl UiScript {
                     match solver.entry(region_id) {
                         Some(kept) => {
                             solver.set_external(region_id, kept);
-                            if region_resolved.get(&rh) != Some(&kept) {
+                            if rect_moved(region_resolved.get(&rh), &kept) {
                                 region_resolved.insert(rh, kept);
                                 changed = true;
                             }
@@ -1601,7 +1626,7 @@ impl UiScript {
                     .unwrap_or(rect);
                 // Into the solver too: a later region in this sweep that anchors here needs it.
                 solver.set_external(region_id, rect);
-                if region_resolved.get(&rh) != Some(&rect) {
+                if rect_moved(region_resolved.get(&rh), &rect) {
                     region_resolved.insert(rh, rect);
                     changed = true;
                 }
@@ -1683,7 +1708,8 @@ impl UiScript {
                 }
                 if let Some((frames_before, regions_before)) = &verify_against {
                     assert!(
-                        frames_before == resolved && regions_before == region_resolved,
+                        same_rects(frames_before, resolved)
+                            && same_rects(regions_before, region_resolved),
                         "WOW_LAYOUT_VERIFY: the change gate skipped a resolve that would have \
                          MOVED something — the fingerprint's read set is incomplete. \
                          frames {} -> {} changed, regions {} -> {} changed",
