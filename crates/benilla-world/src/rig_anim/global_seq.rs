@@ -63,6 +63,11 @@ impl GlobalSeqDrive {
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused
+    }
 }
 
 /// Sample each drive at `sceneNow − anchor`, wrapped in f64 for a long uptime, and write only the
