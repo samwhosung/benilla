@@ -1497,6 +1497,7 @@ mod tests {
             target: Some(chest),
             guid: Some(0xF110_0000_0000_0004),
             distance: 5.0,
+            halo: None,
         });
         assert_eq!(resolve(&mut app), None, "a nearer GameObject names nobody");
     }

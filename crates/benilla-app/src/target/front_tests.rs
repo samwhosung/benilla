@@ -653,6 +653,7 @@ fn a_body_click_greets_with_the_cursor_up_unless_charmed_or_on_an_object() {
         target: Some(mob),
         guid: Some(0xF110_0000_0000_0001),
         distance: 1.0,
+        halo: None,
     };
     assert_eq!(click(&mut chest), vec![], "the chest has the click");
 }

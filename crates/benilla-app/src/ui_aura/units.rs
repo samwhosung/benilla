@@ -1003,6 +1003,7 @@ mod tests {
             target: Some(chest),
             guid: Some(0xF110_0000_0000_0004),
             distance: 5.0,
+            halo: None,
         });
         publish_mouseover(&mut app, Some(0xF110_0000_0000_0004));
         app.update();

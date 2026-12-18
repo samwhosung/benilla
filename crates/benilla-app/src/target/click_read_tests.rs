@@ -117,6 +117,7 @@ fn over(world: &mut World, object: Entity, guid: u64) {
             target: Some(object),
             guid: Some(guid),
             distance: 2.0,
+            halo: None,
         },
         cursor: WorldCursor {
             kind: cursor_mode::CursorKind::Interact,

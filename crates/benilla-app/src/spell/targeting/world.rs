@@ -183,6 +183,7 @@ mod tests {
             target: Some(Entity::from_raw_u32(1).unwrap()),
             guid: Some(CHEST),
             distance,
+            halo: None,
         };
     }
 

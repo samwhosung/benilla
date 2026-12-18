@@ -1516,6 +1516,7 @@ fn the_mouseover_token_clears_when_no_unit_is_hovered() {
         target: Some(chest),
         guid: Some(0xF110_0000_0000_0004),
         distance: 5.0,
+        halo: None,
     };
     for (leave, object, what) in [
         (empty, HoveredObject::default(), "empty ground"),
