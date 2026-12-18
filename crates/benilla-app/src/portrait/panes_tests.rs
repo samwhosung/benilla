@@ -1120,6 +1120,20 @@ fn a_file_replaces_the_copy_and_a_later_set_unit_replaces_the_file() {
     assert_eq!(h.drawn().len(), 1);
 }
 
+/// The pane block's layers pass 63 once some 35 panes draw at once (a raid's worth of portrait
+/// frames): each stays a layer of its own, on no other pane's and not the world's.
+#[test]
+fn a_pane_layer_past_the_inline_block_is_its_own() {
+    let last_inline = pane_layers(63);
+    let first_heap = pane_layers(64);
+    assert!(first_heap.intersects(&pane_layers(64)));
+    assert!(!first_heap.intersects(&pane_layers(65)));
+    assert!(!first_heap.intersects(&last_inline));
+    assert!(!first_heap.intersects(&RenderLayers::layer(0)));
+    // The block reaches it: its base lies under 64.
+    assert!(pane_layers(PANE_LAYER_BASE).intersects(&RenderLayers::layer(PANE_LAYER_BASE)));
+}
+
 /// The dressing room on the player (`DressUpFrame.lua:5`) wears the room's assembly, the
 /// try-ons; another unit in a `DressUpModel` is mirrored as any pane's.
 #[test]
