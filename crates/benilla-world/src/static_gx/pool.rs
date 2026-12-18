@@ -1,6 +1,7 @@
-//! The retained pass's shared texture-array pool. A texture keeps one (class, layer) slot, deduped
-//! across cells and regions, and its layer copy is encoded once. A full class opens a sibling
-//! rather than growing, so no bind group goes stale. The pool resets only with the map.
+//! The retained pass's shared texture-array pool. A texture holds one (class, layer) slot, deduped
+//! across cells and regions, while a cached region's items use it, and its layer copy is encoded
+//! once. A slot no region holds keeps its texture for a revisit until a new texture needs the room.
+//! A full class opens a sibling rather than growing, so no bind group goes stale.
 
 use bevy::asset::AssetId;
 use bevy::image::Image;
@@ -59,6 +60,7 @@ impl LayerSlots {
         let Some(refs) = self.refs.get_mut(li) else {
             return;
         };
+        debug_assert!(*refs > 0, "a gx pool layer released more often than held");
         *refs = refs.saturating_sub(1);
         if *refs == 0 && !self.in_free[li] {
             self.in_free[li] = true;
@@ -84,9 +86,8 @@ impl LayerSlots {
 /// and [`POOL_CAP_BYTES`].
 const POOL_BASE_CAPACITY: u32 = 8;
 
-/// The most one sibling array may take, in bytes. A key's siblings grow 8, 32, 128, 512, 2048
-/// layers and the pool lives until the map changes, so without a cap one new sibling of
-/// 1024x1024 art asked for gigabytes at once, mostly unused.
+/// The most one sibling array may take, in bytes, at least one layer: a key's siblings grow 8, 32,
+/// 128, 512, 2048 layers, and a 2048-layer sibling of 1024x1024 art is gigabytes.
 const POOL_CAP_BYTES: u64 = 256 * 1024 * 1024;
 
 /// One layer's bytes: BC at block rate else 4 B/texel, ×4/3 with mips.
