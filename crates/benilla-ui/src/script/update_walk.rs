@@ -157,7 +157,7 @@ impl UiScript {
                     let kind_update = f.kind.kind_update().filter(|_| here);
                     let on_update = here && f.has_on_update;
                     // The plate's override runs first and tail-calls the script (`0x7cb950`).
-                    if here && !sc.plates.is_empty() && f.strata == crate::order::Strata::World {
+                    if here && !sc.plates.is_empty() {
                         super::nameplate::update(&mut model, h, elapsed);
                     }
                     // Fast paths: when a frame has no `OnUpdate`, run pure-state updates or skip
@@ -195,19 +195,7 @@ impl UiScript {
                                 if let Some(crate::widget::KindState::Scroll(s)) =
                                     model.arena.frame_mut(h).map(|f| &mut f.kind_state)
                                 {
-                                    if let Some(r) = rect {
-                                        let size = [r.width(), r.height()];
-                                        let eps = crate::layout::SIZE_EPS;
-                                        if (f64::from(size[0]) - f64::from(s.seen_size[0])).abs()
-                                            >= eps
-                                            || (f64::from(size[1]) - f64::from(s.seen_size[1]))
-                                                .abs()
-                                                >= eps
-                                        {
-                                            s.range_dirty = true;
-                                        }
-                                        s.seen_size = size;
-                                    }
+                                    scrollframe::see_size(s, rect, crate::layout::SIZE_EPS);
                                     if !s.range_dirty {
                                         continue;
                                     }

@@ -410,7 +410,7 @@ fn scroll_state(model: &mut Model, h: FrameHandle) -> Option<&mut ScrollFrameSta
 /// Note the frame's resolved size in layout units; a change since the last note marks the range, by
 /// the width or height move that fires `OnSizeChanged` ([`crate::layout::size_changed`] at `eps`,
 /// [`crate::layout::SIZE_EPS`]). No rect, no note.
-fn see_size(s: &mut ScrollFrameState, rect: Option<crate::layout::Rect>, eps: f64) {
+pub(super) fn see_size(s: &mut ScrollFrameState, rect: Option<crate::layout::Rect>, eps: f64) {
     let Some(r) = rect else { return };
     let size = [r.width(), r.height()];
     let moved = |i: usize| (f64::from(size[i]) - f64::from(s.seen_size[i])).abs() >= eps;
