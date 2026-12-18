@@ -120,11 +120,26 @@ impl PluginGroup for WorldPlugins {
     }
 }
 
+/// One of Bevy's own lights.
+type BevyLight = Or<(With<DirectionalLight>, With<PointLight>, With<SpotLight>)>;
+
+/// Whether the world holds one of Bevy's own lights.
+fn any_bevy_light(lights: Query<(), BevyLight>) -> bool {
+    !lights.is_empty()
+}
+
 /// The engine's bare settings, after `PhysicsPlugins`: [`SubstepCount`] overwrites its default.
 struct WorldFoundation;
 
 impl Plugin for WorldFoundation {
     fn build(&self, app: &mut App) {
+        // Bevy's light visibility pass marks what its lights' shadow maps draw. The world lights
+        // by the reference's model and spawns no Bevy light, yet the pass builds a
+        // `ViewVisibility` query state over every archetype each frame, so it waits for a light.
+        app.configure_sets(
+            PostUpdate,
+            bevy::light::SimulationLightSystems::CheckLightVisibility.run_if(any_bevy_light),
+        );
         // One solver substep, not avian's 6: with no dynamic bodies, kinematic motion is exact at
         // any count. Revisit when a dynamic body enters the world.
         app.insert_resource(SubstepCount(1))
