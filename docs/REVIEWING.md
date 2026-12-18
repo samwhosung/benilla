@@ -1,10 +1,11 @@
 # Reviewing a pull request
 
-How a pull request on benilla is reviewed, for members of the benilla-dev organization and the
-agents they work with. The bar is the one in `docs/METHOD.md` and `docs/CONTRIBUTING.md`, with no
-discount for anyone: benilla more like 1.12.1 or a bug fixed, the reference fact checked, one
-small piece, the gates green on the tree that lands. A member's review gets a pull request to that
-bar; a maintainer's approval is what lets it merge.
+How a pull request on benilla is reviewed, for anyone who reviews one and the agents they work with:
+a review is open to every GitHub account, and members of the benilla-dev organization can also push
+to the pull requests they review. The bar is the one in `docs/METHOD.md` and `docs/CONTRIBUTING.md`,
+with no discount for anyone: benilla more like 1.12.1 or a bug fixed, the reference fact checked,
+one small piece, the gates green on the tree that lands. A review gets a pull request to that bar; a
+maintainer's approval is what lets it merge.
 
 ## 1. Read it before anything runs
 
@@ -67,14 +68,16 @@ Against `docs/METHOD.md`:
 
 Finish what you can rather than listing asks. On another person's pull request, a rebase, a fix,
 a test, a comment or the reference fact goes on as commits on top of theirs, on their branch:
-keep their approach where it is sound and change what must change. Ask the author only for what
+keep their approach where it is sound and change what must change. A reviewer who cannot push
+to the branch (anyone outside the organization) puts each fix in the review as a suggested change
+instead. Ask the author only for what
 only they hold (their repro, their intent, a choice inside their own design), and then one
 specific ask, never a list.
 
 Then leave one review on GitHub, starting with one of these verdicts:
 
 - **Ready**: right and clean as it stands.
-- **Finished**: right, and ready with the commits you added on top.
+- **Finished**: right, and ready with the commits or suggested changes you added.
 - **Needs the author**: the one thing only they can answer.
 - **Already on main**: the commit that has it.
 - **For a maintainer**: out of scope, a deviation, or something in step 1.
