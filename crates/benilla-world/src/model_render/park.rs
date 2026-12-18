@@ -68,7 +68,12 @@ pub(super) fn park_hidden_parts(
             commands.entity(entity).insert(HiddenFrames(1));
             continue;
         };
-        frames.0 = frames.0.saturating_add(1);
+        // Parked: the count has done its work, and a write would touch every hidden part's
+        // component every frame for a value nothing reads.
+        if frames.0 >= PARK_AFTER_FRAMES {
+            continue;
+        }
+        frames.0 += 1;
         if frames.0 == PARK_AFTER_FRAMES {
             if let Some(mesh) = mesh {
                 commands
@@ -174,6 +179,23 @@ mod tests {
             1,
             "the re-added Mesh3d's hook pushed a second class entry — the part draws twice"
         );
+    }
+
+    /// A parked part's count is not written again while it stays hidden.
+    #[test]
+    fn a_parked_part_stops_counting() {
+        let (mut w, e) = world();
+        run(&mut w, PARK_AFTER_FRAMES as usize);
+        let parked_at = w
+            .entity(e)
+            .get_ref::<HiddenFrames>()
+            .unwrap()
+            .last_changed();
+        w.increment_change_tick();
+        run(&mut w, 100);
+        let frames = w.entity(e).get_ref::<HiddenFrames>().unwrap();
+        assert_eq!(frames.0, PARK_AFTER_FRAMES);
+        assert_eq!(frames.last_changed(), parked_at, "no write after the park");
     }
 
     #[test]
