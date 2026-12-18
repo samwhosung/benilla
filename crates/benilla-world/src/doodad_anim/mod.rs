@@ -228,7 +228,7 @@ pub struct DoodadAnimHost {
     pub(crate) anim_id: Option<u16>,
     /// Whether the host was ticking last frame (edge-triggered pause/resume).
     pub active: bool,
-    /// `Time::elapsed_secs` when `active` last went false: the reaper demotes the longest-parked.
+    /// `Time::elapsed_secs` when the host last parked: the reaper demotes the longest-parked.
     pub(crate) parked_at: f32,
 }
 
@@ -614,21 +614,8 @@ fn gate_doodad_anim(
                 );
             }
         }
-        // A host never drawn has no edge to park on: `active` starts false, so the transition
-        // below never fires and its rig would be posed every frame. It parks on its first
-        // undrawn frame instead, and a later draw resumes it through the ordinary edge.
-        if !drawn && !host.active && !parked {
-            host.parked_at = now;
-            commands.entity(entity).insert(AnimParked);
-            if let Some(mut p) = player {
-                p.stop_all();
-            }
-            if let Some(mut d) = drive {
-                d.set_paused(true);
-            }
-            continue;
-        }
-        if drawn == host.active {
+        // A host undrawn since its spawn has no drawn-to-hidden edge, so an unparked one parks here.
+        if drawn == host.active && (drawn || parked) {
             continue;
         }
         host.active = drawn;
@@ -1348,6 +1335,12 @@ mod tests {
         let node = AnimationNodeIndex::new(1);
         let mut player = AnimationPlayer::default();
         player.play(node).repeat();
+        let joint = app.world_mut().spawn(Transform::default()).id();
+        let drive = GlobalSeqDrive::new(
+            &anims(Vec::new(), None, true).global_bones,
+            &[Entity::PLACEHOLDER, joint],
+        )
+        .expect("one gseq bone maps");
         let host = app
             .world_mut()
             .spawn((
@@ -1362,6 +1355,7 @@ mod tests {
                     parked_at: 0.0,
                 },
                 player,
+                drive,
             ))
             .id();
         let playing = |app: &App| {
@@ -1372,10 +1366,18 @@ mod tests {
                 .playing_animations()
                 .count()
         };
+        let paused = |app: &App| {
+            app.world()
+                .entity(host)
+                .get::<GlobalSeqDrive>()
+                .unwrap()
+                .is_paused()
+        };
 
         app.update();
         assert!(app.world().entity(host).contains::<AnimParked>(), "parked");
         assert_eq!(playing(&app), 0, "and stopped");
+        assert!(paused(&app), "its global sequences too");
         app.update();
         assert!(app.world().entity(host).contains::<AnimParked>(), "still");
 
@@ -1389,6 +1391,7 @@ mod tests {
             "resumed"
         );
         assert_eq!(playing(&app), 1, "re-armed");
+        assert!(!paused(&app), "and its global sequences run");
     }
 
     /// The control is a map doodad at the same spot with no building, which the sealed room stops.
