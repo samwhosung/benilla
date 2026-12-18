@@ -8,7 +8,8 @@ Read, in this order:
 1. `docs/METHOD.md` — the rules and how we work. Binding for every session.
 2. `docs/MAP.md` — what is built right now, generated from the code. Orient here before
    touching anything.
-3. `docs/CONTRIBUTING.md` — what gets in and how a change is judged.
+3. `docs/CONTRIBUTING.md` — what to work on next ("Where to start"), what gets in and how a
+   change is judged.
 4. `docs/REVIEWING.md` — how a pull request is reviewed, before you review one or ask for a
    review of yours.
 
