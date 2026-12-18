@@ -302,9 +302,7 @@ impl DressUpSteps<'_> {
         show_refusals(script, &mut self.sink, refused);
     }
 
-    /// The frame's turn: the room emptied when no pane is shown. An empty room asks no pane:
-    /// [`pane_shown`] walks every frame by name, and every write to the room opens it, so a
-    /// closed one has nothing to empty.
+    /// The frame's turn: an open room emptied when no pane is shown; a closed one is already empty.
     fn frame(&mut self, script: &mut UiScript) {
         let Some(room) = self.room.as_deref_mut() else {
             return;
