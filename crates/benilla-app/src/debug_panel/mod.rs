@@ -589,35 +589,6 @@ fn debug_panel_ui(
                                 }
                             }
                         });
-                    // The step-up probe's last blocked-frame report, live, so a run can be seen
-                    // to fire at the intended spot.
-                    egui::CollapsingHeader::new("Step-up")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            let (report, at) = crate::player::step_probe::latest();
-                            if report.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "no blocked walk frame yet — walk square into the thing \
-                                         that will not step up",
-                                    )
-                                    .color(OVERLAY_TEXT_DIM),
-                                );
-                                return;
-                            }
-                            ui.label(
-                                egui::RichText::new(format!("last fired t={at:.1}s"))
-                                    .small()
-                                    .color(OVERLAY_TEXT_DIM),
-                            );
-                            egui::ScrollArea::horizontal()
-                                .id_salt("stepup_report")
-                                .show(ui, |ui| {
-                                    for line in report {
-                                        ui.label(egui::RichText::new(line).small().monospace());
-                                    }
-                                });
-                        });
                 });
 
             // The pinned footer: the dev-surface hotkey map.

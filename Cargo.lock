@@ -503,6 +503,7 @@ dependencies = [
  "assert_no_alloc",
  "avian3d",
  "benilla-assets",
+ "benilla-collision",
  "benilla-formats",
  "benilla-movie",
  "benilla-protocol",
@@ -574,6 +575,10 @@ version = "0.3.1"
 
 [[package]]
 name = "benilla-bytes"
+version = "0.3.1"
+
+[[package]]
+name = "benilla-collision"
 version = "0.3.1"
 
 [[package]]
@@ -698,6 +703,7 @@ version = "0.3.1"
 dependencies = [
  "avian3d",
  "benilla-assets",
+ "benilla-collision",
  "benilla-formats",
  "benilla-wmo",
  "bevy",

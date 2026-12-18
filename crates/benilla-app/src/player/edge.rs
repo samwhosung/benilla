@@ -9,7 +9,7 @@ use bevy::prelude::*;
 
 use benilla_assets::coords::bevy_to_wow;
 
-use super::{CAPSULE_RADIUS, STEP_UP_HEIGHT};
+use crate::entities::CollisionBody;
 
 /// tan 50° (`0x3f988b62`), the box's slope allowance.
 const TAN_50: f32 = 1.191_753_6;
@@ -29,13 +29,19 @@ pub(crate) enum Sweep {
     Walk,
 }
 
-/// The swept box's x and y extent in WoW space for a body with feet at `feet` (Bevy) moving by
-/// `travel` (Bevy, this step's displacement), as `0x633840` grows it ("Swept box growth"). Only x
-/// and y are built: the terrain gate reads no z (`0x6aa930`–`0x6aa964`).
-pub(crate) fn swept_xy(feet: Vec3, travel: Vec3, sweep: Sweep) -> ([f32; 2], [f32; 2]) {
+/// The swept box's x and y extent in WoW space for a body of `size` (its half-width `+0xb0` and
+/// step height) with feet at `feet` (Bevy) moving by `travel` (Bevy, this step's displacement),
+/// as `0x633840` grows it ("Swept box growth"). Only x and y are built: the terrain gate reads no
+/// z (`0x6aa930`–`0x6aa964`).
+pub(crate) fn swept_xy(
+    feet: Vec3,
+    travel: Vec3,
+    sweep: Sweep,
+    size: CollisionBody,
+) -> ([f32; 2], [f32; 2]) {
     let p = bevy_to_wow(feet);
     let d = bevy_to_wow(travel);
-    let r = CAPSULE_RADIUS;
+    let r = size.radius;
     let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     let u = if dist < MIN_TRAVEL {
         [0.0; 3]
@@ -79,7 +85,7 @@ pub(crate) fn swept_xy(feet: Vec3, travel: Vec3, sweep: Sweep) -> ([f32; 2], [f3
         Sweep::Walk => {
             // The box moved ahead by the step allowance and the travel (`0x633c97`), then the
             // `r·√2 + dist/2` square around the half-way point (`0x633dab`).
-            let g = (STEP_UP_HEIGHT * TAN_50).max(r + SKIN);
+            let g = (size.step * TAN_50).max(r + SKIN);
             sweep_by(&mut lo, &mut hi, [u[0] * (g + dist), u[1] * (g + dist)]);
             let half = dist * 0.5;
             let c = [p[0] + u[0] * half, p[1] + u[1] * half];
@@ -99,19 +105,21 @@ pub(super) fn may_resolve(
     feet: Vec3,
     travel: Vec3,
     sweep: Sweep,
+    size: CollisionBody,
 ) -> bool {
-    let (lo, hi) = swept_xy(feet, travel, sweep);
+    let (lo, hi) = swept_xy(feet, travel, sweep, size);
     world.terrain_resident(lo, hi)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::player::CAPSULE_RADIUS;
     use benilla_assets::coords::wow_to_bevy;
 
-    /// Feet at the WoW origin, travel `d` in WoW axes.
+    /// Feet at the WoW origin, travel `d` in WoW axes, the constructor's body.
     fn wow_box(d: [f32; 3], sweep: Sweep) -> ([f32; 2], [f32; 2]) {
-        swept_xy(Vec3::ZERO, wow_to_bevy(d), sweep)
+        swept_xy(Vec3::ZERO, wow_to_bevy(d), sweep, CollisionBody::default())
     }
 
     #[test]
@@ -119,7 +127,8 @@ mod tests {
         // North (+x) at 7 yd/s for a 60 fps frame.
         let dist = 7.0 / 60.0;
         let (lo, hi) = wow_box([dist, 0.0, 0.0], Sweep::Walk);
-        let ahead = CAPSULE_RADIUS + STEP_UP_HEIGHT * TAN_50 + dist + SKIN;
+        // The constructor's step height is 1.0.
+        let ahead = CAPSULE_RADIUS + TAN_50 + dist + SKIN;
         assert!((hi[0] - ahead).abs() < 1e-5, "ahead {} vs {ahead}", hi[0]);
         // The square around the half-way point reaches `r·√2` behind the feet.
         let behind = CAPSULE_RADIUS * std::f32::consts::SQRT_2 + SKIN;

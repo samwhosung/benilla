@@ -59,6 +59,54 @@ pub(crate) fn collision_height_for(
     CollisionHeight(raw * k)
 }
 
+/// A unit's collision body beside its height: the half-width `CMovement+0xb0` and the step ratio
+/// `+0xb8` the reference mover sweeps with. `0x60b270` passes the model record's width (+0x38) and
+/// height (+0x3c), `s = max(SCALE_X, creatureModelScale)` and the display scale `d` to `0x6174b0`,
+/// which stores `+0xb0 = fl(w·s·0.5)` and `+0xb8 = s/d`, or 1.0 when `|d| < 2^-22`; `0x617430`
+/// hands `+0xb8` to the resolvers as the step height of a player-driven unit.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CollisionBody {
+    pub(crate) radius: f32,
+    pub(crate) step: f32,
+}
+
+impl Default for CollisionBody {
+    /// The `CMovement` constructor's: `+0xb0` = 1/3 (`0x3eaaaaab`), `+0xb8` = 1.0.
+    fn default() -> Self {
+        Self {
+            radius: f32::from_bits(0x3eaa_aaab),
+            step: 1.0,
+        }
+    }
+}
+
+/// [`CollisionBody`]'s one derivation, beside [`collision_height_for`] and from the same row.
+pub(crate) fn collision_body_for(
+    creatures: Option<&Creatures>,
+    display_id: Option<u32>,
+    scale: f32,
+) -> CollisionBody {
+    let row = creatures.zip(display_id);
+    let Some(width) = row
+        .and_then(|(c, id)| c.collision_width(id))
+        .filter(|w| *w > 0.0)
+    else {
+        return CollisionBody::default();
+    };
+    let d = row.and_then(|(c, id)| c.catalog.display_scale(id));
+    let s = prism_scale(scale, d);
+    let d = d.unwrap_or(scale);
+    let step = if d.abs() < f32::from_bits(0x3480_0000) {
+        1.0
+    } else {
+        s / d
+    };
+    CollisionBody {
+        radius: (f64::from(width) * f64::from(s) * 0.5) as f32,
+        step,
+    }
+}
+
 /// `k = max(SCALE_X, CreatureDisplayInfo.creatureModelScale)`; an unresolved display or a `0`
 /// column (3 shipped rows) leaves `SCALE_X` alone. Never 0, at which every depth line collapses.
 fn prism_scale(scale: f32, display_scale: Option<f32>) -> f32 {
@@ -77,7 +125,8 @@ pub(super) fn stamp_collision_heights(
     for (entity, net, store) in &units {
         let display = prism_display_id(store, net.display_id);
         let h = collision_height_for(creatures.as_deref(), display, net.scale);
-        commands.entity(entity).insert(h);
+        let body = collision_body_for(creatures.as_deref(), display, net.scale);
+        commands.entity(entity).insert((h, body));
     }
 }
 

@@ -132,6 +132,18 @@ pub(crate) fn residency_reached(p: &WorldLoadProgress, at: Vec3) -> bool {
     p.focus_resident && p.total > 0 && focus_is_under(p, at)
 }
 
+/// Whether the body is seated on a transport that has not placed it or has no collider yet. A
+/// transport whose entity is gone does not hold it ([`super::ride::carry`] takes it off).
+fn awaits_deck(
+    player: &Player,
+    decks: &Query<Has<avian3d::prelude::Collider>, With<crate::transport::Transport>>,
+) -> bool {
+    player
+        .ride
+        .as_ref()
+        .is_some_and(|r| decks.get(r.entity).is_ok_and(|has| !has || !r.placed))
+}
+
 /// Ends the post-snap hold when the destination's world has arrived. Runs after the stream stage,
 /// so `colliders_pending` is this frame's count.
 pub(super) fn release_post_snap_hold(
@@ -140,6 +152,8 @@ pub(super) fn release_post_snap_hold(
     time: Res<Time>,
     mut last_counters: Local<Option<[usize; 6]>>,
     net_cmds: Option<Res<crate::net::NetCommands>>,
+    // Whether each transport has its collision model in yet.
+    decks: Query<Has<avian3d::prelude::Collider>, With<crate::transport::Transport>>,
 ) {
     let Some(p) = progress else { return };
     // Residency counts only for the tile under the body. On a mismatch (the teleport's snap frame,
@@ -169,7 +183,15 @@ pub(super) fn release_post_snap_hold(
     if player.world_reload && now >= player.reload_ceiling {
         // The reload's ceiling, which nothing below extends.
         player.end_settle(false, now);
-    } else if p.presentable() && !player.world_stale && focus_matches {
+    } else if p.presentable()
+        && !player.world_stale
+        && focus_matches
+        && !awaits_deck(&player, &decks)
+    {
+        // A body seated on a transport (a login aboard a boat) waits for the deck too: the
+        // transport's collision model comes with its game object, apart from the terrain stream,
+        // and the arrival's fall (`0x7c61c0`) would drop the body through a deck not built yet.
+        // A deck that never comes leaves the stall budget below to release the hold.
         player.end_settle(true, now);
     } else if player.world_stale || progressed {
         player.settle_deadline = now + SETTLE_TIMEOUT;
@@ -546,6 +568,44 @@ mod tests {
         assert!(settling(&mut app), "spawned but undrawn is not presentable");
         step(&mut app, 0.1, |p| p.gx_pending = 0);
         assert!(!settling(&mut app), "baked — the world is really there");
+    }
+
+    /// A login aboard a boat: the world in but the transport's collision model not yet, so the
+    /// arrival's fall would drop the body through the deck; the hold waits for the deck and
+    /// releases once the transport has its collider and has placed the rider.
+    #[test]
+    fn a_body_seated_on_a_transport_waits_for_its_deck() {
+        const DECK: u64 = 0xF120_0000_0000_0003;
+        let mut app = app();
+        app.world_mut().resource_mut::<Player>().world_stale = false;
+        let deck = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                crate::net::Guid(DECK),
+                crate::transport::Transport::parked_for_test(),
+            ))
+            .id();
+        app.world_mut().resource_mut::<Player>().ride = Some(super::super::PlayerRide {
+            entity: deck,
+            guid: DECK,
+            local_pos: Vec3::ZERO,
+            boat_yaw: 0.0,
+            placed: true,
+        });
+        let presentable = |p: &mut WorldLoadProgress| {
+            p.total = 2000;
+            p.ready = 2000;
+            p.colliders_pending = 0;
+            p.scene_ready = true;
+        };
+        step(&mut app, 1.0, presentable);
+        assert!(settling(&mut app), "the world is in, the deck is not");
+        app.world_mut()
+            .entity_mut(deck)
+            .insert(avian3d::prelude::Collider::cuboid(4.0, 0.5, 4.0));
+        step(&mut app, 0.1, presentable);
+        assert!(!settling(&mut app), "the deck is in: the hold ends");
     }
 
     /// On a teleport's snap frame the focus can still describe the departure tile as resident.

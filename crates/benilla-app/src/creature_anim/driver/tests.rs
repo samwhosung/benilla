@@ -1459,6 +1459,57 @@ fn a_jump_out_of_a_micro_detachment_still_enters_the_jump_bracket() {
     );
 }
 
+/// A jump a wall ends on its launch frame is FALLING for that one frame, at its launch speed: the
+/// JumpStart arms on the jump (`0x60e480`) and the land pick follows it (`0x602c60`).
+#[test]
+fn a_jump_ended_on_its_launch_frame_plays_its_start_then_its_landing() {
+    let mut app = app();
+    let mut model = jumper_model();
+    model.clips.push(clip(187, 11, false)); // JumpLandRun
+    let unit = app
+        .world_mut()
+        .spawn((
+            model,
+            AnimationPlayer::default(),
+            AnimationTransitions::new(),
+            AnimDriver::default(),
+            MovementState::default(),
+            holding_a_non_weapon(),
+        ))
+        .id();
+    app.update(); // settle: Stand
+    let mode = |app: &App| app.world().entity(unit).get::<AnimDriver>().unwrap().mode;
+    let running = MovementState {
+        flags: move_flags::FORWARD,
+        speed: 7.0,
+        ..Default::default()
+    };
+    app.world_mut().entity_mut(unit).insert(running);
+    app.update();
+    app.world_mut().entity_mut(unit).insert(MovementState {
+        flags: move_flags::FALLING | move_flags::FORWARD,
+        speed: 7.0,
+        vertical_speed: 7.9555,
+        ..Default::default()
+    });
+    app.update();
+    assert_eq!(
+        mode(&app),
+        super::super::select::Mode::Entering(super::super::select::Special::Jump),
+        "the launch arms JumpStart"
+    );
+    app.world_mut().entity_mut(unit).insert(running);
+    app.update();
+    assert_eq!(
+        mode(&app),
+        super::super::select::Mode::Land {
+            id: 187,
+            flags: move_flags::FORWARD
+        },
+        "the landing a frame later plays the running land pick"
+    );
+}
+
 /// Only a rise past the threshold launches, so a step-off keeps its freeze (`0x5fd8e8`).
 #[test]
 fn a_deepening_step_off_fall_never_becomes_a_jump() {

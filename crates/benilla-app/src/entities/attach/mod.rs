@@ -854,7 +854,13 @@ pub(super) fn attach_entity_visuals(
                     } else {
                         RigidBody::Static
                     };
-                    commands.entity(entity).insert((body, col));
+                    let mut hull = commands.entity(entity);
+                    hull.insert((body, col));
+                    // An M2's mesh is the entity leg's, listed under 0xf00000 alone; a `.wmo`'s is
+                    // a map object's, which every mover word lists.
+                    if matches!(dm.map(|d| &d.handle), Some(ModelHandle::M2(_))) {
+                        hull.insert(benilla_world::collision::ObjectHull);
+                    }
                     // This lane bypasses the streamer's attach queue, so it stamps the collider
                     // set itself.
                     collider_epoch.bump();
@@ -1147,6 +1153,68 @@ mod tests {
         let lift = app.world().entity(lift);
         assert!(lift.contains::<VisualAttached>());
         assert!(!lift.contains::<UnloadedObjectDef>());
+    }
+
+    /// A game object's hull is a game object's to the world query when its model is an M2 (the
+    /// entity leg, `0x6abe60`) and the map's when it is a `.wmo` (a map object def, `0x6953e0`).
+    #[test]
+    fn an_m2_game_objects_hull_is_marked_and_a_wmo_ones_is_not() {
+        use benilla_world::collision::ObjectHull;
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<benilla_assets::materials::WowModelMaterial>()
+            .init_resource::<benilla_world::model_render::ModelMaterials>()
+            .init_resource::<super::super::corpse::BonesModels>()
+            .init_resource::<SkinComposites>()
+            .init_resource::<merge::MergedFormsCache>()
+            .init_resource::<benilla_world::doodad_anim::UvAnimMaterials>()
+            .init_resource::<benilla_world::doodad_anim::TintAnimMaterials>()
+            .init_resource::<benilla_world::mat_anim_table::MatAnimTable>()
+            .init_resource::<benilla_world::rig_palette::RigPalettes>()
+            .init_resource::<benilla_world::collision::ColliderEpoch>()
+            .insert_resource(CubeAssets {
+                mesh: Handle::default(),
+                player_mesh: Handle::default(),
+                player_mat: Handle::default(),
+                npc_mat: Handle::default(),
+            });
+        let hull = || {
+            avian3d::prelude::Collider::trimesh(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]])
+        };
+        let model = |handle| DisplayModel {
+            handle,
+            parts: Some(Vec::new()),
+            collider: Some(hull()),
+            ..super::super::display::empty_shell()
+        };
+        app.insert_resource(GameObjects {
+            catalog: benilla_formats::GameObjectCatalog::from_paths([]),
+            models: std::collections::HashMap::from([
+                (1u32, model(ModelHandle::M2(Handle::default()))),
+                (2u32, model(ModelHandle::Wmo(Handle::default()))),
+            ]),
+        });
+        let object = |display| NetEntity {
+            kind: EntityKind::GameObject,
+            display_id: Some(display),
+            scale: 1.0,
+        };
+        let m2 = app.world_mut().spawn(object(1)).id();
+        let wmo = app.world_mut().spawn(object(2)).id();
+        app.world_mut()
+            .run_system_once(attach_entity_visuals)
+            .expect("the build system runs");
+        for (e, marked, what) in [(m2, true, "an M2"), (wmo, false, "a .wmo")] {
+            let e = app.world().entity(e);
+            assert!(
+                e.contains::<avian3d::prelude::Collider>(),
+                "{what} hull collides"
+            );
+            assert_eq!(e.contains::<ObjectHull>(), marked, "{what} hull's marker");
+        }
     }
 
     /// A transport whose model's file failed to load counts as loaded, under the residency's

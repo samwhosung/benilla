@@ -721,6 +721,7 @@ fn step_idle_fall(
     water: Option<f32>,
     hover: bool,
     class: u32,
+    size: crate::entities::CollisionBody,
 ) -> FallStep {
     // A hovering faller's volume reaches up to a yard below its feet (`0x632ba0`, under FALLING
     // and HOVER), so it lands that far above what it meets, and stays put within a yard of it.
@@ -735,6 +736,7 @@ fn step_idle_fall(
         crate::player::edge::Sweep::Fall {
             drop: prev_y - next_y,
         },
+        size,
     );
     let top = prev_y + crate::player::CAPSULE_HEIGHT;
     if !world.gather_ready([lo[0], lo[1], next_y - reach], [hi[0], hi[1], top], class) {
@@ -768,43 +770,51 @@ struct WalkStep {
     ground: bool,
 }
 
-/// The walker's swept step from `from` (last frame's xz and Y) to `xz` with Δz = 0, step-up `H`
-/// 2.0, keeping only Y (`0x6367b0`, the ground step zeroing Δz at `0x616cb0`).
+/// The walker's step from `from` (last frame's xz and Y) to `xz` with Δz = 0 (`0x616cb0` zeroes
+/// it for a ground path) over the frame's time `dt`, through the walk resolver (`0x6367b0`, in
+/// `0x634040`) on a reference body of the unit's own size, not player-driven (`0x5fa550`: step
+/// height 2.0, the cos 80° limit), keeping only Y. A walk that loses its floor (it would start a
+/// fall) is `y: None`.
 fn walker_step(
     world: &benilla_world::collision::WorldCollision,
-    capsule: &avian3d::prelude::Collider,
+    (radius, height): (f32, f32),
     (pxz, py): ([f32; 2], f32),
     xz: [f32; 2],
+    dt: Duration,
     hover: bool,
     water: Option<f32>,
 ) -> WalkStep {
-    let half_h = Vec3::Y * (crate::player::CAPSULE_HEIGHT * 0.5);
-    let from = Vec3::new(pxz[0], py, pxz[1]) + half_h;
-    // The frame's horizontal displacement as a one-second velocity: `grounded_step` travels
-    // `speed · dt`, and the reference's walk step takes a distance and a direction (`0x6367b0`).
-    let delta = Vec3::new(xz[0] - pxz[0], 0.0, xz[1] - pxz[1]);
-    let g = crate::player::mover::grounded_step(
-        world,
-        capsule,
-        from,
-        delta,
-        Duration::from_secs(1),
-        crate::player::mover::Support {
-            rise: crate::player::CREATURE_STEP_UP_HEIGHT,
-            offset: if hover {
-                crate::player::HOVER_HEIGHT
-            } else {
-                0.0
-            },
-            water,
-            // Per-frame state the memo does not keep; the path's next sample corrects a miss on a
-            // steep face.
-            steep: false,
-        },
-    );
+    let from = bevy_to_wow(Vec3::new(pxz[0], py, pxz[1]));
+    let to = bevy_to_wow(Vec3::new(xz[0], py, xz[1]));
+    let mut body = benilla_collision::assemble::Body::default();
+    body.st.pos = from;
+    body.st.radius = radius;
+    body.st.vmax_land = crate::player::TERMINAL_VELOCITY;
+    body.st.vmax_swim = crate::player::FEATHER_TERMINAL_VELOCITY;
+    body.height = height;
+    body.floor = from[2];
+    body.step_height = crate::player::CREATURE_STEP_UP_HEIGHT;
+    body.player_driven = false;
+    body.hover_rise = crate::player::HOVER_CLIMB_RATE;
+    body.support_pt = [0.0, 0.0, 1.0];
+    // A direction bit opens `0x634100`'s gate; HOVER keeps the body a yard up (`0x636e81`).
+    body.st.flags = 0x1 | if hover { 0x4000_0000 } else { 0 };
+    let d = [to[0] - from[0], to[1] - from[1], 0.0];
+    let travel = d[0].hypot(d[1]);
+    // The step's whole milliseconds, one at least: `0x634040` resolves nothing over 0 ms.
+    let ms = ((dt.as_secs_f64() * 1000.0).round() as i32).max(1);
+    if travel > 0.0 {
+        // The speed `+0x84` the walk's fall-away lookahead flies at (`0x635f80`).
+        body.st.f84 = travel / (ms as f32 * 0.001);
+        body.st.f68 = d[0] / travel;
+        body.st.f6c = d[1] / travel;
+    }
+    // A path's unit stands when a pass ends early: its heading is the spline's, not a key's.
+    let r = crate::player::mover::resolve_body(&mut body, world, d, ms, water, || [0.0; 2]);
+    let fell = body.st.flags & crate::creature_anim::move_flags::FALLING != 0;
     WalkStep {
-        y: g.unsupported.is_none().then_some(g.center.y - half_h.y),
-        ground: g.ground.is_some(),
+        y: (!fell && !r.gated).then(|| wow_to_bevy(body.st.pos).y),
+        ground: !fell && r.ground_record.is_some(),
     }
 }
 
@@ -851,10 +861,6 @@ pub(in crate::net) fn ground_clamp_creatures(
     // The liquid query: a water-walker's floor is the surface.
     points: benilla_world::world_point::WorldPoint,
     epoch: Res<benilla_world::collision::ColliderEpoch>,
-    // The body a walker's step sweeps: the shared player capsule. The reference sweeps each
-    // unit's own `CreatureModelData` radius and height (`[CMovement+0xb0]`/`+0xb4`); per-unit
-    // extents are not built.
-    capsule: Res<crate::player::PlayerCapsule>,
     // The frame clock an idle fall steps by, as the movement tick reads its own (`0x616800`).
     time: Res<Time>,
     // A fall's landing raises the fall height `0x602d00` reads (`0x7c60c0`).
@@ -879,6 +885,9 @@ pub(in crate::net) fn ground_clamp_creatures(
             Has<crate::transport::TransportRider>,
             // A create or movement block posed it this frame.
             Has<FromBlock>,
+            // The unit's own collision size (`[CMovement+0xb0]`/`+0xb4`), which its walk sweeps.
+            Option<&crate::entities::CollisionBody>,
+            Option<&CollisionHeight>,
         ),
         // A mount is a model of its unit with no movement of its own (`0x607a00`), and its
         // `Transform` is host-local: a world probe there would sink it under the rider.
@@ -912,8 +921,14 @@ pub(in crate::net) fn ground_clamp_creatures(
         mut motion,
         rider,
         from_block,
+        size,
+        height,
     ) in &mut q
     {
+        let shape = (
+            size.copied().unwrap_or_default().radius,
+            height.map_or(crate::player::CAPSULE_HEIGHT, |h| h.0),
+        );
         visited += 1;
         // The block's fall start is the status's, taken at this visit or not at all: a mover the
         // block left moving, swimming or on a path starts none (`0x61943c`).
@@ -1019,7 +1034,7 @@ pub(in crate::net) fn ground_clamp_creatures(
             if let Some(from) = ended {
                 let water = water_at(t.translation);
                 let raw = t.translation.y;
-                let walked = walker_step(&world, &capsule.0, from, xz, hover, water).y;
+                let walked = walker_step(&world, shape, from, xz, time.delta(), hover, water).y;
                 let y = walked
                     .filter(|w| (raw - w).powi(2) < PATH_END_SNAP_SQ)
                     .unwrap_or(raw);
@@ -1066,6 +1081,7 @@ pub(in crate::net) fn ground_clamp_creatures(
                     water,
                     hover,
                     class,
+                    size.copied().unwrap_or_default(),
                 ) {
                     FallStep::Hang(f) => (t.translation.y, Some(f)),
                     FallStep::Falling(f, y) => (y, Some(f)),
@@ -1151,7 +1167,7 @@ pub(in crate::net) fn ground_clamp_creatures(
         cast += 1;
         let (y, hit_ground) = if let Some((pxz, py)) = continuing {
             swept += 1;
-            let g = walker_step(&world, &capsule.0, (pxz, py), xz, hover, water);
+            let g = walker_step(&world, shape, (pxz, py), xz, time.delta(), hover, water);
             let delta = Vec3::new(xz[0] - pxz[0], 0.0, xz[1] - pxz[1]);
             // A sweep that finds no floor holds the server's pose, as `grounded_y` does: the step's
             // no-floor drop would ratchet below a surface the one-sided cast cannot find again.
@@ -1504,11 +1520,6 @@ mod under_floor {
         app.add_message::<crate::creature_anim::HardLanding>();
         // The liquid and room facade, seeded empty: no liquid anywhere.
         benilla_world::world_point::init_world_point_resources(app.world_mut());
-        // The body a walker's swept step sweeps.
-        app.insert_resource(crate::player::PlayerCapsule(Collider::capsule(
-            crate::player::CAPSULE_RADIUS,
-            crate::player::CAPSULE_HEIGHT - 2.0 * crate::player::CAPSULE_RADIUS,
-        )));
         // `update()` never runs plugin `finish()`, where avian adds its diagnostics resources.
         app.finish();
         app.cleanup();
@@ -2463,11 +2474,6 @@ mod server_moved_players {
         app.init_asset::<Mesh>().init_resource::<ColliderEpoch>();
         app.add_message::<crate::creature_anim::HardLanding>();
         benilla_world::world_point::init_world_point_resources(app.world_mut());
-        // The body a walker's swept step sweeps.
-        app.insert_resource(crate::player::PlayerCapsule(Collider::capsule(
-            crate::player::CAPSULE_RADIUS,
-            crate::player::CAPSULE_HEIGHT - 2.0 * crate::player::CAPSULE_RADIUS,
-        )));
         app.finish();
         app.cleanup();
         // rim ─╮        ╭─ rim
@@ -2933,11 +2939,6 @@ mod inside_a_hull {
         app.init_asset::<Mesh>().init_resource::<ColliderEpoch>();
         app.add_message::<crate::creature_anim::HardLanding>();
         benilla_world::world_point::init_world_point_resources(app.world_mut());
-        // The body a walker's swept step sweeps.
-        app.insert_resource(crate::player::PlayerCapsule(Collider::capsule(
-            crate::player::CAPSULE_RADIUS,
-            crate::player::CAPSULE_HEIGHT - 2.0 * crate::player::CAPSULE_RADIUS,
-        )));
         app.finish();
         app.cleanup();
         app

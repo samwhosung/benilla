@@ -1076,6 +1076,61 @@ fn a_gameobject_without_a_usable_quaternion_falls_back_to_its_facing() {
     }
 }
 
+/// A remote player's arc flies on its reference body (`0x634040` → `0x635b00`) and lands it where
+/// the world stops it, before the server's landing arrives.
+#[test]
+fn a_falling_remote_lands_on_the_floor_on_its_own_body() {
+    use avian3d::prelude::{Collider, RigidBody};
+    use bevy::prelude::*;
+    use bevy::transform::TransformPlugin;
+
+    let mut app = App::new();
+    app.init_resource::<benilla_world::collision::MoverTraceExclusions>();
+    app.add_plugins((
+        MinimalPlugins,
+        TransformPlugin,
+        bevy::asset::AssetPlugin::default(),
+        bevy::scene::ScenePlugin,
+        avian3d::prelude::PhysicsPlugins::new(bevy::app::PostUpdate),
+    ));
+    app.init_asset::<Mesh>()
+        .init_resource::<benilla_world::collision::ColliderEpoch>();
+    benilla_world::world_point::init_world_point_resources(app.world_mut());
+    app.finish();
+    app.cleanup();
+    app.add_systems(Update, super::remote::extrapolate_remote_units);
+    let verts = vec![
+        Vec3::new(-5.0, 0.0, -5.0),
+        Vec3::new(5.0, 0.0, -5.0),
+        Vec3::new(5.0, 0.0, 5.0),
+        Vec3::new(-5.0, 0.0, 5.0),
+    ];
+    app.world_mut().spawn((
+        RigidBody::Static,
+        Collider::trimesh(verts, vec![[0u32, 2, 1], [0, 3, 2]]),
+        Transform::default(),
+    ));
+    let mut falling = motion(move_flags::FALLING, 0.0);
+    falling.wow_pos = [0.0, 0.0, 1.0];
+    let e = app
+        .world_mut()
+        .spawn((
+            Transform::default(),
+            falling,
+            crate::net::UnitSpeeds(speeds()),
+        ))
+        .id();
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        app.update();
+    }
+    let z = app.world().entity(e).get::<RemoteMotion>().unwrap().wow_pos[2];
+    assert!(
+        z.abs() < 1.0e-3,
+        "a drop of 1 yd (~0.32 s) ends standing on the floor, not under it: z {z}"
+    );
+}
+
 /// A mover with no `0x20ff` bit is not integrated (`0x616e20`, `0x6166f5`): its pose is the
 /// last packet's.
 #[test]
@@ -1100,10 +1155,6 @@ fn a_flag_still_remote_is_left_where_the_wire_put_it() {
     benilla_world::world_point::init_world_point_resources(app.world_mut());
     app.finish();
     app.cleanup();
-    app.insert_resource(crate::player::PlayerCapsule(Collider::capsule(
-        crate::player::CAPSULE_RADIUS,
-        crate::player::CAPSULE_HEIGHT - 2.0 * crate::player::CAPSULE_RADIUS,
-    )));
     app.add_systems(Update, super::remote::extrapolate_remote_units);
     // A 10x10 up-wound floor at z = 0.
     let verts = vec![
@@ -1161,11 +1212,80 @@ fn a_flag_still_remote_is_left_where_the_wire_put_it() {
         .get_mut::<RemoteMotion>()
         .unwrap()
         .flags = move_flags::FORWARD;
-    app.update();
+    // The layer resolves whole milliseconds: give the step a few of them.
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.update();
+    }
     let rm = app.world().entity(idle).get::<RemoteMotion>().unwrap();
     assert!(
         rm.wow_pos[2] < seated[2],
         "a mover carrying a direction bit is integrated and resolved against the world"
+    );
+}
+
+/// A step under a millisecond resolves nothing (`0x634040` takes whole milliseconds): its time and
+/// its travel are carried together, so a mover stepped faster than 1000 times a second covers the
+/// ground its speed gives.
+#[test]
+fn steps_under_a_millisecond_carry_their_travel_with_their_time() {
+    use avian3d::prelude::{Collider, RigidBody};
+    use bevy::prelude::*;
+    use bevy::transform::TransformPlugin;
+
+    let mut app = App::new();
+    app.init_resource::<benilla_world::collision::MoverTraceExclusions>();
+    app.add_plugins((
+        MinimalPlugins,
+        TransformPlugin,
+        bevy::asset::AssetPlugin::default(),
+        bevy::scene::ScenePlugin,
+        avian3d::prelude::PhysicsPlugins::new(bevy::app::PostUpdate),
+    ));
+    app.init_asset::<Mesh>()
+        .init_resource::<benilla_world::collision::ColliderEpoch>();
+    benilla_world::world_point::init_world_point_resources(app.world_mut());
+    app.finish();
+    app.cleanup();
+    app.add_systems(Update, super::remote::extrapolate_remote_units);
+    // A 10x10 up-wound floor at z = 0.
+    let verts = vec![
+        Vec3::new(-5.0, 0.0, -5.0),
+        Vec3::new(5.0, 0.0, -5.0),
+        Vec3::new(5.0, 0.0, 5.0),
+        Vec3::new(-5.0, 0.0, 5.0),
+    ];
+    app.world_mut().spawn((
+        RigidBody::Static,
+        Collider::trimesh(verts, vec![[0u32, 2, 1], [0, 3, 2]]),
+        Transform::default(),
+    ));
+    let runner = app
+        .world_mut()
+        .spawn((
+            Transform::default(),
+            motion(move_flags::FORWARD, 0.0),
+            crate::net::UnitSpeeds(speeds()),
+        ))
+        .id();
+    app.update();
+    let clock = |app: &App| app.world().resource::<Time<Real>>().elapsed_secs_f64();
+    let x = |app: &App| {
+        app.world()
+            .entity(runner)
+            .get::<RemoteMotion>()
+            .unwrap()
+            .wow_pos[0]
+    };
+    let (t0, x0) = (clock(&app), x(&app));
+    // Frames as fast as the machine turns them, well under a millisecond each.
+    while clock(&app) - t0 < 0.06 {
+        app.update();
+    }
+    let (elapsed, travel) = ((clock(&app) - t0) as f32, x(&app) - x0);
+    assert!(
+        (travel - 7.0 * elapsed).abs() < 0.02,
+        "{travel} yd in {elapsed} s at 7 yd/s"
     );
 }
 

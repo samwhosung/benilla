@@ -77,12 +77,14 @@ const AFTER_THE_PACKETS_IN_THE_REFERENCE: &[(&str, &[&str], &str)] = &[
          `0x616800` → `0x615b10`), frame time, which the reference runs after the packets \
          (`0x420d63` after `0x420d55`); a due packet seats its unit in the handler \
          (`0x7c6420` at `0x618dfc`)"),
-    ("::transport::compose_riders", &["Transform", "net::motion::remote::RemoteMotion"],
+    ("::transport::compose_riders", &["Commands net::Embodied", "Transform",
+        "net::motion::remote::RemoteMotion"],
         "carries the riders with their decks, which move in the movement tick (event 5's \
          `0x616800` → `0x630970`), frame time, which the reference runs after the packets \
          (`0x420d63` after `0x420d55`): a rider's position reads through its deck at the call \
          (`0x5f1f10` → `0x7c4930`); a packet seats its rider in the handler (`0x618b30` → \
-         `0x7c6900`, at `0x618e07`)"),
+         `0x7c6900`, at `0x618e07`); the deck's carrier push (`0x6343b0`) takes a blocked \
+         remote rider off in the same tick"),
     ("::net::motion::remote::drain_pending_moves", &["Commands net::motion::spline::Spline",
         "net::motion::remote::MoveTick", "net::motion::remote::RemoteMotion"],
         "fires the relayed moves queued past their arrival in the movement tick (event 5's \

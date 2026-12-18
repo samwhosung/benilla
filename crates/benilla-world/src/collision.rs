@@ -4,10 +4,7 @@
 //! walks under. avian cannot filter one trimesh per face, so each WMO bakes one collider per
 //! audience; terrain, doodads and GameObjects sit on the default layer, which both see.
 
-use avian3d::character_controller::move_and_slide::{
-    MoveAndSlide, MoveAndSlideConfig, MoveAndSlideHitData, MoveAndSlideHitResponse,
-    MoveAndSlideOutput, MoveHitData,
-};
+use avian3d::character_controller::move_and_slide::{MoveAndSlide, MoveHitData};
 use avian3d::prelude::*;
 use bevy::ecs::component::Component;
 use bevy::ecs::lifecycle::RemovedComponents;
@@ -16,6 +13,7 @@ use bevy::ecs::system::ResMut;
 use bevy::math::{Dir3, Quat, Vec3};
 
 mod one_sided;
+pub mod reference;
 
 /// A body sweep's first hit: avian's hit data, whose `normal1` is the contact normal (at an edge or
 /// a vertex, the direction to the touched feature), and the hit face's own authored normal. The
@@ -125,9 +123,22 @@ pub struct GroundDecalSurface;
 pub struct PickOccluder;
 
 /// Colliders the local mover's trace skips this frame (the game's half of the reference's
-/// per-trace mask), applied by [`WorldCollision::cast_mover`]; empty on an ordinary frame.
+/// per-trace mask), applied by [`WorldCollision::query_facets_gated`]; empty on an ordinary
+/// frame.
 #[derive(Resource, Default)]
 pub struct MoverTraceExclusions(pub bevy::ecs::entity::EntityHashSet);
+
+/// A game object's collision mesh. The reference's world query takes it only under a class word
+/// with a bit of 0xf00000 ([`WorldCollision::OBJECT_CLASSES`]): the entity leg `0x6abe60` is gated
+/// on those bits (`0x6abe7b`), and so is a transport's own doodad def, the one with an owner pair
+/// (`0x6abcc7`). A collider without the marker is the map's (terrain, map objects, map doodads),
+/// which every mover word takes.
+///
+/// A game object whose model is a `.wmo` does not carry it: the reference builds that one a map
+/// object def and links it into the list the map-object leg walks under 0xf0 (`0x6953e0`,
+/// `0x69545c`, `0x6aab3c`).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct ObjectHull;
 
 /// Traces a body through the world one-sided: the reference drops a face approached from its back
 /// before any distance test, so the gate runs where candidates are enumerated ([`one_sided`]).
@@ -135,6 +146,7 @@ pub struct MoverTraceExclusions(pub bevy::ecs::entity::EntityHashSet);
 pub struct WorldCollision<'w, 's> {
     ms: MoveAndSlide<'w, 's>,
     exclusions: bevy::ecs::system::Res<'w, MoverTraceExclusions>,
+    objects: bevy::ecs::system::Query<'w, 's, (), bevy::ecs::query::With<ObjectHull>>,
     /// Absent in an app with no terrain streamer, which gates nothing.
     residency: Option<bevy::ecs::system::Res<'w, crate::terrain_stream::TerrainResidency>>,
 }
@@ -160,6 +172,16 @@ impl WorldCollision<'_, '_> {
     /// What [`Self::UNIT_MOVER_CLASS`] gains under water walking, off the swim and pitched above
     /// −37° (`0x631610`-`0x63162e`).
     pub const WATER_WALK_CLASS: u32 = 0x30000;
+    /// The class-word bits under which a query takes game objects ([`ObjectHull`]): the entity
+    /// leg's gate (`0x6abe7b`) and the doodad leg's for a def with an owner pair (`0x6abcc7`).
+    pub const OBJECT_CLASSES: u32 = 0xf00000;
+    /// The class word of the carrier push `0x6343b0` (`0x6344d5`-`0x63450c`): 0x2111 when
+    /// `0x5fa550` says no player drives the unit and 0x111 when one does, which gather alike, as
+    /// [`Self::UNIT_MOVER_CLASS`]'s two do. It is the mover's word without 0x100000, so its list
+    /// holds no game object: not the transport that pushes, not a door, not another transport.
+    /// 0x8000 joins it for a ghost player and has no reader here: the entity leg alone asks a game
+    /// object with it (`0x48337b` → `0x5f85f0`), and this word skips that leg.
+    pub const CARRIER_PUSH_CLASS: u32 = 0x2111;
 
     /// Whether the world query `0x6721b0` over the WoW-space box `min..max` with the class word
     /// `mask` would complete ([`crate::terrain_stream::TerrainResidency::gather_ready`]). An app
@@ -217,20 +239,14 @@ impl WorldCollision<'_, '_> {
         movement: Vec3,
         skin_width: f32,
     ) -> Option<BodyHit> {
-        self.cast_body_with(shape, from, movement, skin_width, &Self::body_filter())
-    }
-
-    /// [`cast_body`](Self::cast_body) against a caller-supplied filter: the mover's own trace mask,
-    /// which the shared [`body_filter`](Self::body_filter) must not carry.
-    fn cast_body_with(
-        &self,
-        shape: &Collider,
-        from: Vec3,
-        movement: Vec3,
-        skin_width: f32,
-        filter: &SpatialQueryFilter,
-    ) -> Option<BodyHit> {
-        one_sided::cast_move(&self.ms, shape, from, movement, skin_width, filter)
+        one_sided::cast_move(
+            &self.ms,
+            shape,
+            from,
+            movement,
+            skin_width,
+            &Self::body_filter(),
+        )
     }
 
     /// Sweeps the camera boom: how far along `movement` the arm may reach, `None` when clear.
@@ -259,96 +275,6 @@ impl WorldCollision<'_, '_> {
     /// A one-sided ray against the body's world.
     pub fn ray_body(&self, origin: Vec3, dir: Dir3, max_distance: f32) -> Option<RayHitData> {
         one_sided::cast_ray(&self.ms, origin, dir, max_distance, &Self::body_filter())
-    }
-
-    /// Move `shape` by `velocity` for `delta_time`, sliding along what it hits.
-    pub fn slide_body(
-        &self,
-        shape: &Collider,
-        shape_position: Vec3,
-        velocity: Vec3,
-        delta_time: std::time::Duration,
-        config: &MoveAndSlideConfig,
-        on_hit: impl FnMut(MoveAndSlideHitData) -> MoveAndSlideHitResponse,
-    ) -> MoveAndSlideOutput {
-        self.slide_body_with(
-            shape,
-            shape_position,
-            velocity,
-            delta_time,
-            config,
-            &Self::body_filter(),
-            on_hit,
-        )
-    }
-
-    /// [`slide_body`](Self::slide_body) against a caller-supplied filter.
-    fn slide_body_with(
-        &self,
-        shape: &Collider,
-        shape_position: Vec3,
-        velocity: Vec3,
-        delta_time: std::time::Duration,
-        config: &MoveAndSlideConfig,
-        filter: &SpatialQueryFilter,
-        on_hit: impl FnMut(MoveAndSlideHitData) -> MoveAndSlideHitResponse,
-    ) -> MoveAndSlideOutput {
-        one_sided::move_and_slide(
-            &self.ms,
-            shape,
-            shape_position,
-            velocity,
-            delta_time,
-            config,
-            filter,
-            on_hit,
-        )
-    }
-
-    /// [`cast_body`](Self::cast_body) with this frame's [`MoverTraceExclusions`]. In the reference
-    /// the mover's trace mask gains `0x8000` when it drives a player in ghost form (`0x631658`),
-    /// and the GameObject candidacy virtual `0x5f85f0` then drops every DOOR (type 0) from the
-    /// gather: a ghost walks through closed doors. Only the mover's own sweeps take it; the
-    /// shared [`body_filter`](Self::body_filter) keeps its doors.
-    pub fn cast_mover(
-        &self,
-        shape: &Collider,
-        from: Vec3,
-        movement: Vec3,
-        skin_width: f32,
-    ) -> Option<BodyHit> {
-        self.cast_body_with(shape, from, movement, skin_width, &self.mover_filter())
-    }
-
-    /// [`slide_body`](Self::slide_body) with this frame's [`MoverTraceExclusions`].
-    pub fn slide_mover(
-        &self,
-        shape: &Collider,
-        shape_position: Vec3,
-        velocity: Vec3,
-        delta_time: std::time::Duration,
-        config: &MoveAndSlideConfig,
-        on_hit: impl FnMut(MoveAndSlideHitData) -> MoveAndSlideHitResponse,
-    ) -> MoveAndSlideOutput {
-        self.slide_body_with(
-            shape,
-            shape_position,
-            velocity,
-            delta_time,
-            config,
-            &self.mover_filter(),
-            on_hit,
-        )
-    }
-
-    /// [`body_filter`](Self::body_filter) minus this frame's exclusions; no allocation when empty.
-    fn mover_filter(&self) -> SpatialQueryFilter {
-        Self::body_filter().with_excluded_entities(self.exclusions.0.iter().copied())
-    }
-
-    /// Every front-facing triangle in a box around `at`: the step probe's face gather.
-    pub fn faces_near_body(&self, at: Vec3, half: Vec3, limit: usize) -> Vec<one_sided::FaceProbe> {
-        one_sided::faces_near(&self.ms, at, half, &Self::body_filter(), limit)
     }
 }
 

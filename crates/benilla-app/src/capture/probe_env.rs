@@ -311,6 +311,12 @@ pub(crate) const PROBE_VARS: &[ProbeVar] = &[
         purpose: "1 — keep the character the probe created instead of deleting it",
         wall_clock: false,
     },
+    ProbeVar {
+        name: "WOW_PROBE_TAXI_ROUTE",
+        purpose: "\"src,dest,path,x,y,z[,map]\" — the route `WOW_PROBE=taxi` flies, from beside the flight master near x,y,z (default Stormwind to Sentinel Hill)",
+        // The flight's steps advance on wire replies and the ride; the route is read once.
+        wall_clock: false,
+    },
 ];
 
 /// The named values of `WOW_PROBE`, `(value, purpose)`; `dev.rs` dispatches on them and `lib.rs`
