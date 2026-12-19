@@ -62,6 +62,7 @@ impl UiScript {
         self.model_mut().texels.flush();
         let model = self.model_ref();
         let list = order::traversal(&model.arena);
+        let default_data = super::RegionData::default();
         let mut out = Vec::with_capacity(list.len());
         // A scroll child's subtree clips to its ScrollFrames' rects, nested ones intersecting.
         let mut clips = DrawClips::new(&model, &list);
@@ -222,7 +223,8 @@ impl UiScript {
                     if data_ref.is_some_and(super::nameplate::is_unpainted_glow) {
                         continue;
                     }
-                    let mut data = data_ref.cloned().unwrap_or_default();
+                    // Borrowed: only the strings the quad keeps are cloned below.
+                    let data = data_ref.unwrap_or(&default_data);
                     region_tex = data.tex.id();
                     // One hop (region combine `0x772180`): the region's alpha times its owner's
                     // byte, which `SetAlpha 0x76a690` already carries down the tree.
@@ -280,7 +282,7 @@ impl UiScript {
                         let font_height = data.font_height_script(model.layout_units());
                         let text_color = data.vertex_color_or_white();
                         QuadContent::Text {
-                            text: data.text,
+                            text: data.text.clone(),
                             // The slot's colour as `0x77f8c0` answers it: an empty one, or one
                             // set to white that stored nothing (`0x77f766`), draws white.
                             color: Some(text_color.to_f32()),
@@ -288,7 +290,7 @@ impl UiScript {
                             // CENTER/MIDDLE (`0x44d420`), where `GetJustifyH` says "UNKNOWN".
                             justify_h: data.justify.paint_h(),
                             justify_v: data.justify.paint_v(),
-                            font: data.font_path,
+                            font: data.font_path.clone(),
                             font_height,
                             text_height,
                             shadow: data.font_shadow.map(|s| s.drawn(model.layout_units())),
@@ -322,7 +324,7 @@ impl UiScript {
                         let has_texture = has_path || fill.is_some();
                         let wrap = data.tex.wrap();
                         QuadContent::Texture {
-                            path: std::mem::take(&mut data.tex).into_path(),
+                            path: data.tex.path().clone(),
                             color: has_texture
                                 .then(|| {
                                     let mut tint =
@@ -352,7 +354,7 @@ impl UiScript {
                             tex_coords: data.tex_coords,
                             wrap,
                             circular: data.circular,
-                            portrait_unit: data.portrait_unit,
+                            portrait_unit: data.portrait_unit.clone(),
                             rotation: data.rotation,
                             // Real art only: a solid here is a tint on a white texel, where the
                             // reference's is a texel block it would grey. No stock caller
