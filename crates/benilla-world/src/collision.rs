@@ -16,6 +16,7 @@ use bevy::ecs::system::ResMut;
 use bevy::math::{Dir3, Quat, Vec3};
 
 mod one_sided;
+pub mod reference;
 
 /// A body sweep's first hit: avian's hit data, whose `normal1` is the contact normal (at an edge or
 /// a vertex, the direction to the touched feature), and the hit face's own authored normal. The
@@ -125,9 +126,23 @@ pub struct GroundDecalSurface;
 pub struct PickOccluder;
 
 /// Colliders the local mover's trace skips this frame (the game's half of the reference's
-/// per-trace mask), applied by [`WorldCollision::cast_mover`]; empty on an ordinary frame.
+/// per-trace mask), applied by [`WorldCollision::cast_mover`] and, under a class word with
+/// [`WorldCollision::GHOST_CLASS`], by [`WorldCollision::query_facets_gated`]; empty on an ordinary
+/// frame.
 #[derive(Resource, Default)]
 pub struct MoverTraceExclusions(pub bevy::ecs::entity::EntityHashSet);
+
+/// A game object's collision mesh. The reference's world query takes it only under a class word
+/// with a bit of 0xf00000 ([`WorldCollision::OBJECT_CLASSES`]): the entity leg `0x6abe60` is gated
+/// on those bits (`0x6abe7b`), and so is a transport's own doodad def, the one with an owner pair
+/// (`0x6abcc7`). A collider without the marker is the map's (terrain, map objects, map doodads),
+/// which every mover word takes.
+///
+/// A game object whose model is a `.wmo` does not carry it: the reference builds that one a map
+/// object def and links it into the list the map-object leg walks under 0xf0 (`0x6953e0`,
+/// `0x69545c`, `0x6aab3c`).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct ObjectHull;
 
 /// Traces a body through the world one-sided: the reference drops a face approached from its back
 /// before any distance test, so the gate runs where candidates are enumerated ([`one_sided`]).
@@ -135,6 +150,7 @@ pub struct MoverTraceExclusions(pub bevy::ecs::entity::EntityHashSet);
 pub struct WorldCollision<'w, 's> {
     ms: MoveAndSlide<'w, 's>,
     exclusions: bevy::ecs::system::Res<'w, MoverTraceExclusions>,
+    objects: bevy::ecs::system::Query<'w, 's, (), bevy::ecs::query::With<ObjectHull>>,
     /// Absent in an app with no terrain streamer, which gates nothing.
     residency: Option<bevy::ecs::system::Res<'w, crate::terrain_stream::TerrainResidency>>,
 }
@@ -160,6 +176,18 @@ impl WorldCollision<'_, '_> {
     /// What [`Self::UNIT_MOVER_CLASS`] gains under water walking, off the swim and pitched above
     /// −37° (`0x631610`-`0x63162e`).
     pub const WATER_WALK_CLASS: u32 = 0x30000;
+    /// The class-word bits under which a query takes game objects ([`ObjectHull`]): the entity
+    /// leg's gate (`0x6abe7b`) and the doodad leg's for a def with an owner pair (`0x6abcc7`).
+    pub const OBJECT_CLASSES: u32 = 0xf00000;
+    /// The bit a ghost player's mover word carries (`0x631658`), under which the game object
+    /// class's candidacy `0x5f85f0` drops every door ([`MoverTraceExclusions`]); no other mover's
+    /// word has it.
+    pub const GHOST_CLASS: u32 = 0x8000;
+    /// The class word of the carrier push `0x6343b0` (`0x6344d5`-`0x63450c`): 0x2111 when
+    /// `0x5fa550` says no player drives the unit and 0x111 when one does, which gather alike, as
+    /// [`Self::UNIT_MOVER_CLASS`]'s two do. It is the mover's word without 0x100000, so its list
+    /// holds no game object: not the transport that pushes, not a door, not another transport.
+    pub const CARRIER_PUSH_CLASS: u32 = 0x2111;
 
     /// Whether the world query `0x6721b0` over the WoW-space box `min..max` with the class word
     /// `mask` would complete ([`crate::terrain_stream::TerrainResidency::gather_ready`]). An app
