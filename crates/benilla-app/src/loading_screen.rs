@@ -399,6 +399,14 @@ impl Plugin for LoadingScreenPlugin {
                     .in_set(WorldStage::Present)
                     .before(drive_loading_screen),
             )
+            // And once after it: a worldport and our create read in one frame raise the screen
+            // after the arrival above was seen, and nothing would end the wait.
+            .add_systems(
+                Update,
+                release_interface_on_arrival
+                    .in_set(WorldStage::Present)
+                    .after(drive_loading_screen),
+            )
             .add_systems(
                 Update,
                 route::draw_route
@@ -1266,6 +1274,40 @@ mod tests {
             app.update();
         }
         assert!(!covering(&app), "our create ends the screen");
+    }
+
+    /// A worldport and our create read in the same frame: the arrival comes before the raise
+    /// that waits for it, and the pass after the drive ends the wait.
+    #[test]
+    fn a_create_in_the_worldports_own_frame_ends_the_screen() {
+        let mut app = in_world(GM_ISLAND);
+        app.insert_resource(crate::pipe_warm::WarmPass::done_for_test());
+        app.add_systems(
+            Update,
+            (
+                release_interface_on_arrival.before(drive_loading_screen),
+                release_interface_on_arrival.after(drive_loading_screen),
+            ),
+        );
+        app.world_mut().resource_mut::<crate::player::Player>().pos =
+            benilla_assets::coords::wow_to_bevy(NORTHSHIRE);
+        app.insert_resource(benilla_world::terrain_stream::ViewFocus::body(
+            NORTHSHIRE, true,
+        ));
+        app.world_mut().write_message(crate::net::WorldportMessage {
+            map_id: 0,
+            position: NORTHSHIRE,
+            orientation: 0.0,
+            needs_ack: true,
+            transport_entry: None,
+        });
+        app.world_mut().spawn(crate::net::SelfPlayer);
+        app.update();
+        assert!(!app.world().resource::<LoadingScreen>().awaiting_arrival);
+        for _ in 0..=CLEAR_AFTER_READY_FRAMES + 30 {
+            app.update();
+        }
+        assert!(!covering(&app), "our create in the worldport's frame ends the screen");
     }
 
     /// `0x407de0`, from the ship tick's leg change: it raises the screen, and with no route to
