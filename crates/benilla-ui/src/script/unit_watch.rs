@@ -5,6 +5,7 @@
 //! it (`0x7cc510`); and the unit tooltip's, linked by each build that shows it (`0x52a0a8`). Their
 //! links share one order here, kept by the flags' writers as they write them.
 
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 
 use crate::widget::FrameHandle;
@@ -42,7 +43,7 @@ pub(crate) struct UnitWatches {
     /// Each unit's unit-field watchers, by their link.
     bridges: HashMap<u64, u64>,
     /// Each tooltip's watcher on the unit it shows, by its link.
-    tooltips: HashMap<FrameHandle, u64>,
+    tooltips: FxHashMap<FrameHandle, u64>,
 }
 
 impl UnitWatches {

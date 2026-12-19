@@ -9,6 +9,7 @@
 //! The app owns each line's lifetime, fade and seat ([`BubbleState`]); this layer owns the frames:
 //! it hands one out per line, takes it back when the line ends, and writes what moved.
 
+use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::layout::{Anchor, Anchors, Len, Point};
@@ -100,7 +101,7 @@ pub(crate) struct ChatBubbles {
     /// Each live speaker's pool slot, by [`BubbleState::key`].
     assigned: HashMap<u64, usize>,
     /// Frame to pool slot, never removed.
-    by_frame: HashMap<FrameHandle, usize>,
+    by_frame: FxHashMap<FrameHandle, usize>,
     /// The active list (`[0xb6f038]`) as the last sync left it: the live slots, farthest first.
     active: Vec<usize>,
 }
