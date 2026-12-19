@@ -19,9 +19,8 @@
 //! The method table (`0x87ba80`) has 19 entries, all installed; the first sixteen take an optional
 //! leading element name (`0x795d80`). Build 5875 has no `GetText`.
 
-use std::collections::HashMap;
-
 use mlua::{Lua, MultiValue, Table, Value};
+use rustc_hash::FxHashMap;
 
 use super::binding_abi;
 use super::font::FontId;
@@ -398,4 +397,4 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 }
 
 /// The per-frame [`SimpleHtmlState`] store `Model` holds.
-pub(crate) type SimpleHtmlStates = HashMap<FrameHandle, SimpleHtmlState>;
+pub(crate) type SimpleHtmlStates = FxHashMap<FrameHandle, SimpleHtmlState>;

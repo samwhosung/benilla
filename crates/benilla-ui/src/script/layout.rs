@@ -1,7 +1,6 @@
-use std::collections::HashMap;
-
 use crate::layout::{self, Anchor, LayoutInput, Rect};
 use crate::widget::{FrameHandle, RegionHandle};
+use rustc_hash::FxHashMap;
 
 use super::model::{node_deferred, IdMap, HOLD_FORCE, HOLD_HELD, HOLD_QUEUED, HOLD_QUEUED_FORCE};
 use super::types::RegionData;
@@ -29,8 +28,8 @@ fn hold_clear(hold: &mut [u8], id: u32, bits: u8) {
 
 /// Node `id`'s anchors: a frame's layout input's, a region's own.
 pub(crate) fn node_anchors(
-    layout_inputs: &HashMap<FrameHandle, LayoutInput>,
-    region_data: &HashMap<RegionHandle, RegionData>,
+    layout_inputs: &FxHashMap<FrameHandle, LayoutInput>,
+    region_data: &FxHashMap<RegionHandle, RegionData>,
     id_to_frame: &IdMap<FrameHandle>,
     id_to_region: &IdMap<RegionHandle>,
     id: u32,
@@ -696,8 +695,8 @@ fn deferral_state(model: &Model) -> (Vec<FrameHandle>, Vec<RegionHandle>) {
 /// and `regions`, in id order.
 fn first_rect_diff(
     model: &Model,
-    frames: &HashMap<FrameHandle, Rect>,
-    regions: &HashMap<RegionHandle, Rect>,
+    frames: &FxHashMap<FrameHandle, Rect>,
+    regions: &FxHashMap<RegionHandle, Rect>,
 ) -> Option<u32> {
     let mut ids: Vec<u32> = Vec::new();
     // Rect by rect with the fixpoint's own test ([`rect_moved`]): a rect with an edge that is
@@ -861,8 +860,8 @@ impl PreambleProf {
 /// loses its rect had no `ApplyRect` and fires nothing.
 fn queue_size_changes(
     watched: &[(FrameHandle, Option<Rect>)],
-    resolved: &HashMap<FrameHandle, Rect>,
-    frame_to_id: &HashMap<FrameHandle, u32>,
+    resolved: &FxHashMap<FrameHandle, Rect>,
+    frame_to_id: &FxHashMap<FrameHandle, u32>,
     eps: f64,
     out: &mut Vec<(u32, f32, f32)>,
 ) {
@@ -896,7 +895,7 @@ fn rect_moved(held: Option<&Rect>, new: &Rect) -> bool {
 }
 
 /// Whether two rect maps hold the same rects, by the fixpoint's own test ([`rect_moved`]).
-fn same_rects<K: Eq + std::hash::Hash>(a: &HashMap<K, Rect>, b: &HashMap<K, Rect>) -> bool {
+fn same_rects<K: Eq + std::hash::Hash>(a: &FxHashMap<K, Rect>, b: &FxHashMap<K, Rect>) -> bool {
     a.len() == b.len() && a.iter().all(|(k, r)| !rect_moved(b.get(k), r))
 }
 
@@ -975,8 +974,8 @@ impl UiScript {
         let report = |id: u32| format!("id {id}, inputs now: {}", node_inputs(model, id));
         let graph = graph.map(|(id, why)| format!("{why} ({})", report(id)));
         if let Some(id) = first_rect_diff(model, &before.0, &before.1) {
-            let rect = |frames: &HashMap<FrameHandle, Rect>,
-                        regions: &HashMap<RegionHandle, Rect>| {
+            let rect = |frames: &FxHashMap<FrameHandle, Rect>,
+                        regions: &FxHashMap<RegionHandle, Rect>| {
                 match (model.id_to_frame.get(&id), model.id_to_region.get(&id)) {
                     (Some(h), _) => frames.get(h).copied(),
                     (_, Some(rh)) => regions.get(rh).copied(),
@@ -1190,20 +1189,21 @@ impl UiScript {
         // An invalidated region with no anchors is no node, and its resolve can only fail
         // (`0x768d55`): its valid bit clears, a Texture keeps its last quad. So does one whose
         // owner's scale moved, which the cascade invalidates (`0x76ad06`).
-        let fail_loose = |rh: RegionHandle,
-                          arena: &crate::widget::WidgetArena,
-                          region_resolved: &mut HashMap<RegionHandle, Rect>,
-                          region_kept: &mut HashMap<RegionHandle, Rect>| {
-            let Some(r) = arena.region(rh) else { return };
-            if region_data.get(&rh).is_some_and(|d| !d.anchors.is_empty()) {
-                return;
-            }
-            if let Some(rect) = region_resolved.remove(&rh) {
-                if !matches!(r.kind, crate::widget::RegionKind::FontString) {
-                    region_kept.insert(rh, rect);
+        let fail_loose =
+            |rh: RegionHandle,
+             arena: &crate::widget::WidgetArena,
+             region_resolved: &mut FxHashMap<RegionHandle, Rect>,
+             region_kept: &mut FxHashMap<RegionHandle, Rect>| {
+                let Some(r) = arena.region(rh) else { return };
+                if region_data.get(&rh).is_some_and(|d| !d.anchors.is_empty()) {
+                    return;
                 }
-            }
-        };
+                if let Some(rect) = region_resolved.remove(&rh) {
+                    if !matches!(r.kind, crate::widget::RegionKind::FontString) {
+                        region_kept.insert(rh, rect);
+                    }
+                }
+            };
         for &id in &pending {
             if let Some(&rh) = id_to_region.get(&id) {
                 fail_loose(rh, arena, region_resolved, region_kept);

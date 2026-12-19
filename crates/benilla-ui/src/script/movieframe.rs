@@ -15,9 +15,8 @@
 mod captions;
 mod player;
 
-use std::collections::HashMap;
-
 use mlua::{Lua, MultiValue, Table, Value};
+use rustc_hash::FxHashMap;
 
 use super::binding_abi::{flag_or_default, name_of, optional_string};
 use super::event;
@@ -133,7 +132,7 @@ pub fn movie_bitmap(width: u32) -> Option<MovieBitmap> {
 #[derive(Clone, Default)]
 pub(crate) struct Movies {
     reader: Option<MovieReader>,
-    frames: HashMap<FrameHandle, MovieFrameState>,
+    frames: FxHashMap<FrameHandle, MovieFrameState>,
 }
 
 /// Hands out each start's number: process-wide, so a stream the host still holds for a VM that

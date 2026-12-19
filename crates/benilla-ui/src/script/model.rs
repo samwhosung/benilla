@@ -1,3 +1,4 @@
+use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet};
 
 use crate::layout::{LayoutInput, LayoutSolver, Rect};
@@ -163,7 +164,7 @@ pub(crate) struct Model {
     pub(crate) load_log: crate::status::LoadLog,
     pub(crate) arena: WidgetArena,
     /// Per-frame anchors, size and scale; every live frame has one from creation on.
-    pub(crate) layout_inputs: HashMap<FrameHandle, LayoutInput>,
+    pub(crate) layout_inputs: FxHashMap<FrameHandle, LayoutInput>,
     /// Per dragged frame, its anchors and size as the scripts last set them: as they stood before
     /// its first drag pin (`0x768430`), then each script `SetPoint`, `SetAllPoints`,
     /// `ClearAllPoints`, `SetWidth` and `SetHeight` applied to it too, the engine's own writes
@@ -180,7 +181,7 @@ pub(crate) struct Model {
     /// Each resolvable frame's rect from the last resolve, in layout units: the resolver's own,
     /// which its keep test, its getters and its anchors read; everything else reads
     /// [`Self::frame_rect`].
-    pub(crate) frame_rects: HashMap<FrameHandle, Rect>,
+    pub(crate) frame_rects: FxHashMap<FrameHandle, Rect>,
     /// The anchor solver, kept across resolves so a steady round allocates nothing; scratch only.
     pub(crate) solver: LayoutSolver,
     /// Tier 2 of the resolve gate, the last converged inputs' fingerprint; `None` forces a resolve.
@@ -262,17 +263,17 @@ pub(crate) struct Model {
     /// Fixpoint rounds run across all solves.
     pub(crate) layout_rounds: u64,
     /// Per text frame, its hyperlink buttons, live and free ([`super::hyperlink::LinkPool`]).
-    pub(crate) link_buttons: HashMap<FrameHandle, super::hyperlink::LinkPool>,
+    pub(crate) link_buttons: FxHashMap<FrameHandle, super::hyperlink::LinkPool>,
     /// Region visuals (texture, colour, text) and layout (anchors, size, justify).
-    pub(crate) region_data: HashMap<RegionHandle, RegionData>,
+    pub(crate) region_data: FxHashMap<RegionHandle, RegionData>,
     /// The textures the regions' slots hold, with their creation stamps ([`super::texel`]).
     pub(crate) texels: super::texel::Texels,
     /// Each frame's backdrop plate (`<Backdrop>` or `SetBackdrop`, the client's `frame+0x1ac`):
     /// its spec and the nine Texture regions it built.
-    pub(crate) backdrops: HashMap<FrameHandle, backdrop::Installed>,
+    pub(crate) backdrops: FxHashMap<FrameHandle, backdrop::Installed>,
     /// The own font of each EditBox, MessageFrame and ScrollingMessageFrame whose XML made one
     /// (`+0x300`, `+0x320`, `+0x338`; [`super::font_block::own_font`]).
-    pub(crate) own_fonts: HashMap<FrameHandle, super::font::FontId>,
+    pub(crate) own_fonts: FxHashMap<FrameHandle, super::font::FontId>,
     /// `CSimpleHTML`'s state: element fonts `+0x350`, link format `+0x360`, content nodes `+0x340`.
     pub(crate) simple_html: simplehtml::SimpleHtmlStates,
     /// Every font object, named or a widget's own, with its links ([`super::font::Fonts`]).
@@ -281,25 +282,25 @@ pub(crate) struct Model {
     /// read (`GetRect 0x768320`, `0x7730b7`). A cleared region keeps its rect until its own next
     /// invalidate, as `ClearAllPoints` queues no resolve (`0x767620`). In layout units, as
     /// [`Self::frame_rects`]; [`Self::region_rect`] reads it in the root's.
-    pub(crate) region_rects: HashMap<RegionHandle, Rect>,
+    pub(crate) region_rects: FxHashMap<RegionHandle, Rect>,
     /// A Texture whose resolve failed: the rect its last good resolve placed it at, which it keeps
     /// drawing, as the failed resolve (`0x768d55`) leaves the quad `0x770670` wrote and its emit
     /// checks only its texture (`0x7706e0`). Dropped when it resolves again. In layout units.
-    pub(crate) region_kept_rects: HashMap<RegionHandle, Rect>,
+    pub(crate) region_kept_rects: FxHashMap<RegionHandle, Rect>,
 
     /// The next object id to mint; ids start at 1, since 0 is `SCREEN`.
     pub(crate) next_id: u32,
     pub(crate) id_to_frame: IdMap<FrameHandle>,
-    pub(crate) frame_to_id: HashMap<FrameHandle, u32>,
+    pub(crate) frame_to_id: FxHashMap<FrameHandle, u32>,
     pub(crate) id_to_region: IdMap<RegionHandle>,
-    pub(crate) region_to_id: HashMap<RegionHandle, u32>,
+    pub(crate) region_to_id: FxHashMap<RegionHandle, u32>,
     /// Region name to the first region that took it, for name lookups only (`SetPoint` anchoring
     /// to a sibling by name, after frames): first come, as the `_G` entry is (`0x701bd0`). A
     /// region's own name, for `GetName` and error strings, is [`crate::widget::Region::name`].
     pub(crate) region_by_name: HashMap<String, u32>,
 
     /// Which handlers each frame has; the closures themselves live in Lua's `REG_SCRIPTS` table.
-    pub(crate) scripts: HashMap<FrameHandle, HashSet<&'static str>>,
+    pub(crate) scripts: FxHashMap<FrameHandle, HashSet<&'static str>>,
     /// Frames with an `OnUpdate` script, kept by `SetScript`, from which the update walk starts.
     pub(crate) on_update_frames: Vec<FrameHandle>,
     /// Bumped each time a frame joins [`Self::on_update_frames`], so the walk notices a frame that
@@ -319,7 +320,7 @@ pub(crate) struct Model {
     /// dispatches in that order across frames. Re-registering keeps a frame's position, and
     /// `RegisterAllEvents` (`0x7023e0`) appends a frame to every event's list like a named one.
     pub(crate) event_to_frames: HashMap<String, Vec<FrameHandle>>,
-    pub(crate) frame_events: HashMap<FrameHandle, HashSet<String>>,
+    pub(crate) frame_events: FxHashMap<FrameHandle, HashSet<String>>,
 
     /// The focused edit box (`0xcf4dc8`), taking all keys while visible; `None` admits `autoFocus`.
     pub(crate) focused_editbox: Option<FrameHandle>,
@@ -357,7 +358,7 @@ pub(crate) struct Model {
     /// Per frame, when its last single `OnClick` fired: the client's `[CButton+0x334]`, the whole
     /// double-click state. It has no button identity (left then right makes a double), is zeroed
     /// when a double fires, and nothing else clears it, not hide, disable or the cursor leaving.
-    pub(crate) last_click: HashMap<FrameHandle, f64>,
+    pub(crate) last_click: FxHashMap<FrameHandle, f64>,
 
     /// Frames the last resolve resized, `(id, width, height)` in layout units, owed `OnSizeChanged`
     /// outside it.
@@ -705,7 +706,7 @@ pub(crate) struct Model {
 
     /// `RegisterForDrag` buttons per frame, compared case-insensitively. Nothing destroys a frame,
     /// so this, `scripts` and `frame_events` are never pruned; a destroy path must prune all three.
-    pub(crate) drag_registered: HashMap<FrameHandle, HashSet<String>>,
+    pub(crate) drag_registered: FxHashMap<FrameHandle, HashSet<String>>,
     /// The drag gesture, armed by a press on a drag-registered frame, started past the threshold.
     pub(crate) drag: Option<cursor::DragGesture>,
     /// The one move or size in flight, the client's `root+0xcfc` slot with its grip (`+0xd04`),
@@ -950,19 +951,19 @@ pub(crate) struct Model {
     pub(crate) aura_tooltips: HashMap<super::AuraKey, super::AuraTooltipView>,
     pub(crate) aura_tooltip_asks: HashSet<super::AuraKey>,
     /// The tooltips whose spell or aura render missed its view, re-rendered when the app answers.
-    pub(crate) spell_tooltip_waits: HashMap<FrameHandle, super::tooltip_spell::ViewWait>,
+    pub(crate) spell_tooltip_waits: FxHashMap<FrameHandle, super::tooltip_spell::ViewWait>,
     /// Each tooltip's last fresh spell build, kept until its next clear for the rebuild an item
     /// answer runs (`+0x39c`, `+0x3b0`, `0x52f820`).
-    pub(crate) spell_builds: HashMap<FrameHandle, super::tooltip_spell::SpellBuild>,
+    pub(crate) spell_builds: FxHashMap<FrameHandle, super::tooltip_spell::SpellBuild>,
     /// The item records each tooltip's spell builds missed, the answer's cookie; an answer is
     /// taken whether or not the tooltip still keeps a spell.
-    pub(crate) spell_item_waits: HashMap<FrameHandle, Vec<u32>>,
+    pub(crate) spell_item_waits: FxHashMap<FrameHandle, Vec<u32>>,
     /// Each tooltip's last item build, kept until its next clear for the rebuild a cache answer
     /// runs (`+0x380`..`+0x440`, `0x52e530`).
-    pub(crate) item_builds: HashMap<FrameHandle, super::tooltip_item::build::ItemBuild>,
+    pub(crate) item_builds: FxHashMap<FrameHandle, super::tooltip_item::build::ItemBuild>,
     /// The caches each tooltip's item builds missed, the answer's cookie; an answer is taken
     /// whether or not the tooltip still keeps a build.
-    pub(crate) item_cache_waits: HashMap<FrameHandle, Vec<super::tooltip_item::build::CacheWait>>,
+    pub(crate) item_cache_waits: FxHashMap<FrameHandle, Vec<super::tooltip_item::build::CacheWait>>,
     /// The misses of the item build under way, handed to its tooltip as it ends.
     pub(crate) item_cache_misses: Vec<super::tooltip_item::build::CacheWait>,
     /// The item records a tooltip kept a wait on since the last ask, each asked of the item cache
@@ -1357,7 +1358,7 @@ impl Model {
             framexml_debug: Default::default(),
             load_log: Default::default(),
             arena: WidgetArena::new(),
-            layout_inputs: HashMap::new(),
+            layout_inputs: Default::default(),
             drag_authored: HashMap::new(),
             solver: LayoutSolver::new(),
             layout_fingerprint: None,
@@ -1374,23 +1375,23 @@ impl Model {
             layout_solves: 0,
             layout_gate_walks: 0,
             layout_rounds: 0,
-            frame_rects: HashMap::new(),
-            link_buttons: HashMap::new(),
-            region_data: HashMap::new(),
+            frame_rects: Default::default(),
+            link_buttons: Default::default(),
+            region_data: Default::default(),
             texels: super::texel::Texels::default(),
-            backdrops: HashMap::new(),
-            own_fonts: HashMap::new(),
-            simple_html: simplehtml::SimpleHtmlStates::new(),
+            backdrops: Default::default(),
+            own_fonts: Default::default(),
+            simple_html: Default::default(),
             fonts: super::font::Fonts::default(),
-            region_rects: HashMap::new(),
-            region_kept_rects: HashMap::new(),
+            region_rects: Default::default(),
+            region_kept_rects: Default::default(),
             next_id: 1,
             id_to_frame: IdMap::default(),
-            frame_to_id: HashMap::new(),
+            frame_to_id: Default::default(),
             id_to_region: IdMap::default(),
-            region_to_id: HashMap::new(),
+            region_to_id: Default::default(),
             region_by_name: HashMap::new(),
-            scripts: HashMap::new(),
+            scripts: Default::default(),
             on_update_frames: Vec::new(),
             on_update_joins: 0,
             on_size_changed_frames: Vec::new(),
@@ -1399,7 +1400,7 @@ impl Model {
             model_facts_wanted: Vec::new(),
             model_instances: 0,
             event_to_frames: HashMap::new(),
-            frame_events: HashMap::new(),
+            frame_events: Default::default(),
             focused_editbox: None,
             alt_down: false,
             key_consumers: HashMap::new(),
@@ -1410,7 +1411,7 @@ impl Model {
             mouse_down_on: HashMap::new(),
             mouse_capture: None,
             press_hooked: false,
-            last_click: HashMap::new(),
+            last_click: Default::default(),
             pending_size_changed: Vec::new(),
             content_writes: Vec::new(),
             layout_force: Vec::new(),
@@ -1562,7 +1563,7 @@ impl Model {
             ui_cursor: None,
             ui_cursor_dirty: false,
             custom_cursor_name: String::new(),
-            drag_registered: HashMap::new(),
+            drag_registered: Default::default(),
             drag: None,
             moving: None,
             rects_moved: 0,
@@ -1660,11 +1661,11 @@ impl Model {
             pet_spell_tooltip_asks: HashSet::new(),
             aura_tooltips: HashMap::new(),
             aura_tooltip_asks: HashSet::new(),
-            spell_tooltip_waits: HashMap::new(),
-            spell_builds: HashMap::new(),
-            spell_item_waits: HashMap::new(),
-            item_builds: HashMap::new(),
-            item_cache_waits: HashMap::new(),
+            spell_tooltip_waits: Default::default(),
+            spell_builds: Default::default(),
+            spell_item_waits: Default::default(),
+            item_builds: Default::default(),
+            item_cache_waits: Default::default(),
             item_cache_misses: Vec::new(),
             tooltip_record_asks: Vec::new(),
             quest_log_headers: Vec::new(),
