@@ -32,12 +32,13 @@ Each entry is the first sentence of a `Deviation:` comment, linking to where it 
 - [benilla-app](#benilla-app): 257
 - [benilla-assets](#benilla-assets): 5
 - [benilla-blp](#benilla-blp): 1
+- [benilla-collision](#benilla-collision): 3
 - [benilla-formats](#benilla-formats): 26
 - [benilla-lua](#benilla-lua): 11
 - [benilla-protocol](#benilla-protocol): 29
 - [benilla-srp](#benilla-srp): 2
 - [benilla-ui](#benilla-ui): 135
-- [benilla-world](#benilla-world): 47
+- [benilla-world](#benilla-world): 48
 
 ### benilla-app
 
@@ -135,7 +136,7 @@ Each entry is the first sentence of a `Deviation:` comment, linking to where it 
 
 #### entities
 
-- `0x472420` installs a landed guild's crest on the record selected at that moment (`0x4724a4`), whichever record's guild it is (`0x472455`), so a late answer can paint another character's guild; benilla paints only the standing record's own, because that paint is a quirk that is a bug. ([`src/entities/attach/preview.rs:1036`](../crates/benilla-app/src/entities/attach/preview.rs#L1036))
+- `0x472420` installs a landed guild's crest on the record selected at that moment (`0x4724a4`), whichever record's guild it is (`0x472455`), so a late answer can paint another character's guild; benilla paints only the standing record's own, because that paint is a quirk that is a bug. ([`src/entities/attach/preview.rs:1035`](../crates/benilla-app/src/entities/attach/preview.rs#L1035))
 - A cap on one hop's sub-segment count, which the reference lacks, because that way a vertex run is never sized off table data alone; shipped rows peak at 12 (30 yd at `avgSegLen` 2.78). ([`src/entities/chain_beam.rs:54`](../crates/benilla-app/src/entities/chain_beam.rs#L54))
 - Not the reference's generator (`((rand & 0x7fffff) | 0x3f800000)` re-centred through `2.0`), because the look rests on the amplitude and the advection, both exact, never on the draw sequence. ([`src/entities/chain_beam.rs:111`](../crates/benilla-app/src/entities/chain_beam.rs#L111))
 - The reference updates every unit every frame; here only units showing a flagged visual are tracked, and a parked rig skips its ray and re-seeds at the slope on waking, because that bounds the cost at one ray per flagged unit on screen. Nothing shows: an unflagged unit's vector is never read, and a first-sight seed at the slope seats a mount-up at once, as the reference does. ([`src/entities/conform.rs:67`](../crates/benilla-app/src/entities/conform.rs#L67))
@@ -548,6 +549,13 @@ Each entry is the first sentence of a `Deviation:` comment, linking to where it 
 #### (crate root)
 
 - Past the file's end `pad_to` zero-fills, because the reference reads stale buffer bytes there. ([`src/lib.rs:247`](../crates/benilla-blp/src/lib.rs#L247))
+### benilla-collision
+
+#### assemble
+
+- The substep's query box is widened by the step probe's reach (its back-off sweep runs up to `max(k·tan 50°, r + 1/720)` away from a wall), where a sweep whose box leaves the cached box makes the reference re-gather (`0x631e70`) and read the new list, because the transcribed walk resolver indexes one list for its whole call. Extra facets change no sweep's answer; a sweep that still leaves the box is counted (`Resolution::cache_misses`). A widened list holding no facet of the reference's own box is emptied, since the resolvers branch on an empty list. ([`src/assemble.rs:12`](../crates/benilla-collision/src/assemble.rs#L12))
+- A mover on a transport resolves in world space against the deck where it stands this frame, where the reference keeps `+0x10` in the transport's frame and maps the swept box out and every facet in by the transport's matrix (`0x633840`, `0x633f12`), because benilla carries the rider with the deck before the move and re-reads its deck-local pose after it, which for one rigid frame at one instant gives the same contacts up to float rounding. ([`src/assemble.rs:23`](../crates/benilla-collision/src/assemble.rs#L23))
+- The liquid list `0xc4e564` a swimmer also sweeps is empty, because the caller keeps a swimmer under the water's rest line itself (benilla's surface cap); a liquid pass therefore finds nothing and the move takes its whole length. ([`src/assemble.rs:324`](../crates/benilla-collision/src/assemble.rs#L324))
 ### benilla-formats
 
 #### chain
@@ -726,7 +734,7 @@ Each entry is the first sentence of a `Deviation:` comment, linking to where it 
 
 #### order
 
-- A child that left the scroll draw is drawn once, by the flat pass, because the client's callback, which reads only the child's visibility, draws it a second time, clipped, at the ScrollFrame's place. A `SetParent` of the child, of the ScrollFrame or of any ancestor of the child to an unflagged parent clears `0x2000` on the whole moved subtree (`0x76abcb` → `0x76a400`), so each of those reaches it. ([`src/order.rs:544`](../crates/benilla-ui/src/order.rs#L544))
+- A child that left the scroll draw is drawn once, by the flat pass, because the client's callback, which reads only the child's visibility, draws it a second time, clipped, at the ScrollFrame's place. A `SetParent` of the child, of the ScrollFrame or of any ancestor of the child to an unflagged parent clears `0x2000` on the whole moved subtree (`0x76abcb` → `0x76a400`), so each of those reaches it. ([`src/order.rs:546`](../crates/benilla-ui/src/order.rs#L546))
 
 #### script
 
@@ -772,7 +780,7 @@ Each entry is the first sentence of a `Deviation:` comment, linking to where it 
 - 1.12 has no such CVar; it exists because our Graphics page needs somewhere to keep the stop, and takes the API's name. ([`src/script/cvars.rs:1118`](../crates/benilla-ui/src/script/cvars.rs#L1118))
 - The getter reads `CVAR_WORLD_DETAIL`, where the reference's reads only `smallCull` (`0x488d77`), because benilla's stop follows the knob that draws: a console `frillDensity` write moves the ground clutter and `WorldDetail` with it, and no renderer reads `smallCull` (its callback's `[0x868620]` has no reader). A fresh reference client reads stop 1 (`smallCull 0.04`), hence `WorldDetail`'s `"1"`. ([`src/script/cvars.rs:1146`](../crates/benilla-ui/src/script/cvars.rs#L1146))
 - The minutes come from the server's table, not from spell 15007's `Spell.dbc` duration, because the aura the server applies is what the dialog must warn about. ([`src/script/death.rs:45`](../crates/benilla-ui/src/script/death.rs#L45))
-- The promotion's IME legs (`0x77d417`–`0x77d431`) and the IME writer's `or 6` (`0x77acde`, in `0x77ac60`) are not modelled because benilla has no IME composition. ([`src/script/editbox/flush.rs:28`](../crates/benilla-ui/src/script/editbox/flush.rs#L28))
+- The promotion's IME legs (`0x77d417`–`0x77d431`) and the IME writer's `or 6` (`0x77acde`, in `0x77ac60`) are not modelled because benilla has no IME composition. ([`src/script/editbox/flush.rs:38`](../crates/benilla-ui/src/script/editbox/flush.rs#L38))
 - The nameplate glow is shown but never drawn, because its additive rim reads as hard edge lines in our linear-blending pipeline; the lit plate brightens its bar instead. It stays a real shown ADD region, as `glow:IsShown()` is the mouseover signal 1.12 nameplate addons read. ([`src/script/extract.rs:218`](../crates/benilla-ui/src/script/extract.rs#L218))
 - A host of 0x80 bytes or more is refused because the reference copies the host into a 0x80-byte buffer (`0x5abc7c`-`0x5abc9c`) and writes its terminator one byte past the end, and the cut host could end in a whitelisted suffix the real one does not; this takes the safe side. ([`src/script/glue_core.rs:433`](../crates/benilla-ui/src/script/glue_core.rs#L433))
 - Benilla keeps that decode and then encodes it again, every byte outside the URL characters `URL_SAFE` as `%XY` (a decoded `%` too), because the opener on some platforms is a shell script (`xdg-open`) or takes the raw command tail (`rundll32`) and the string comes off the wire: no space, quote, backtick, `$`, `;`, `<`, `>`, `|`, `^`, `\`, brace or control byte reaches it. The result must be an `http://` or `https://` (case-folded) address with a host, and nothing else; the reference would open whatever the server sent, `file:` and program paths included. ([`src/script/glue_core.rs:478`](../crates/benilla-ui/src/script/glue_core.rs#L478))
@@ -862,8 +870,8 @@ Each entry is the first sentence of a `Deviation:` comment, linking to where it 
 - An index past 5 reads the last entry, because 1.12.1 reads past both six-entry tables (`0x6da9d5`, `0x6da9c4`), a client fault a hand-edited CVar reaches. ([`src/widget/kinds/mod.rs:973`](../crates/benilla-ui/src/widget/kinds/mod.rs#L973))
 - `None` until then, not the ctor's 0, because that way an unset row takes nothing rather than slot 0. ([`src/widget/kinds/mod.rs:1075`](../crates/benilla-ui/src/widget/kinds/mod.rs#L1075))
 - On the thumb it is the grabbed point, where `CSimpleSlider` (`0x789ba0`/`0x789ca0`) always centers it, because that feels less surprising and a stock-sized thumb hides the difference. ([`src/widget/kinds/mod.rs:1526`](../crates/benilla-ui/src/widget/kinds/mod.rs#L1526))
-- Levels pack contiguously, because the reference's resuming cursor (`0x764fd3`/`0x764fd8`) leaves a hole past a wide gap ({0, 4, 6} at bound 7 gives {0, 1, 3} at bound 4). No draw or hit order sees the hole, but the raised frame takes the bound, so `GetFrameLevel` shows one level more there than here. ([`src/widget/propagation.rs:189`](../crates/benilla-ui/src/widget/propagation.rs#L189))
-- The frame is still in the old parent's child list during `OnHide`, unlike the reference (`0x76ab34` unlinks first), because a handler that itself reparents must not find the lists half-spliced. ([`src/widget/propagation.rs:312`](../crates/benilla-ui/src/widget/propagation.rs#L312))
+- Levels pack contiguously, because the reference's resuming cursor (`0x764fd3`/`0x764fd8`) leaves a hole past a wide gap ({0, 4, 6} at bound 7 gives {0, 1, 3} at bound 4). No draw or hit order sees the hole, but the raised frame takes the bound, so `GetFrameLevel` shows one level more there than here. ([`src/widget/propagation.rs:192`](../crates/benilla-ui/src/widget/propagation.rs#L192))
+- The frame is still in the old parent's child list during `OnHide`, unlike the reference (`0x76ab34` unlinks first), because a handler that itself reparents must not find the lists half-spliced. ([`src/widget/propagation.rs:315`](../crates/benilla-ui/src/widget/propagation.rs#L315))
 ### benilla-world
 
 #### clouds
@@ -879,10 +887,11 @@ Each entry is the first sentence of a `Deviation:` comment, linking to where it 
 
 #### collision
 
-- The reference's camera trace is a bare ray (`0x672170`); here it is a sphere because that keeps the near plane out of a wall. Nothing may hardcode it: a fixture sweeping another radius tests another client. ([`src/collision.rs:56`](../crates/benilla-world/src/collision.rs#L56))
+- The reference's camera trace is a bare ray (`0x672170`); here it is a sphere because that keeps the near plane out of a wall. Nothing may hardcode it: a fixture sweeping another radius tests another client. ([`src/collision.rs:57`](../crates/benilla-world/src/collision.rs#L57))
 - The slide, step and snap are avian's kinematic controller, with parry's edge-hit normals, not the reference's resolver, because pieces of that resolver grafted onto the controller left the mover in states the reference never reaches; only its face filters, the facing law and the backface band, are ported, the band on the reference's own volume standing at the capsule's feet (`Band`). A cast also reports the hit face's own normal, and every class the reference takes from its face record reads it: the ground classify, the settle snap, the step trigger and the step-up's floor (`0x6334e6`, `0x636ecf`, `0x636592`), except on a shared edge (`EDGE_TIE`). ([`src/collision/one_sided.rs:12`](../crates/benilla-world/src/collision/one_sided.rs#L12))
 - The reference keeps the later record in file order on an exact tie (`0x6327e2`), and its box-and-cone volume meets a lip where our capsule does not, so a capsule hit on an edge two different front faces share is classified by its contact normal. A face the facing law drops (a riser under a down sweep) never ties, so a stair's nosing reads as its tread. ([`src/collision/one_sided.rs:68`](../crates/benilla-world/src/collision/one_sided.rs#L68))
 - A facet ahead of the face is kept at any distance, where `0x632700` keeps it only when its distance is at most the sweep length (`0x6327e2`), reset for each face (`0x632324`, `0x632e15`), the distance being the least of the clipped vertices' `max(t, 0)` (`0x632888`-`0x63289a`), because the capsule bulges past the volume's bevels (0.2 yd up, a half-width of 0.305 against 0.108), so a facet the capsule already overlaps is held as a contact rather than passed through, as before the clip. ([`src/collision/one_sided.rs:696`](../crates/benilla-world/src/collision/one_sided.rs#L696))
+- The list's order is the colliders' and their trees', not the reference's map objects (with their doodads and game objects) then terrain (`0x6aa8b0`), because the facets come from avian's colliders, which keep no such order; the sweep takes the later record on an exact distance tie (`0x6327e2`), so only such ties can tell the two apart. A placed collider's vertices are its local ones moved by its pose in f32, where the reference reads world-space vertices. ([`src/collision/reference.rs:14`](../crates/benilla-world/src/collision/reference.rs#L14))
 
 #### doodad_anim
 

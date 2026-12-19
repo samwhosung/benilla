@@ -734,7 +734,7 @@ impl Band {
 }
 
 /// The local-frame box bounding a world AABB's eight corners.
-fn aabb_to_local(aabb: ColliderAabb, pos: Vec3, inv_rot: Quat) -> ParryAabb {
+pub(super) fn aabb_to_local(aabb: ColliderAabb, pos: Vec3, inv_rot: Quat) -> ParryAabb {
     let (mut mins, mut maxs) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
     for i in 0..8 {
         let corner = Vec3::new(
